@@ -4,6 +4,7 @@ priv struct Evaluation {
     input: Option<std.json.Value>
     data: std.json.Value
     remaining: u64
+    overrides: Map<str, std.json.Value> = Map.new()
     cache: Map<str, Option<std.json.Value>> = Map.new()
 }
 
@@ -58,6 +59,18 @@ priv fn evaluate_expr(policy: Policy, mut state: Evaluation, locals: Map<str, st
             .Some(.Object { keys: keys.clone().items, values: values.items })
         },
         .Array(args) | .Apply(_, args) => {
+            if expr is .Apply(op, _) && op == "#with" {
+                return overridden(policy, mut state, locals, args, depth + 1)?
+            }
+            if expr is .Apply(op, _) && op == "#interpolate" {
+                let out = ""
+                for arg in args {
+                    let value = evaluate_expr(policy, mut state, locals, arg, depth + 1)?
+                    if value is .Some(v) { out.push(display_term(v, false, 0)?) }
+                    else { out.push("<undefined>") }
+                }
+                return .Some(string(out))
+            }
             if expr is .Apply(op, _) && (op == "and" || op == "or" || op == "not") {
                 for arg in args {
                     let success = holds(evaluate_expr(policy, mut state, locals, arg, depth + 1)?)
@@ -95,7 +108,7 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
     tick(mut state, depth)?
     for i in start..rule.body.len() {
         match rule.body[i] {
-            .Unify(_, _) => fail invalid(rule.line, "Unresolved unification"),
+            .Modified(_, _) | .Unify(_, _) => fail invalid(rule.line, "Unresolved unification"),
             .Check(negated, expr) => {
                 let result = evaluate_expr(policy, mut state, locals, expr, depth + 1)?
                 if holds(result) == negated { return }
@@ -133,6 +146,7 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
 }
 
 priv fn document(policy: Policy, mut state: Evaluation, name: str, depth: u64) -> Option<std.json.Value> fails { Error } {
+    if state.overrides.lookup(name) is .Some(value) { return .Some(value.clone()) }
     if state.cache.lookup(name) is .Some(cached) { return cached.clone() }
     let result = invoke(policy, mut state, name, [], depth)?
     state.cache.insert(name.clone(), result.clone())
@@ -174,13 +188,15 @@ pub fn evaluate(policy: Policy, query: str, input: std.json.Value, data: std.jso
 
 /// OPA distinguishes a missing input document from a present JSON null.
 pub fn evaluate_optional(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, budget: u64) -> Option<std.json.Value> fails { Error } {
-    let prefix = "data.${policy.package_name}."
+    let prefix = if policy.roots.is_empty() { "data.${policy.package_name}." } else { "data." }
     if !query.starts_with(prefix) { fail .UnknownRule(query.clone()) }
     if !data.is_object() || data.get_view(policy.package_name.split(".")[0]).is_some() { fail .InvalidData }
+    for root in policy.roots.items_view() { if data.get_view(root).is_some() { fail .InvalidData } }
     if input is .Some(doc) { check_document(doc, 0)? }
     check_document(data, 0)?
     let state = Evaluation { input: input.clone(), data: data.clone(), remaining: budget }
-    document(policy, mut state, query[prefix.len()..].clone(), 0)?
+    let name = query[prefix.len()..].clone()
+    document(policy, mut state, if policy.roots.is_empty() { name } else { "@$name" }, 0)?
 }
 
 /// Evaluate with an empty base document and a 100,000-step budget.

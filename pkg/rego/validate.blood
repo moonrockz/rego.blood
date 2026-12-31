@@ -14,7 +14,7 @@ priv fn set_expr(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> bool {
     match expr {
         .Name(name) => scope.sets.contains(name) || (kinds.get(name) ?? false),
         .Qualified(name) => kinds.get(name) ?? false,
-        .Apply(op, _) | .Query(op, _, _, _) => op == "set",
+        .Apply(op, _) | .Query(op, _, _, _) => op == "set" || op == "object.keys",
         _ => false,
     }
 }
@@ -72,6 +72,11 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
         },
         .Apply(op, args) => {
             if scope.fallback { fail invalid(scope.line, "Expected a constant default") }
+            if op == "#with" {
+                let changes = resolve_changes(args.slice(0, args.len() - 1), mut scope, kinds)?
+                changes.push(resolve(args[args.len() - 1], mut scope, kinds, context)?)
+                return .Apply(op.clone(), changes)
+            }
             if op == "output" { fail invalid(scope.line, "Output arguments require a standalone call") }
             if op.starts_with("call:") {
                 let name = op[5..]
@@ -84,6 +89,10 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             let compiled: Vec<Expr> = []
             let method = op.clone()
             let is_set = !args.is_empty() && set_expr(args[0], scope, kinds)
+            if op == "object.subset" {
+                if set_expr(args[1], scope, kinds) { method = "set-subset" }
+                else if is_set { method = "invalid-subset" }
+            }
             if is_set && op == "index" { method = "set-index" }
             if is_set && op == "keys" { method = "set-keys" }
             if is_set && op == "is_set" { method = "set-test" }
@@ -96,15 +105,19 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             }
             for i in 0..args.len() {
                 let allow_set = match op {
+                    "#interpolate" | "strings.any_prefix_match" | "strings.any_suffix_match" | "object.subset" => true,
                     "count" | "sum" | "product" | "min" | "max" | "sort" | "is_set" | "type_name" |
                     "is_array" | "is_number" | "is_boolean" | "is_string" | "is_object" | "is_null" |
                     "==" | "!=" | "keys" => true,
                     "index" => i == 0,
-                    "in" | "#entry" => i == 1,
+                    "concat" | "object.filter" | "object.remove" | "in" | "#entry" => i == 1,
                     _ => false,
                 }
                 let usage = if logical { Context.Predicate } else if allow_set { Context.Collection } else { Context.Value }
-                compiled.push(resolve(args[i], mut scope, kinds, usage)?)
+                let arg = resolve(args[i], mut scope, kinds, usage)?
+                if op == "#interpolate" && set_expr(args[i], scope, kinds) {
+                    compiled.push(.Apply("#format-set", [arg]))
+                } else { compiled.push(arg) }
             }
             return .Apply(method, compiled)
         },
@@ -183,6 +196,25 @@ priv fn destructure(pattern: Expr, source: Expr, mut scope: Scope, kinds: Map<st
 priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) -> Vec<Step> fails { Error } {
     let body: Vec<Step> = []
     for original in steps {
+        if original is .Modified(inner, changes) {
+            let resolved = resolve_changes(changes, mut scope, kinds)?
+            // Evaluate the replacements once in the outer environment.
+            // All index scans generated for this statement see the same overlay.
+            let overlay: Vec<Expr> = []
+            let i = 0u64
+            while i < resolved.len() {
+                let local = "#override${body.len()}"
+                body.push(.Bind(local.clone(), resolved[i + 1].clone()))
+                overlay.push(resolved[i].clone())
+                overlay.push(.Name(local))
+                i += 2
+            }
+            for sub in check_body(inner, mut scope, kinds)? {
+                body.push(wrap_step(sub, overlay)?)
+            }
+            if body.len() > 128 { fail .Limit }
+            continue
+        }
         let step = original.clone()
         if original is .Check(false, expr) && expr is .Apply(op, args) && op.starts_with("call:") {
             if scope.functions.lookup(op[5..]) is .Some(arity) && args.len() == arity + 1 {
@@ -190,6 +222,7 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) ->
             }
         }
         let lowered: Step = match step {
+            .Modified(_, _) => fail .Format,
             .Unify(left, right) => {
                 scans(left, mut scope, kinds, mut body)?
                 scans(right, mut scope, kinds, mut body)?
@@ -227,7 +260,7 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) ->
                     body.push(.Bind(name.clone(), value))
                 }
             },
-            .Unify(_, _) => fail invalid(scope.line, "Unresolved unification"),
+            .Modified(_, _) | .Unify(_, _) => fail invalid(scope.line, "Unresolved unification"),
         }
         if body.len() > 128 { fail .Limit }
     }
@@ -255,7 +288,7 @@ priv fn validate(mut policy: Policy) fails { Error } {
             functions.insert(rule.name.clone(), rule.params.len())
         }
         let returns_set = rule.partial || match rule.head {
-            .Apply(op, _) | .Query(op, _, _, _) => op == "set",
+            .Apply(op, _) | .Query(op, _, _, _) => op == "set" || op == "object.keys",
             _ => false,
         }
         if returns_set && !rule.params.is_empty() { fail invalid(rule.line, "Unsupported set-valued function") }

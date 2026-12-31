@@ -2,7 +2,13 @@ namespace rego
 
 priv fn builtin_arity(name: str) -> Option<u64> {
     match name {
-        "strings.split_n" | "numbers.range_step" | "object.get" | "array.slice" | "replace" | "substring" => .Some(3),
+        "glob.match" | "strings.split_n" | "numbers.range_step" | "object.get" | "array.slice" | "replace" | "substring" => .Some(3),
+        "base64.encode" | "base64.decode" | "base64.is_valid" | "base64url.encode" | "base64url.encode_no_pad" |
+        "base64url.decode" | "hex.encode" | "hex.decode" | "urlquery.encode" | "urlquery.decode" |
+        "urlquery.encode_object" | "urlquery.decode_object" => .Some(1),
+        "semver.compare" | "indexof_n" | "strings.replace_n" | "format_int" => .Some(2),
+        "semver.is_valid" | "json.pointer_escape" | "object.keys" | "object.union_n" => .Some(1),
+        "object.filter" | "object.remove" | "object.subset" | "object.union" => .Some(2),
         "startswith" | "endswith" | "contains" | "sprintf" | "concat" |
         "strings.count" | "strings.any_prefix_match" | "strings.any_suffix_match" |
         "numbers.range" | "array.concat" | "split" | "trim" | "trim_prefix" | "trim_suffix" |
@@ -21,20 +27,38 @@ priv fn format_message(pattern: str, args: std.json.Value) -> Option<std.json.Va
     let result = ""
     let index = 0u64
     let percent = false
+    let padded = false
+    let width = 0u64
     for ch in pattern.chars() {
         if percent && ch != '%' {
+            if ch == '0' || padded && ch >= '1' && ch <= '9' {
+                padded = true
+                width = width * 10 + std.text.from_scalar(ch).byte(0).to_u64() - 48
+                if width > 1024 { fail .Limit }
+                continue
+            }
             let arg = args.at(index) ?? fail .Format
             if ch == 's' || ch == 'v' {
-                if arg.as_str() is .Some(s) { result.push(s) }
-                else if ch == 'v' && !arg.is_array() && !arg.is_object() { result.push(arg.encode()) }
-                else { fail .Format }
-            } else if ch == 'd' && arg.is_number() { result.push(arg.encode()) }
-            else { fail .Format }
+                if padded || (ch == 's' && arg.is_number()) { fail .Format }
+                result.push(display_term(arg, false, 0)?)
+            } else if ch == 'd' || ch == 'x' || ch == 'X' {
+                let radix = std.json.Value.from_i64(if ch == 'd' { 10 } else { 16 })
+                let formatted = format_integer(arg, radix) ?? fail .Format
+                let number = formatted.as_str() ?? fail .Format
+                let start = if number.starts_with("-") { 1u64 } else { 0u64 }
+                if start == 1 { result.push("-") }
+                while width > number.len() { result.push("0"); width -= 1 }
+                if ch == 'X' { result.push(std.text.upper(number[start..])) }
+                else { result.push(number[start..]) }
+            } else { fail .Format }
+            padded = false
+            width = 0
             index += 1
         } else if !percent && ch == '%' {
             percent = true
             continue
-        } else { std.text.push_char(mut result, ch) }
+        } else if padded { fail .Format }
+        else { std.text.push_char(mut result, ch) }
         percent = false
     }
     if percent || index != args.len() { fail .Format }
@@ -46,6 +70,19 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
     if op == "set" { return .Some(unique(args, mut remaining)?) }
     let a = args[0]
     match op {
+        "object.keys" | "object.filter" | "object.remove" | "object.union" | "object.union_n" |
+        "object.subset" | "set-subset" => return object_op(op, args, mut remaining)?,
+        "invalid-subset" => return .None,
+        "base64.encode" | "base64.decode" | "base64.is_valid" | "base64url.encode" | "base64url.encode_no_pad" |
+        "base64url.decode" | "hex.encode" | "hex.decode" | "urlquery.encode" | "urlquery.decode" |
+        "urlquery.encode_object" | "urlquery.decode_object" => return encoding(op, a),
+        "strings.replace_n" => return replace_many(a, args[1], mut remaining)?,
+        "semver.is_valid" => return .Some(boolean(parse_version(a).is_some())),
+        "semver.compare" => return semver_compare(a, args[1]),
+        "format_int" => return format_integer(a, args[1]),
+        "#format-set" => return .Some(string(display_set(a)?)),
+        "json.pointer_escape" | "indexof_n" => return text_op(op, args),
+        "glob.match" => return glob_match(args, mut remaining)?,
         "units.parse" | "units.parse_bytes" => return quantity(a, op == "units.parse_bytes")?,
         "numbers.range" | "numbers.range_step" => return number_range(args, mut remaining)?,
         "strings.any_prefix_match" | "strings.any_suffix_match" => return any_match(op, a, args[1]),

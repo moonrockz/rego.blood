@@ -1,0 +1,114 @@
+namespace rego
+
+/// Each position represents a prefix of the candidate that matched so far.
+/// Brace alternatives share a starting row and union their ending positions.
+priv struct Alternatives {
+    start: Vec<bool>
+    ends: Vec<bool>
+}
+
+priv fn scalars(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in s.chars() { out.push(std.text.from_scalar(c)) }
+    out
+}
+
+priv fn merge_positions(mut dest: Vec<bool>, src: Vec<bool>) {
+    for i in 0..dest.len() { dest[i] = dest[i] || src[i] }
+}
+
+priv fn glob_match(args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    let .Some(pattern) = args[0].as_str() else { return .None }
+    let .Some(candidate) = args[2].as_str() else { return .None }
+    let separators: Set<str> = Set.new()
+    if args[1].is_array() {
+        if args[1].len() == 0 { let _ = separators.insert(".") }
+        for item in members(args[1]) {
+            let .Some(delimiter) = item.as_str() else { return .None }
+            if std.text.char_count(delimiter) != 1 { return .None }
+            let _ = separators.insert(delimiter.clone())
+        }
+    } else if !args[1].is_null() { return .None }
+    let size = std.text.char_count(candidate) + 1
+    if remaining < size { fail .Limit }
+    remaining -= size
+    let chars = scalars(candidate)
+    let tokens = scalars(pattern)
+    let blank: Vec<bool> = []
+    for _ in 0..size { blank.push(false) }
+    let row = blank.clone()
+    row[0] = true
+    let stack: Vec<Alternatives> = []
+    let i = 0u64
+    while i < tokens.len() {
+        if remaining < size { fail .Limit }
+        remaining -= size
+        let token = tokens[i].clone()
+        i += 1
+        if token == "{" {
+            if stack.len() >= 48 { fail .Limit }
+            stack.push(Alternatives { start: row.clone(), ends: blank.clone() })
+            continue
+        }
+        if (token == "," || token == "}") && !stack.is_empty() {
+            let group = stack.pop() ?? fail .Limit
+            merge_positions(mut group.ends, row)
+            if token == "," {
+                row = group.start.clone()
+                stack.push(group)
+            } else { row = group.ends.clone() }
+            continue
+        }
+        if token == "*" {
+            let cross = i < tokens.len() && tokens[i] == "*"
+            if cross { i += 1 }
+            for j in 0..chars.len() {
+                if row[j] && (cross || !separators.contains(chars[j])) { row[j + 1] = true }
+            }
+            continue
+        }
+        let any = token == "?"
+        let class = token == "["
+        let invert = false
+        let options: Set<str> = Set.new()
+        let lo = ""
+        let hi = ""
+        if token == "\\" {
+            if i == tokens.len() { return .None }
+            token = tokens[i].clone()
+            i += 1
+        } else if class {
+            invert = i < tokens.len() && tokens[i] == "!"
+            if invert { i += 1 }
+            if i + 1 < tokens.len() && tokens[i + 1] == "-" {
+                if i + 3 >= tokens.len() || tokens[i + 3] != "]" { return .None }
+                lo = tokens[i].clone()
+                hi = tokens[i + 2].clone()
+                if std.text.cmp(lo, hi) == .Greater { return .None }
+                i += 3
+            } else {
+                while i < tokens.len() && tokens[i] != "]" {
+                    let _ = options.insert(tokens[i].clone())
+                    i += 1
+                }
+                if options.is_empty() { return .None }
+            }
+            if i == tokens.len() { return .None }
+            i += 1
+        }
+        let next = blank.clone()
+        for j in 0..chars.len() {
+            if !row[j] { continue }
+            let c = chars[j]
+            next[j + 1] = if any { !separators.contains(c) }
+                else if class {
+                    let inside = if lo.is_empty() { options.contains(c) }
+                        else { std.text.cmp(lo, c) != .Greater && std.text.cmp(hi, c) != .Less }
+                    inside != invert
+                } else { token == c }
+        }
+        row = next
+    }
+    if !stack.is_empty() { return .None }
+    .Some(boolean(row[chars.len()]))
+}

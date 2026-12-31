@@ -24,6 +24,7 @@ priv enum Expr {
 }
 
 priv enum Step {
+    Modified(Vec<Step>, Vec<Expr>)
     Unify(Expr, Expr)
     Bind(str, Expr)
     Each(str, Expr)
@@ -46,6 +47,7 @@ priv struct Rule {
 pub struct Policy {
     pub package_name: str
     priv rules: Vec<Rule>
+    priv roots: Set<str> = Set.new()
 }
 
 priv fn invalid(line: u64, move message: str) -> Error {

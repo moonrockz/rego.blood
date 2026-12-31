@@ -1,0 +1,82 @@
+namespace rego
+
+priv fn display_term(v: std.json.Value, nested: bool, depth: u64) -> str fails { Error } {
+    if depth > 64 { fail .Limit }
+    if !nested && v.as_str() is .Some(text) { return text.clone() }
+    let parts: Vec<str> = []
+    if v.is_array() {
+        for item in members(v) { parts.push(display_term(item, true, depth + 1)?) }
+        return "[${std.text.join(parts, ", ")}]"
+    }
+    if v.is_object() {
+        for field in sorted_keys(v) {
+            let child = v.get(field) ?? fail .Format
+            parts.push("${string(field).encode()}: ${display_term(child, true, depth + 1)?}")
+        }
+        return "{${std.text.join(parts, ", ")}}"
+    }
+    v.encode()
+}
+
+priv fn display_set(v: std.json.Value) -> str fails { Error } {
+    if v.len() == 0 { return "set()" }
+    let items = members(v)
+    items.sort_by { a, b => compare(a, b) }
+    let parts: Vec<str> = []
+    for item in items { parts.push(display_term(item, true, 0)?) }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+priv fn format_integer(value: std.json.Value, radix: std.json.Value) -> Option<std.json.Value> {
+    let .Some(n) = value.as_i64() else { return .None }
+    let .Some(base) = radix.as_i64() else { return .None }
+    if base == 10 { return .Some(string(value.encode())) }
+    if base != 2 && base != 8 && base != 16 { return .None }
+    let digits = "0123456789abcdef"
+    let number = n
+    let result = ""
+    loop {
+        let rem = number % base
+        let index = (if rem < 0 { -rem } else { rem }).to_u64()
+        result = "${digits[index..index + 1]}$result"
+        number = number / base
+        if number == 0 { break }
+    }
+    if n < 0 { result = "-$result" }
+    .Some(string(result))
+}
+
+/// Apply the first lexicographically matching key at each input boundary.
+/// Replacement text is never scanned again.
+priv fn replace_many(mapping: std.json.Value, source: std.json.Value, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    if !mapping.is_object() { return .None }
+    let .Some(s) = source.as_str() else { return .None }
+    let fields = sorted_keys(mapping)
+    let replacements: Vec<str> = []
+    for key in fields {
+        let value = mapping.get(key) ?? fail .Format
+        let .Some(text) = value.as_str() else { return .None }
+        replacements.push(text.clone())
+    }
+    let result = ""
+    let pos = 0u64
+    let skip = 0u64
+    for ch in s.chars() {
+        let scalar = std.text.from_scalar(ch)
+        if skip == 0 {
+            for i in 0..fields.len() {
+                spend(mut remaining)?
+                if s[pos..].starts_with(fields[i]) {
+                    result.push(replacements[i])
+                    skip = fields[i].len()
+                    if skip > 0 { break }
+                }
+            }
+        }
+        if skip == 0 { result.push(scalar) }
+        else { skip -= scalar.len() }
+        pos += scalar.len()
+    }
+    if !fields.is_empty() && fields[0].is_empty() { result.push(replacements[0]) }
+    .Some(string(result))
+}

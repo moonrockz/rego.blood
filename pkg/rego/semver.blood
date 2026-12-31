@@ -1,0 +1,70 @@
+namespace rego
+
+priv struct Version {
+    core: Vec<str>
+    pre: Vec<str>
+}
+
+priv fn decimal_id(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn identifiers(s: str, pre: bool) -> bool {
+    if s.is_empty() { return false }
+    for id in s.split(".") {
+        if id.is_empty() { return false }
+        if pre && id.len() > 1 && id.starts_with("0") && decimal_id(id) { return false }
+        for i in 0..id.len() {
+            if !std.text.is_ascii_alnum(id.byte(i)) && id.byte(i) != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn parse_version(value: std.json.Value) -> Option<Version> {
+    let .Some(s) = value.as_str() else { return .None }
+    let start = if s.starts_with("v") { 1u64 } else { 0u64 }
+    let end = s.find("+") ?? s.len()
+    if end < s.len() && !identifiers(s[end + 1..], false) { return .None }
+    let dash = s[0..end].find("-") ?? end
+    let pre: Vec<str> = []
+    if dash < end {
+        if !identifiers(s[dash + 1..end], true) { return .None }
+        pre = s[dash + 1..end].clone().split(".")
+    }
+    let core = s[start..dash].clone().split(".")
+    if core.len() != 3 { return .None }
+    for part in core {
+        if !decimal_id(part) || (part.len() > 1 && part.starts_with("0")) { return .None }
+        if part.len() > 19 || (part.len() == 19 && std.text.cmp(part, "9223372036854775807") == .Greater) { return .None }
+    }
+    .Some(Version { core, pre })
+}
+
+/// Canonical numeric identifiers compare by length, then lexically.
+/// Build metadata has already been validated and does not affect precedence.
+priv fn compare_ids(a: Vec<str>, b: Vec<str>) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] == b[i] { continue }
+        let numeric = decimal_id(a[i])
+        if numeric != decimal_id(b[i]) { return if numeric { .Less } else { .Greater } }
+        if numeric && a[i].len() != b[i].len() { return a[i].len().cmp(b[i].len()) }
+        return std.text.cmp(a[i], b[i])
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn semver_compare(left: std.json.Value, right: std.json.Value) -> Option<std.json.Value> {
+    let .Some(a) = parse_version(left) else { return .None }
+    let .Some(b) = parse_version(right) else { return .None }
+    let order = compare_ids(a.core, b.core)
+    if order == .Equal {
+        if a.pre.is_empty() != b.pre.is_empty() {
+            order = if a.pre.is_empty() { .Greater } else { .Less }
+        } else { order = compare_ids(a.pre, b.pre) }
+    }
+    .Some(std.json.Value.from_i64(match order { .Less => -1, .Equal => 0, .Greater => 1 }))
+}

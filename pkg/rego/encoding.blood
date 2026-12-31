@@ -1,0 +1,79 @@
+namespace rego
+
+priv fn query_escape(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out.replace("%20", "+")
+}
+
+priv fn query_decode(s: str) -> Option<str> {
+    let .Some(bytes) = (try std.enc.percent_decode_form_bytes(std.bytes.of_str(s).view_of())).ok() else { return .None }
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+priv fn encode_fields(obj: std.json.Value) -> Option<std.json.Value> {
+    if !obj.is_object() { return .None }
+    let fields: Vec<str> = []
+    for key in sorted_keys(obj) {
+        let value = obj.get(key) ?? return .None
+        let items: Vec<std.json.Value> = if value.is_array() { members(value) } else { [value] }
+        let name = query_escape(key)
+        for item in items {
+            let .Some(text) = item.as_str() else { return .None }
+            fields.push("$name=${query_escape(text)}")
+        }
+    }
+    .Some(string(std.text.join(fields, "&")))
+}
+
+priv fn decode_fields(s: str) -> Option<std.json.Value> {
+    let pairs: Map<str, Vec<std.json.Value>> = Map.new()
+    for field in s.split("&") {
+        if field.is_empty() { continue }
+        if field.contains(";") { return .None }
+        let at = field.find("=") ?? field.len()
+        let .Some(name) = query_decode(field[0..at]) else { return .None }
+        let .Some(value) = query_decode(if at == field.len() { "" } else { field[at + 1..] }) else { return .None }
+        pairs.push_entry(name.clone(), string(value))
+    }
+    let fields: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for key in pairs.keys_view() {
+        fields.push(key.clone())
+        values.push(array(pairs.get(key) ?? return .None))
+    }
+    .Some(.Object { keys: fields.items, values: values.items })
+}
+
+/// OPA accepts unused low bits, but still checks padding and alphabet.
+priv fn decode64(text: str, url: bool) -> Option<Vec<u8>> {
+    let s = text.replace("\r", "").replace("\n", "")
+    let end = s.find("=") ?? s.len()
+    let padding = s.len() - end
+    if padding > 2 || end % 4 == 1 { return .None }
+    if (!url || padding > 0) && s.len() % 4 != 0 { return .None }
+    if padding == 2 && !s.ends_with("==") { return .None }
+    let alphabet = if url { std.enc.Base64.Url } else { std.enc.Base64.Standard }
+    (try std.enc.base64_decode_vec_with(std.bytes.of_str(s).view_of(), alphabet, .Lenient)).ok()
+}
+
+priv fn encoding(op: str, value: std.json.Value) -> Option<std.json.Value> {
+    if op == "urlquery.encode_object" { return encode_fields(value) }
+    let .Some(s) = value.as_str() else { return .None }
+    match op {
+        "urlquery.encode" => .Some(string(query_escape(s))),
+        "urlquery.decode" => .Some(string(query_decode(s) ?? return .None)),
+        "urlquery.decode_object" => decode_fields(s),
+        "hex.encode" => .Some(string(std.enc.hex_str(std.bytes.of_str(s).view_of()))),
+        "base64.encode" => .Some(string(std.enc.base64_str(std.bytes.of_str(s).view_of(), .Standard))),
+        "base64url.encode" => .Some(string(std.enc.base64_str(std.bytes.of_str(s).view_of(), .Url))),
+        "base64url.encode_no_pad" => .Some(string(std.enc.base64_str(std.bytes.of_str(s).view_of(), .UrlNoPad))),
+        "base64.is_valid" => .Some(boolean(decode64(s, false).is_some())),
+        _ => {
+            let bytes = if op == "hex.decode" { (try std.enc.hex_decode_vec(s)).ok() }
+                else { decode64(s, op == "base64url.decode") }
+            let .Some(data) = bytes else { return .None }
+            .Some(string(std.text.from_utf8_lossy(data.view_of())))
+        },
+    }
+}

@@ -1,0 +1,103 @@
+namespace rego
+
+priv fn spend(mut remaining: u64) fails { Error } {
+    if remaining == 0 { fail .Limit }
+    remaining -= 1
+}
+
+priv fn union_objects(left: std.json.Value, right: std.json.Value, mut remaining: u64, depth: u64) -> std.json.Value fails { Error } {
+    if depth > 64 { fail .Limit }
+    if !left.is_object() || !right.is_object() { return right.clone() }
+    let fields = sorted_keys(left)
+    for key in sorted_keys(right) {
+        if left.get_view(key).is_none() { fields.push(key.clone()) }
+    }
+    let values: Vec<std.json.Value> = []
+    for key in fields {
+        spend(mut remaining)?
+        if right.get_view(key) is .Some(value) {
+            if left.get_view(key) is .Some(prior) {
+                values.push(union_objects(prior, value, mut remaining, depth + 1)?)
+            } else { values.push(value.to_owned()) }
+        } else { values.push(left.get(key) ?? fail .Format) }
+    }
+    .Object { keys: fields.items, values: values.items }
+}
+
+/// Object fields recurse. Arrays require a contiguous run of equal items.
+priv fn subset(a: std.json.Value, b: std.json.Value, mut remaining: u64, depth: u64) -> bool fails { Error } {
+    if depth > 64 { fail .Limit }
+    if a.is_object() && b.is_object() {
+        for key in sorted_keys(b) {
+            spend(mut remaining)?
+            let .Some(item) = a.get_view(key) else { return false }
+            if !subset(item, b.get(key) ?? fail .Format, mut remaining, depth + 1)? { return false }
+        }
+        return true
+    }
+    if a.is_array() && b.is_array() {
+        if b.len() > a.len() { return false }
+        for i in 0..(a.len() - b.len() + 1) {
+            let matches = for j in 0..b.len() {
+                spend(mut remaining)?
+                if compare(a.at(i + j) ?? fail .Format, b.at(j) ?? fail .Format) != .Equal { break false }
+            } else { true }
+            if matches { return true }
+        }
+        return false
+    }
+    compare(a, b) == .Equal
+}
+
+priv fn object_op(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    let a = args[0]
+    if op == "object.union_n" {
+        if !a.is_array() { return .None }
+        let result = std.json.Value.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }
+        for obj in members(a) {
+            if !obj.is_object() { return .None }
+            result = union_objects(result, obj, mut remaining, 0)?
+        }
+        return .Some(result)
+    }
+    if op == "object.keys" { return if a.is_object() { .Some(keys(a)) } else { .None } }
+    let b = args[1]
+    if op == "object.subset" {
+        if !(a.is_array() && b.is_array()) && !(a.is_object() && b.is_object()) { return .None }
+        return .Some(boolean(subset(a, b, mut remaining, 0)?))
+    }
+    if op == "set-subset" {
+        if !a.is_array() { return .None }
+        let items = members(a)
+        for item in members(b) {
+            let found = for actual in items {
+                spend(mut remaining)?
+                if compare(actual, item) == .Equal { break true }
+            } else { false }
+            if !found { return .Some(boolean(false)) }
+        }
+        return .Some(boolean(true))
+    }
+    if !a.is_object() { return .None }
+    if op == "object.union" {
+        if !b.is_object() { return .None }
+        return .Some(union_objects(a, b, mut remaining, 0)?)
+    }
+    let selected: Set<str> = Set.new()
+    if b.is_object() {
+        for key in sorted_keys(b) { let _ = selected.insert(key.clone()) }
+    } else if b.is_array() {
+        for item in members(b) {
+            if item.as_str() is .Some(key) { let _ = selected.insert(key.clone()) }
+        }
+    } else { return .None }
+    let fields: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for key in sorted_keys(a) {
+        if selected.contains(key) == (op == "object.filter") {
+            fields.push(key.clone())
+            values.push(a.get(key) ?? fail .Format)
+        }
+    }
+    .Some(.Object { keys: fields.items, values: values.items })
+}

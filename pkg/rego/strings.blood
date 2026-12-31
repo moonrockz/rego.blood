@@ -3,6 +3,7 @@ namespace rego
 priv fn text_op(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> {
     let .Some(s) = args[0].as_str() else { return .None }
     match op {
+        "json.pointer_escape" => return .Some(string(s.replace("~", "~0").replace("/", "~1"))),
         "lower" => return .Some(string(std.text.lower(s))),
         "upper" => return .Some(string(std.text.upper(s))),
         "trim_space" => return .Some(string(s.trim())),
@@ -47,6 +48,18 @@ priv fn text_op(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> {
             }
             if op == "trim_left" { return .Some(string(s[offset..].clone())) }
             .Some(string(s[0..boundary].clone()))
+        },
+        "indexof_n" => {
+            if part.is_empty() { return .None }
+            let positions: Vec<std.json.Value> = []
+            let pos = 0u64
+            let offset = 0u64
+            for c in s.chars() {
+                if s[offset..].starts_with(part) { positions.push(std.json.Value.from_u64(pos)) }
+                pos += 1
+                offset += std.text.from_scalar(c).len()
+            }
+            .Some(array(positions))
         },
         "indexof" => {
             if part.is_empty() { return .None }

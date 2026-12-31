@@ -1,0 +1,80 @@
+namespace rego
+
+priv fn resolve_changes(changes: Vec<Expr>, mut scope: Scope, kinds: Map<str, bool>) -> Vec<Expr> fails { Error } {
+    let out: Vec<Expr> = []
+    let i = 0u64
+    while i < changes.len() {
+        let .Literal(target) = changes[i] else { fail .Format }
+        let path = target.as_str() ?? fail .Format
+        let replacement = changes[i + 1]
+        let as_set = set_expr(replacement, scope, kinds)
+        if path.starts_with("@") {
+            let name = path[1..]
+            let prefix = "$name."
+            for other in kinds.keys_view() {
+                if other.starts_with(prefix) { fail invalid(scope.line, "Override a leaf document directly") }
+            }
+            if scope.functions.contains(name) || !kinds.contains(name) || (kinds.get(name) ?? false) != as_set {
+                fail invalid(scope.line, "Expected a matching document override")
+            }
+        } else if as_set { fail invalid(scope.line, "Base documents require JSON values") }
+        out.push(changes[i].clone())
+        out.push(resolve(replacement, mut scope, kinds, .Collection)?)
+        i += 2
+    }
+    out
+}
+
+priv fn wrapped(expr: Expr, changes: Vec<Expr>) -> Expr {
+    let args = changes.clone()
+    args.push(expr.clone())
+    .Apply("#with", args)
+}
+
+priv fn wrap_step(step: Step, changes: Vec<Expr>) -> Step fails { Error } {
+    match step {
+        .Bind(name, expr) => .Bind(name.clone(), wrapped(expr, changes)),
+        .Each(name, expr) => .Each(name.clone(), wrapped(expr, changes)),
+        .Check(negated, expr) => .Check(negated, wrapped(expr, changes)),
+        _ => fail .Format,
+    }
+}
+
+/// Replace one path, preserving unrelated fields. A replacement at the
+/// target itself replaces the entire value, even when both are objects.
+priv fn put_path(root: std.json.Value, parts: Vec<str>, i: u64, value: std.json.Value) -> std.json.Value fails { Error } {
+    if i == parts.len() { return value.clone() }
+    let key = parts[i]
+    let child = put_path(root.get(key) ?? .Null, parts, i + 1, value)?
+    let fields = sorted_keys(root)
+    if !fields.contains(key) { fields.push(key.clone()) }
+    let values: Vec<std.json.Value> = []
+    for field in fields {
+        if field == key { values.push(child.clone()) }
+        else { values.push(root.get(field) ?? fail .Format) }
+    }
+    .Object { keys: fields.items, values: values.items }
+}
+
+priv fn overridden(policy: Policy, mut state: Evaluation, locals: Map<str, std.json.Value>, args: Vec<Expr>, depth: u64) -> Option<std.json.Value> fails { Error } {
+    // Memoized documents depend on input and data. Use a fresh cache while
+    // retaining outer overrides, then charge the parent for all nested work.
+    let nested = Evaluation {
+        input: state.input.clone(), data: state.data.clone(),
+        overrides: state.overrides.clone(), remaining: 0
+    }
+    let i = 0u64
+    while i + 1 < args.len() {
+        let .Literal(target) = args[i] else { fail .Format }
+        let path = target.as_str() ?? fail .Format
+        let .Some(value) = evaluate_expr(policy, mut state, locals, args[i + 1], depth)? else { return .None }
+        if path.starts_with("@") { nested.overrides.insert(path[1..].clone(), value.clone()) }
+        else if path.starts_with("data.") { nested.data = put_path(nested.data, path.split("."), 1, value)? }
+        else { nested.input = .Some(put_path(nested.input ?? .Null, path.split("."), 1, value)?) }
+        i += 2
+    }
+    nested.remaining = state.remaining
+    let result = evaluate_expr(policy, mut nested, locals, args[i], depth)?
+    state.remaining = nested.remaining
+    result
+}

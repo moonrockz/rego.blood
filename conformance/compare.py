@@ -14,12 +14,15 @@ def run(*command):
     return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
 
 
-def compare(binary, policy, query, path, data=None, *, partial=False):
+def compare(binary, policy, query, path, data=None, *, partial=False, modules=()):
     blood = [binary, policy, query, path]
     opa = ["opa", "eval", "--format=json", "-d", policy, "-i", path]
     if data:
         blood.append(data)
         opa.extend(["-d", data])
+    for module in modules:
+        blood.append(module)
+        opa.extend(["-d", module])
     result = json.loads(run(*opa, query)).get("result", [])
     expected = result[0]["expressions"][0]["value"] if result else UNDEFINED
     output = run(*blood)
@@ -92,6 +95,14 @@ def main(binary, root):
                     partial=rule == "distinct")
             count += 1
 
+    publish = EXAMPLES / "publish"
+    for name in ("docs/guides/start.md", "docs/reference/cli/usage.md", "docs/private/plan.md"):
+        for version in ("1.4.0-rc.1", "1.4.0", "v2.0.0+build.12", "invalid"):
+            path.write_text(json.dumps(dict(path=name, version=version)))
+            for rule in ("allow", "preview", "message"):
+                compare(binary, publish / "gate.rego", f"data.publish.{rule}", path,
+                        publish / "data.json", modules=[publish / "checks.rego"])
+                count += 1
     print(f"{count} decisions matched OPA")
 
 

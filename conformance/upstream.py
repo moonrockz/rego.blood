@@ -55,7 +55,7 @@ def canonical(value, unordered):
 def evaluate(binary, root, case):
     if "want_result" not in case or case.get("strict_error"):
         return "outside: error contract", ""
-    if len(case.get("modules", [])) != 1:
+    if not case.get("modules"):
         return "outside: module count", ""
     if "input_term" in case:
         return "outside: Rego input", ""
@@ -88,6 +88,10 @@ def evaluate(binary, root, case):
         doc = root / f"{key}.json"
         doc.write_text(json.dumps(case.get(key, default), ensure_ascii=False, allow_nan=False))
         args.append(doc)
+    for index, extra in enumerate(case["modules"][1:], 1):
+        path = root / f"module-{index}.rego"
+        path.write_text(extra)
+        args.append(path)
     result = subprocess.run(args, capture_output=True, text=True, timeout=5)
     if result.returncode == 1 and result.stderr.startswith("Error."):
         return "rejected", result.stderr.strip()

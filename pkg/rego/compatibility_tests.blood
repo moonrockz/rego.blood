@@ -1,0 +1,107 @@
+namespace rego
+
+test "module order does not affect imports, aliases, sibling rules or data roots" {
+    let first = r#"package deployment
+        import data.shared.permissions as access
+        import data.settings as cfg
+        allow if { ready; access.member(input.name, cfg.users) }
+    "#
+    let second = "package deployment\nready := input.ready"
+    let shared = "package shared.permissions\nmember(user, users) if user in users"
+    let policy = compile_modules([first.clone(), second.clone(), shared.clone()])?
+    let reversed = compile_modules([shared, second, first])?
+    let input = std.json.Value.parse(r#"{"name":"Ada","ready":true}"#)?
+    let data = std.json.Value.parse(r#"{"settings":{"users":["Ada"]}}"#)?
+    let collision = std.json.Value.parse(r#"{"shared":{}}"#)?
+    for module in [policy, reversed] {
+        assert (evaluate(module, "data.deployment.allow", input, data, 500)? ?? .Null).as_bool() == .Some(true)
+        assert (try evaluate(module, "data.deployment.allow", input, collision, 500)) is .Err(.InvalidData)
+    }
+    assert (try compile_modules(["package a\np := data.b.q", "package b\nq := data.a.p"])).is_err()
+    assert (try compile_modules(["package a\nimport data.b\np := b.q", "package a\nr := b.q", "package b\nq := 1"])).is_err()
+}
+
+test "with isolates caches and retains unrelated fields and the step budget" {
+    let policy = compile(r#"package p
+        role := input.user.role
+        seen := [role, input.user.id]
+        answer := [before, changed, mocked, after] if {
+            before := seen
+            changed := seen with input.user.role as "reader"
+            mocked := seen with data.p.role as "guest"
+            after := seen
+        }
+        limited if { every n in input { n > 0 } with input as numbers.range(1, 1000) }
+    "#)?
+    let doc = std.json.Value.parse(r#"{"user":{"role":"writer","id":4}}"#)?
+    let result = query(policy, "data.p.answer", doc)? ?? .Null
+    assert result.encode() == r#"[["writer",4],["reader",4],["guest",4],["writer",4]]"#
+    assert (try evaluate(policy, "data.p.limited", doc, std.json.Value.parse("{}")?, 1100)) is .Err(.Limit)
+    assert (try compile("package p\nok if { true with count as 1 }")).is_err()
+}
+
+test "glob alternatives operate on Unicode scalars and delimiters" {
+    let policy = compile(r#"package p
+        allowed := glob.match("src/{a,{b,c}}/[!0-9]?.md", ["/"], input)
+        single := glob.match("*", [], input)
+        deep := glob.match("src/**", ["/"], input)
+        broken := glob.match("[ab", [], input)
+    "#)?
+    let path = string("src/c/é星.md")
+    assert (query(policy, "data.p.allowed", path)? ?? .Null).as_bool() == .Some(true)
+    assert (query(policy, "data.p.allowed", string("src/a/3x.md"))? ?? .Null).as_bool() == .Some(false)
+    assert (query(policy, "data.p.single", path)? ?? .Null).as_bool() == .Some(false)
+    assert (query(policy, "data.p.deep", path)? ?? .Null).as_bool() == .Some(true)
+    assert query(policy, "data.p.broken", path)?.is_none()
+    assert (try evaluate(policy, "data.p.allowed", path, std.json.Value.parse("{}")?, 20)) is .Err(.Limit)
+}
+
+test "nested interpolation preserves raw newlines, collection syntax and missing values" {
+    let policy = compile(r##"package p
+        result := $`first # {input.missing}
+{$"nested {input.name}"} {{2, 1}} {false} {null}`
+        hex := sprintf("%02X-%03d", [15, 7])
+    "##)?
+    let input = std.json.Value.parse(r#"{"name":"Ada"}"#)?
+    let result = query(policy, "data.p.result", input)? ?? .Null
+    assert result.as_str() == .Some("first # <undefined>\nnested Ada {1, 2} false null")
+    assert (query(policy, "data.p.hex", input)? ?? .Null).as_str() == .Some("0F-007")
+    assert (try compile(r#"package p
+        broken := $"bad {input.x"
+    "#)).is_err()
+}
+
+test "object operations recurse, preserve types and leave the source unchanged" {
+    let policy = compile(r#"package p
+        merged := object.union(input, {"inner":{"b":2}})
+        ok if {
+            object.subset(merged, {"inner":{"a":1,"b":2}})
+            object.filter(input, {"x"}) == {"x":false}
+            object.remove(input, ["x"]) == {"inner":{"a":1}}
+            object.subset([1,2,3], [2,3])
+            not object.subset([1,2,3], [1,3])
+            is_set(object.keys(input))
+        }
+    "#)?
+    let doc = std.json.Value.parse(r#"{"x":false,"inner":{"a":1}}"#)?
+    assert (query(policy, "data.p.ok", doc)? ?? .Null).as_bool() == .Some(true)
+}
+
+test "version precedence, simultaneous replacements and encodings" {
+    let policy = compile(r#"package p
+        ok if {
+            semver.compare("v1.2.3-rc.10", "1.2.3-rc.2") == 1
+            semver.compare("1.2.3+build.1", "1.2.3") == 0
+            not semver.is_valid("1.0.0-01")
+            not semver.is_valid("1.0.0+")
+            strings.replace_n({"a":"b","b":"a"}, "aba") == "bab"
+            indexof_n("ééé", "éé") == [0,1]
+            hex.decode(hex.encode(input)) == input
+            base64url.decode(base64url.encode_no_pad(input)) == input
+            not base64.is_valid("abc")
+            urlquery.decode(urlquery.encode(input)) == input
+            urlquery.decode_object("x=a+b&x=c%2Bd") == {"x":["a b","c+d"]}
+        }
+    "#)?
+    assert (query(policy, "data.p.ok", string("a+b /é"))? ?? .Null).as_bool() == .Some(true)
+}

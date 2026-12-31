@@ -5,10 +5,14 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std
 }
 
 priv fn run(args: Vec<str>) -> str needs { std.sys.Fs } fails { rego.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let policy = rego.compile(read(args[0])?)?
+    let policy = if args.len() > 4 {
+        let sources: Vec<str> = [read(args[0])?]
+        for i in 4..args.len() { sources.push(read(args[i])?) }
+        rego.compile_modules(sources)?
+    } else { rego.compile(read(args[0])?)? }
     let input: Option<std.json.Value> = if args[2] == "--no-input" { .None }
         else { .Some(std.json.Value.parse(read(args[2])?)?) }
-    let data = if args.len() == 4 { std.json.Value.parse(read(args[3])?)? }
+    let data = if args.len() >= 4 { std.json.Value.parse(read(args[3])?)? }
         else { std.json.Value.parse("{}")? }
     let result = rego.evaluate_optional(policy, args[1], input, data, 100000)?
     if result is .Some(value) { return "${value.encode()}\n" }
@@ -17,8 +21,8 @@ priv fn run(args: Vec<str>) -> str needs { std.sys.Fs } fails { rego.Error, std.
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
-    if args.len() != 3 && args.len() != 4 {
-        std.sys.Stdio.eprintln("Usage: eval POLICY.rego data.package.rule (INPUT.json|--no-input) [DATA.json]")
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("Usage: eval POLICY.rego data.package.rule (INPUT.json|--no-input) [DATA.json [MORE.rego ...]]")
         return 2
     }
     let output = run(args) catch {

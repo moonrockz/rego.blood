@@ -50,7 +50,18 @@ The [release example](examples/release.rego) checks a size limit on each artifac
 It uses a function to classify sizes, a comprehension to collect labels and
 a keyed rule to build an index by service name.
 
-The CLI accepts `POLICY.rego data.package.rule INPUT.json [DATA.json]`.
+The [publish gate](examples/publish/gate.rego) imports [shared checks](examples/publish/checks.rego)
+for document paths and versions. The preview evaluates the decision before,
+during and after a temporary change to the minimum supported version.
+
+```sh
+dir=examples/publish
+blood run eval.main -- "$dir/gate.rego" data.publish.preview "$dir/request.json" "$dir/data.json" "$dir/checks.rego"
+# [true,false,true]
+```
+
+The CLI accepts `POLICY.rego data.package.rule INPUT.json [DATA.json [MORE.rego ...]]`.
+Supply a file containing `{}` for empty base data when passing extra modules.
 Pass `--no-input` in place of the input file to leave input undefined. Exit 0
 means evaluation succeeded, including a false decision or the unquoted word
 `undefined`. Exit 1 reports errors on stderr. Exit 2 indicates incorrect usage.
@@ -85,6 +96,12 @@ test "only reviewers may approve" {
 
 - `rego.compile(source)` returns a validated `rego.Policy`. Syntax errors and
   unsafe names identify a one-based source line. Rule checks use the head line.
+- `rego.compile_modules(sources)` accepts a `Vec<str>` of module source texts.
+  A module can import another package with `import data.shared.checks as checks`
+  or use a fully qualified reference. Files in the same package share rules.
+  Import aliases are local to their file. Use a full query path for any package.
+  The policy's `package_name` identifies the first module. Reserve all package
+  roots when supplying base data.
 - `rego.query(policy, path, input)` uses empty base data and 100,000 steps.
   `rego.evaluate(policy, path, input, data, budget)` accepts a JSON object
   for base data and a fresh step budget. Reserve the first package segment
@@ -106,18 +123,22 @@ test "only reviewers may approve" {
 
 | Area | Supported forms |
 | --- | --- |
-| Modules | One dotted package, optional `import rego.v1`, ASCII identifiers, `#` comments |
+| Modules | Dotted packages, `import data` paths and aliases, optional `import rego.v1`, ASCII identifiers, `#` comments |
 | Rules | Complete values, dotted heads, defaults, multiple clauses, `if`, ordered `else`, `contains` partial sets, keyed object rules, functions with named or wildcard parameters |
 | Bodies | Ordered `:=` bindings, `=` with name, array and object patterns, function output operands, `some` and `every` over values or key/value pairs, `not`, comparisons and `in` |
 | Logic | Import `future.keywords.and` or `future.keywords.or` for logical conditions. Blocks have local bindings. `and` binds more tightly than `or` |
 | Comprehensions | Arrays, sets and objects with string keys, including nested queries over outer variables |
 | Values | JSON null, booleans, strings, signed 64-bit integers, arrays, objects with quoted string keys, set literals and `set()` |
 | References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access, `input.items[i]` and `input.items[_]` iteration in positive body expressions |
+| Overrides | `with input as value`, dotted input and base-data fields, and declared leaf documents of matching set or JSON kind |
 | Arithmetic | Checked `+`, `-`, `*`, exact `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
 | Quantities | `units.parse` and `units.parse_bytes` for decimal and binary prefixes with checked integer intermediates |
 | Collections | `count`, `sort`, `min`, `max`, `object.get` with a key or path, `array.concat`, `array.slice`, `array.reverse`, `array.flatten` |
-| Strings | `startswith`, `endswith`, `contains`, `concat`, `upper`, `lower`, `substring`, `indexof`, `replace`, `split`, trim functions, `strings.count`, `strings.reverse`, `strings.split_n`, `strings.any_prefix_match`, `strings.any_suffix_match` |
-| Formatting | `sprintf` with %s for strings, %d for integers, %v for scalars and %% |
+| Objects | `object.keys`, `object.union`, `object.union_n`, `object.filter`, `object.remove`, `object.subset` |
+| Matching | `glob.match` with delimiters, wildcards, alternatives and character classes, `semver.is_valid`, `semver.compare` |
+| Encodings | `base64`, `base64url` and `hex` encode/decode, `base64.is_valid`, `base64url.encode_no_pad`, `json.pointer_escape`, `urlquery` string and object encode/decode |
+| Strings | `startswith`, `endswith`, `contains`, `concat`, `upper`, `lower`, `substring`, `indexof`, `indexof_n`, `replace`, `strings.replace_n`, `split`, trim functions, `strings.count`, `strings.reverse`, `strings.split_n`, `strings.any_prefix_match`, `strings.any_suffix_match` |
+| Formatting | Quoted and raw multiline strings, interpolation such as `$"Hello {input.name}"`, `format_int`, `sprintf` with %s, %d, %x, %X, %v, %% and zero-padded integers |
 | Types | `type_name`, `is_string`, `is_number`, `is_boolean`, `is_array`, `is_object`, `is_null`, `is_set` on JSON values |
 
 A single fresh name on either side of `=` binds to the other expression.
@@ -130,12 +151,13 @@ mismatches yield undefined. Numeric inputs with fractions or exponents are
 rejected even in unused fields. Overflow and fractional quotients raise
 `UnsupportedNumber`. Division by zero is undefined. Metadata comments are ignored.
 
-The engine does not yet support arbitrary query expressions, multi-module
-linking, statement reordering, general two-way unification, arbitrary nested
-sets, `with`, regex or the OPA Wasm ABI. Numeric values and intermediate
+The engine does not yet support arbitrary query expressions, function
+overrides, statement reordering, general two-way unification, arbitrary nested
+sets, regex or the OPA Wasm ABI. Numeric values and intermediate
 calculations must fit signed 64-bit integers. Quantity strings can contain a
 decimal or exponent. Only `units.parse_bytes` truncates fractional results. The parser and built-in diagnostics can differ from OPA.
-Policies are limited to 64 KiB and 64 statements per body. Nesting limits
+A policy can have up to 64 modules of 64 KiB each, 1 MiB of combined source
+and 64 statements per body. Nesting limits
 apply to parsing, evaluation and JSON. Steps charge rule branches, expression
 visits, range elements and result deduplication. Collection scans, allocation and built-in
 work can cost more than one step implies. Use trusted policies and bound

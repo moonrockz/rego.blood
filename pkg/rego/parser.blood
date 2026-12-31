@@ -59,8 +59,19 @@ priv fn braced(mut p: Parser, depth: u64) -> Expr fails { Error } {
 }
 
 priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
+    if take(mut p, "@start") {
+        let parts: Vec<Expr> = []
+        loop {
+            parts.push(atom(mut p, depth + 1)?)
+            if take(mut p, "@end") { break }
+            expect(mut p, "{")?
+            parts.push(modified_expr(mut p, depth + 1)?)
+            expect(mut p, "}")?
+        }
+        return .Apply("#interpolate", parts)
+    }
     if take(mut p, "(") {
-        let value = expression(mut p, depth + 1)?
+        let value = modified_expr(mut p, depth + 1)?
         expect(mut p, ")")?
         return value
     }
@@ -112,17 +123,38 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
         }
         expect(mut p, ".")?
         let root = field_name(mut p)?
-        if root != p.package_path[0] {
-            return .Apply("data-index", [.Name("data"), .Literal(string(root))])
-        }
-        for i in 1..p.package_path.len() {
+        if !p.roots.is_empty() {
+            if !p.roots.contains(root) { return .Apply("data-index", [.Name("data"), .Literal(string(root))]) }
+            name = "@$root"
+            let count = 1u64
+            while take(mut p, ".") {
+                count += 1
+                if count > 48 { fail .Limit }
+                name.push(".${field_name(mut p)?}")
+            }
+        } else {
+            if root != p.package_path[0] { return .Apply("data-index", [.Name("data"), .Literal(string(root))]) }
+            for i in 1..p.package_path.len() {
+                expect(mut p, ".")?
+                if field_name(mut p)? != p.package_path[i] { fail invalid(line(p), "Unknown package") }
+            }
             expect(mut p, ".")?
-            let part = identifier(mut p)?
-            if part != p.package_path[i] { fail invalid(line(p), "Unknown package") }
+            name = path_name(mut p)?
         }
-        expect(mut p, ".")?
-        name = path_name(mut p)?
         if peek(p) != "(" { return .Qualified(name) }
+    } else if !p.symbols.is_empty() {
+        let root = name.split(".")[0].clone()
+        if p.symbols.lookup(root) is .Some(target) {
+            name = "$target${name[root.len()..]}"
+            if !name.starts_with("@") {
+                let path = name.split(".")
+                if path.len() > 48 { fail .Limit }
+                let base = Expr.Name("data")
+                for part in path { base = .Apply("data-index", [base, .Literal(string(part))]) }
+                return base
+            }
+            if peek(p) != "(" { return .Qualified(name) }
+        }
     }
     if !take(mut p, "(") { return .Name(name) }
     let args = arguments(mut p, ")", depth)?
@@ -222,10 +254,50 @@ priv fn expression(mut p: Parser, depth: u64) -> Expr fails { Error } {
 
 priv fn binder(mut p: Parser) -> str fails { Error } {
     if take(mut p, "_") { return "#${p.pos}" }
-    identifier(mut p)?
+    let name = identifier(mut p)?
+    if p.symbols.contains(name) { fail invalid(line(p), "Binding shadows '$name'") }
+    name
 }
 
 priv fn statement(mut p: Parser, depth: u64) -> Step fails { Error } {
+    let step = plain_statement(mut p, depth)?
+    let changes = modifiers(mut p, depth)?
+    if changes.is_empty() { return step }
+    .Modified([step], changes)
+}
+
+priv fn modified_expr(mut p: Parser, depth: u64) -> Expr fails { Error } {
+    let value = expression(mut p, depth)?
+    let changes = modifiers(mut p, depth)?
+    if changes.is_empty() { return value }
+    changes.push(value)
+    .Apply("#with", changes)
+}
+
+priv fn modifiers(mut p: Parser, depth: u64) -> Vec<Expr> fails { Error } {
+    let changes: Vec<Expr> = []
+    while keyword(mut p, "with") {
+        let path = path_name(mut p)?
+        if path.starts_with("data.") {
+            let parts = path.split(".")
+            if !p.roots.is_empty() && p.roots.contains(parts[1]) {
+                path = "@${path[5..]}"
+            } else if p.roots.is_empty() && parts[1] == p.package_path[0] {
+                let prefix = "data.${std.text.join(p.package_path, ".")}."
+                if !path.starts_with(prefix) { fail invalid(line(p), "Expected a rule path") }
+                path = "@${path[prefix.len()..]}"
+            }
+        } else if path != "input" && !path.starts_with("input.") {
+            fail invalid(line(p), "Expected an input or data path")
+        }
+        expect(mut p, "as")?
+        changes.push(.Literal(string(path)))
+        changes.push(expression(mut p, depth + 1)?)
+    }
+    changes
+}
+
+priv fn plain_statement(mut p: Parser, depth: u64) -> Step fails { Error } {
     if keyword(mut p, "every") {
         let names: Vec<str> = [binder(mut p)?]
         if take(mut p, ",") { names.push(binder(mut p)?) }
@@ -246,13 +318,15 @@ priv fn statement(mut p: Parser, depth: u64) -> Step fails { Error } {
     }
     if !peek(p).is_empty() && p.tokens[p.pos + 1].text == ":=" {
         let name = identifier(mut p)?
+        if p.symbols.contains(name) { fail invalid(line(p), "Binding shadows '$name'") }
         p.pos += 1
         return .Bind(name, expression(mut p, depth)?)
     }
     let negated = p.keywords.is_empty() && keyword(mut p, "not")
     let left = if p.keywords.is_empty() { expression(mut p, depth)? } else { logic(mut p, depth, true)? }
     if !negated && take(mut p, "=") { return .Unify(left, expression(mut p, depth)?) }
-    if !negated && left is .Apply(op, args) && op == "output" {
+    if left is .Apply(op, args) && op == "output" {
+        if negated { return .Check(true, .Apply("==", args.clone())) }
         return .Unify(args[0].clone(), args[1].clone())
     }
     .Check(negated, left)
@@ -299,17 +373,22 @@ priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
     separator(mut p)?
 }
 
-/// Parse and validate a single Rego v1 module once for repeated evaluations.
-pub fn compile(source: str) -> Policy fails { Error } {
-    if source.len() > 65536 { fail .Limit }
-    let p = Parser { tokens: lex(source)? }
+priv fn header(mut p: Parser) -> str fails { Error } {
     expect(mut p, "package")?
-    let package_name = identifier(mut p)?
-    while take(mut p, ".") { package_name.push(".${identifier(mut p)?}") }
+    let package_name = path_name(mut p)?
     p.package_path = package_name.split(".")
     separator(mut p)?
     while keyword(mut p, "import") {
-        if take(mut p, "rego") {
+        if take(mut p, "data") {
+            expect(mut p, ".")?
+            let target = path_name(mut p)?
+            let parts = target.split(".")
+            let alias = if take(mut p, "as") { identifier(mut p)? } else { parts[parts.len() - 1].clone() }
+            if alias == "input" || alias == "data" || p.imports.contains(alias) {
+                fail invalid(line(p), "Invalid import alias '$alias'")
+            }
+            p.imports.insert(alias, target)
+        } else if take(mut p, "rego") {
             expect(mut p, ".")?
             if take(mut p, "v2") {
                 for word in ["and", "or", "not"] { let _ = p.keywords.insert(word.clone()) }
@@ -329,10 +408,73 @@ pub fn compile(source: str) -> Policy fails { Error } {
         }
         separator(mut p)?
     }
+    package_name
+}
+
+/// Parse and validate a single Rego module once for repeated evaluations.
+pub fn compile(source: str) -> Policy fails { Error } {
+    if source.len() > 65536 { fail .Limit }
+    let p = Parser { tokens: lex(source)? }
+    let package_name = header(mut p)?
+    if !p.imports.is_empty() { return compile_modules([source.clone()])? }
     let rules: Vec<Rule> = []
     while !peek(p).is_empty() { rule(mut p, mut rules)? }
     add_parents(mut rules)
     let policy = Policy { package_name, rules }
+    validate(mut policy)?
+    policy
+}
+
+/// Link package-local names and module-local imports before dependency checking.
+/// Internal document paths start with @ so they cannot capture a local variable.
+pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
+    if sources.is_empty() || sources.len() > 64 { fail .Limit }
+    let modules: Vec<Parser> = []
+    let packages: Vec<str> = []
+    let roots: Set<str> = Set.new()
+    let size = 0u64
+    for source in sources {
+        size += source.len()
+        if source.len() > 65536 || size > 1048576 { fail .Limit }
+        let p = Parser { tokens: lex(source)? }
+        packages.push(header(mut p)?)
+        let _ = roots.insert(p.package_path[0].clone())
+        modules.push(p)
+    }
+    // Collect declarations first so forward references work across files.
+    let declared: Map<str, Vec<str>> = Map.new()
+    for i in 0..modules.len() {
+        let p = modules[i].clone()
+        p.roots = roots.clone()
+        let heads: Vec<Rule> = []
+        while !peek(p).is_empty() { rule(mut p, mut heads)? }
+        for head in heads { declared.push_entry(packages[i].clone(), head.name.split(".")[0].clone()) }
+    }
+    let rules: Vec<Rule> = []
+    for i in 0..modules.len() {
+        let p = modules[i].clone()
+        p.roots = roots.clone()
+        let prefix = "@${packages[i]}"
+        if declared.get_view(packages[i]) is .Some(names) {
+            for name in names { p.symbols.insert(name.clone(), "$prefix.$name") }
+        }
+        for alias in p.imports.keys_view() {
+            let path = p.imports.get(alias) ?? fail .Format
+            if p.symbols.contains(alias) {
+                fail invalid(line(p), "Unsupported or conflicting import '$alias'")
+            }
+            p.symbols.insert(alias.clone(), if roots.contains(path.split(".")[0]) { "@$path" } else { path })
+        }
+        let local: Vec<Rule> = []
+        while !peek(p).is_empty() { rule(mut p, mut local)? }
+        for item in local {
+            let linked = item.clone()
+            linked.name = "$prefix.${item.name}"
+            rules.push(linked)
+        }
+    }
+    add_parents(mut rules)
+    let policy = Policy { package_name: packages[0].clone(), rules, roots }
     validate(mut policy)?
     policy
 }

@@ -1,6 +1,6 @@
 # rego.blood artwork
 
-The Moonrockz policy inspector holds a checked shield. The check represents a
+The Moonrockz policy inspector grips the shield with both paws and raises one thumb. The check represents a
 decision and the crimson drop on the flight suit identifies the Blood edition.
 
 | [Mission patch](rego-blood-badge.png) | [Mascot](rego-blood-mark.png) | [Icon](rego-blood-icon.png) |

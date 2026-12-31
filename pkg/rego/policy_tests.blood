@@ -1,0 +1,14 @@
+namespace rego
+
+test "parse Rego v1 module" {
+    let policy = compile("package demo.access\nimport rego.v1\ndefault allow := false\nallow if { input.user == \"alice\" }")?
+    assert policy.package_name == "demo.access"
+    assert policy.rules.len() == 2
+}
+
+test "reuse a policy across allowed and denied requests" {
+    let policy = compile("package gate\ndefault allow := false\nallow if { input.action == \"read\"; \"staff\" in input.roles; not input.disabled }")?
+    let request = std.json.Value.parse("{\"action\":\"read\",\"roles\":[\"staff\"]}")?
+    assert (query(policy, "data.gate.allow", request)? ?? .Null).as_bool() == .Some(true)
+    assert (query(policy, "data.gate.allow", .Null)? ?? .Null).as_bool() == .Some(false)
+}

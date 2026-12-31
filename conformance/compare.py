@@ -1,0 +1,71 @@
+"""Compare public CLI results with OPA. No runtime dependency for the Blood library."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+UNDEFINED = object()
+
+
+def run(*command):
+    return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
+
+
+def compare(binary, policy, query, path, data=None, *, partial=False):
+    blood = [binary, policy, query, path]
+    opa = ["opa", "eval", "--format=json", "-d", policy, "-i", path]
+    if data:
+        blood.append(data)
+        opa.extend(["-d", data])
+    result = json.loads(run(*opa, query)).get("result", [])
+    expected = result[0]["expressions"][0]["value"] if result else UNDEFINED
+    output = run(*blood)
+    actual = UNDEFINED if output == "undefined" else json.loads(output)
+
+    # Compare JSON types strictly (Python otherwise equates True and 1).
+    def canonical(value):
+        if value is UNDEFINED:
+            return "undefined"
+        if partial:
+            return sorted(json.dumps(item, sort_keys=True) for item in value)
+        return json.dumps(value, sort_keys=True)
+
+    if canonical(expected) != canonical(actual):
+        raise AssertionError(f"{query} for {path.read_text()}: OPA {expected!r}, Blood {actual!r}")
+
+
+def main(binary, root):
+    path = root / "input.json"
+    count = 0
+    for command in ("show", "compare", "delete", None):
+        for roles in ([], ["reader"], ["unknown", "analyst"]):
+            for disabled in (True, False):
+                path.write_text(json.dumps(dict(command=command, roles=roles, disabled=disabled)))
+                compare(binary, EXAMPLES / "gate.rego", "data.host.gate.allow", path,
+                        EXAMPLES / "permissions.json")
+                count += 1
+
+    documents = json.loads((EXAMPLES / "documents.json").read_text())["documents"]
+    missing = dict(type="Decision", path="missing.md", fields={})
+    for docs in ([], documents, [missing, *documents, missing], [documents[1]], [dict(type="Guide")]):
+        path.write_text(json.dumps(dict(documents=docs)))
+        for rule in ("deny", "valid"):
+            compare(binary, EXAMPLES / "reviews.rego", f"data.kb.review.{rule}", path,
+                    partial=rule == "deny")
+            count += 1
+
+    policy = root / "values.rego"
+    policy.write_text("package values\nresult := input.value\n")
+    for value in ({}, {"value": None}, {"value": False}, {"value": 9007199254740993}):
+        path.write_text(json.dumps(value))
+        compare(binary, policy, "data.values.result", path)
+        count += 1
+    print(f"{count} decisions matched OPA")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        main(Path(sys.argv[1]).resolve(), Path(directory))

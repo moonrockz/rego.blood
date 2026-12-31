@@ -1,0 +1,185 @@
+namespace rego
+
+priv fn arguments(mut p: Parser, end: str, depth: u64) -> Vec<Expr> fails { Error } {
+    let args: Vec<Expr> = []
+    while !take(mut p, end) {
+        args.push(expression(mut p, depth + 1)?)
+        if take(mut p, end) { break }
+        expect(mut p, ",")?
+    }
+    args
+}
+
+priv fn object(mut p: Parser, depth: u64) -> Expr fails { Error } {
+    let keys: Vec<str> = []
+    let values: Vec<Expr> = []
+    while !take(mut p, "}") {
+        let key = std.json.decode<str>(peek(p)) catch {
+            std.json.Bad { .. } => fail invalid(line(p), "Expected a quoted object key")
+        }
+        if keys.contains(key) { fail invalid(line(p), "Duplicate key '$key'") }
+        keys.push(key)
+        p.pos += 1
+        expect(mut p, ":")?
+        values.push(expression(mut p, depth + 1)?)
+        if take(mut p, "}") { break }
+        expect(mut p, ",")?
+    }
+    .Object(keys, values)
+}
+
+priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
+    if take(mut p, "(") {
+        let value = expression(mut p, depth + 1)?
+        expect(mut p, ")")?
+        return value
+    }
+    if take(mut p, "[") { return .Array(arguments(mut p, "]", depth)?) }
+    if take(mut p, "{") { return object(mut p, depth)? }
+    let word = peek(p)
+    if word.is_empty() { fail invalid(line(p), "Expected an expression") }
+    let b = word.byte(0)
+    if b == '"' || std.text.is_ascii_digit(b) || b == '-' || word == "true" || word == "false" || word == "null" {
+        let value = std.json.Value.parse(word) catch {
+            std.json.Bad { .. } => fail invalid(line(p), "Invalid literal")
+        }
+        if value.is_number() && value.as_i64().is_none() { fail .UnsupportedNumber(word) }
+        p.pos += 1
+        return .Literal(value)
+    }
+    let name = if word == "contains" && p.tokens[p.pos + 1].text == "(" {
+        p.pos += 1
+        word.clone()
+    } else { identifier(mut p)? }
+    // The module owns its package root. Other roots read external base data.
+    if name == "data" {
+        expect(mut p, ".")?
+        let root = identifier(mut p)?
+        if root != p.package_path[0] {
+            return .Apply("index", [.Name("data"), .Literal(string(root))])
+        }
+        for i in 1..p.package_path.len() {
+            expect(mut p, ".")?
+            let part = identifier(mut p)?
+            if part != p.package_path[i] { fail invalid(line(p), "Unknown package") }
+        }
+        expect(mut p, ".")?
+        return .Qualified(identifier(mut p)?)
+    }
+    if name == "object" && peek(p) == "." && p.tokens[p.pos + 1].text == "get" && p.tokens[p.pos + 2].text == "(" {
+        p.pos += 2
+        name.push(".get")
+    }
+    if !take(mut p, "(") { return .Name(name) }
+    let args = arguments(mut p, ")", depth)?
+    let arity: u64 = match name {
+        "object.get" => 3,
+        "startswith" | "endswith" | "contains" | "sprintf" | "concat" => 2,
+        "count" | "is_string" | "is_number" | "is_boolean" | "is_array" | "is_object" | "is_null" => 1,
+        _ => fail invalid(line(p), "Unknown function '$name'"),
+    }
+    if args.len() != arity { fail invalid(line(p), "Expected $arity arguments to $name") }
+    .Apply(name, args)
+}
+
+priv fn term(mut p: Parser, depth: u64) -> Expr fails { Error } {
+    if depth > 48 { fail invalid(line(p), "Expression nesting limit exceeded") }
+    let expr = atom(mut p, depth)?
+    let level = depth
+    while peek(p) == "." || peek(p) == "[" {
+        level += 1
+        if level > 48 { fail invalid(line(p), "Reference too deep") }
+        let key = if take(mut p, ".") {
+            let field = identifier(mut p)?
+            Expr.Literal(string(field))
+        } else {
+            expect(mut p, "[")?
+            let index = expression(mut p, level)?
+            expect(mut p, "]")?
+            index
+        }
+        expr = .Apply("index", [expr, key])
+    }
+    expr
+}
+
+priv fn expression(mut p: Parser, depth: u64) -> Expr fails { Error } {
+    let left = term(mut p, depth)?
+    let op = peek(p)
+    match op {
+        "==" | "!=" | ">" | "<" | ">=" | "<=" | "in" => {
+            p.pos += 1
+            // Membership is insensitive to order and duplicates, so a literal
+            // set in this position can use the same scan as an array.
+            if op == "in" && peek(p) == "{" && p.tokens[p.pos + 1].text != "}" &&
+                p.tokens[p.pos + 1].text != "" && p.tokens[p.pos + 2].text != ":" {
+                p.pos += 1
+                return .Apply(op, [left, .Array(arguments(mut p, "}", depth)?)])
+            }
+            .Apply(op, [left, term(mut p, depth)?])
+        },
+        _ => left,
+    }
+}
+
+priv fn statement(mut p: Parser) -> Step fails { Error } {
+    if take(mut p, "some") {
+        let name = identifier(mut p)?
+        expect(mut p, "in")?
+        return .Each(name, expression(mut p, 0)?)
+    }
+    if !peek(p).is_empty() && p.tokens[p.pos + 1].text == ":=" {
+        let name = identifier(mut p)?
+        p.pos += 1
+        return .Bind(name, expression(mut p, 0)?)
+    }
+    let negated = take(mut p, "not")
+    .Check(negated, expression(mut p, 0)?)
+}
+
+priv fn rule(mut p: Parser) -> Rule fails { Error } {
+    let line = line(p)
+    let fallback = take(mut p, "default")
+    let name = identifier(mut p)?
+    if name == "input" || name == "data" { fail invalid(line, "Reserved name '$name'") }
+    let partial = take(mut p, "contains")
+    let explicit = partial || take(mut p, ":=") || take(mut p, "=")
+    let head = if explicit { expression(mut p, 0)? } else { Expr.Literal(boolean(true)) }
+    let body: Vec<Step> = []
+    if !fallback && take(mut p, "if") {
+        if take(mut p, "{") {
+            loop {
+                if body.len() >= 64 { fail invalid(line, "Rule body too long") }
+                body.push(statement(mut p)?)
+                if take(mut p, "}") { break }
+                separator(mut p)?
+            }
+        } else { body.push(statement(mut p)?) }
+    } else if !explicit || (fallback && partial) {
+        fail invalid(line, "Expected a rule value or an 'if' body")
+    }
+    separator(mut p)?
+    Rule { name, line, fallback, partial, head, body }
+}
+
+/// Parse and validate a single Rego v1 module once for repeated evaluations.
+pub fn compile(source: str) -> Policy fails { Error } {
+    if source.len() > 65536 { fail .Limit }
+    let p = Parser { tokens: lex(source)? }
+    expect(mut p, "package")?
+    let package_name = identifier(mut p)?
+    while take(mut p, ".") { package_name.push(".${identifier(mut p)?}") }
+    p.package_path = package_name.split(".")
+    separator(mut p)?
+    if take(mut p, "import") {
+        expect(mut p, "rego")?
+        expect(mut p, ".")?
+        expect(mut p, "v1")?
+        separator(mut p)?
+    }
+    let rules: Vec<Rule> = []
+    while !peek(p).is_empty() { rules.push(rule(mut p)?) }
+    let policy = Policy { package_name, rules }
+    validate(policy)?
+    policy
+}

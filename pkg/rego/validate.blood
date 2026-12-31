@@ -1,0 +1,89 @@
+namespace rego
+
+priv struct Scope {
+    line: u64
+    fallback: bool
+    locals: Set<str> = Set.new()
+    dependencies: Set<str> = Set.new()
+}
+
+priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, collection: bool) fails { Error } {
+    match expr {
+        .Literal(_) => (),
+        .Name(name) | .Qualified(name) => {
+            if scope.fallback { fail invalid(scope.line, "Expected a constant default") }
+            if expr is .Name(_) && (name == "input" || name == "data" || scope.locals.contains(name)) { return }
+            let partial = kinds.get(name) catch {
+                std.NotFound => fail invalid(scope.line, "Unbound name '$name'")
+            }
+            if partial && !collection { fail invalid(scope.line, "Use '$name' with count, in or some") }
+            let _ = scope.dependencies.insert(name.clone())
+        },
+        .Apply(op, args) => {
+            if scope.fallback { fail invalid(scope.line, "Expected a constant default") }
+            for i in 0..args.len() {
+                resolve(args[i], mut scope, kinds, op == "count" || (op == "in" && i == 1))?
+            }
+        },
+        .Object(_, args) | .Array(args) => {
+            for arg in args { resolve(arg, mut scope, kinds, false)? }
+        },
+    }
+}
+
+priv fn check_rule(rule: Rule, kinds: Map<str, bool>) -> Set<str> fails { Error } {
+    let scope = Scope { line: rule.line, fallback: rule.fallback }
+    for step in rule.body {
+        match step {
+            .Check(_, expr) => resolve(expr, mut scope, kinds, false)?,
+            .Each(name, expr) | .Bind(name, expr) => {
+                resolve(expr, mut scope, kinds, step is .Each(_, _))?
+                if name == "input" || name == "data" || kinds.contains(name) || !scope.locals.insert(name.clone()) {
+                    fail invalid(rule.line, "Duplicate or reserved binding '$name'")
+                }
+            },
+        }
+    }
+    resolve(rule.head, mut scope, kinds, false)?
+    scope.dependencies
+}
+
+/// Resolve after collecting all heads so forward references are legal. All
+/// clauses for one document must be acyclic, even unreachable clauses.
+priv fn validate(policy: Policy) fails { Error } {
+    let kinds: Map<str, bool> = Map.new()
+    let defaults: Set<str> = Set.new()
+    for rule in policy.rules {
+        if (kinds.get(rule.name) ?? rule.partial) != rule.partial {
+            fail invalid(rule.line, "Mixed complete and partial rules")
+        }
+        kinds.insert(rule.name.clone(), rule.partial)
+        if rule.fallback && !defaults.insert(rule.name.clone()) {
+            fail invalid(rule.line, "Duplicate default for '${rule.name}'")
+        }
+    }
+    let edges: Map<str, Vec<str>> = Map.new()
+    for rule in policy.rules {
+        let names = check_rule(rule, kinds)?
+        for name in names.items_view() { edges.push_entry(rule.name.clone(), name.clone()) }
+    }
+    let ready: Set<str> = Set.new()
+    while ready.len() < kinds.len() {
+        let before = ready.len()
+        for name in kinds.keys_view() {
+            if ready.contains(name) { continue }
+            let blocked = false
+            if edges.get_view(name) is .Some(deps) {
+                for dep in deps {
+                    if !ready.contains(dep) { blocked = true; break }
+                }
+            }
+            if !blocked { let _ = ready.insert(name.clone()) }
+        }
+        if ready.len() == before {
+            for rule in policy.rules {
+                if !ready.contains(rule.name) { fail invalid(rule.line, "Recursive dependency in '${rule.name}'") }
+            }
+        }
+    }
+}

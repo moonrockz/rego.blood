@@ -1,0 +1,77 @@
+namespace rego
+
+priv struct Token { text: str, line: u64 }
+
+priv fn letter(b: u8) -> bool { b == '_' || std.text.is_ascii_alpha(b) }
+
+/// Separators are inferred from token lines, except inside strings.
+priv fn lex(source: str) -> Vec<Token> fails { Error } {
+    let tokens: Vec<Token> = []
+    let line = 0u64
+    for text in source.lines() {
+        line += 1
+        let i = 0u64
+        loop {
+            if i == text.len() || text.byte(i) == '#' { break }
+            let b = text.byte(i)
+            let start = i
+            i += 1
+            if std.text.is_ascii_space(b) { continue }
+            if letter(b) {
+                while i < text.len() && (letter(text.byte(i)) || std.text.is_ascii_digit(text.byte(i))) { i += 1 }
+            } else if std.text.is_ascii_digit(b) || b == '-' {
+                while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+            } else if b == '"' {
+                loop {
+                    if i >= text.len() { fail invalid(line, "Unclosed string") }
+                    let c = text.byte(i)
+                    i += 1
+                    if c == '"' { break }
+                    if c == '\\' { i += 1 }
+                }
+            } else if b == ':' || b == '<' || b == '>' || b == '!' || b == '=' {
+                if i < text.len() && text.byte(i) == '=' { i += 1 }
+            } else if b >= 128 || !"(){}[],.;".contains(text[start..i]) {
+                fail invalid(line, "Unsupported character")
+            }
+            tokens.push(Token { text: text[start..i].clone(), line })
+        }
+    }
+    tokens.push(Token { text: "", line: line + 1 })
+    tokens
+}
+
+priv struct Parser { tokens: Vec<Token>, pos: u64 = 0, package_path: Vec<str> = [] }
+
+priv fn peek(p: Parser) -> str { p.tokens[p.pos].text.clone() }
+priv fn line(p: Parser) -> u64 { p.tokens[p.pos].line }
+priv fn take(mut p: Parser, text: str) -> bool {
+    if peek(p) != text { return false }
+    p.pos += 1
+    true
+}
+
+priv fn expect(mut p: Parser, text: str) fails { Error } {
+    if !take(mut p, text) { fail invalid(line(p), "Expected '$text', got '${peek(p)}'") }
+}
+
+priv fn identifier(mut p: Parser) -> str fails { Error } {
+    let word = peek(p)
+    if word.is_empty() || !letter(word.byte(0)) || word == "_" {
+        fail invalid(line(p), "Expected a name, got '$word'")
+    }
+    match word {
+        "if" | "in" | "not" | "some" | "every" | "with" | "default" | "else" |
+        "package" | "import" | "as" | "contains" | "true" | "false" | "null" =>
+            fail invalid(line(p), "Unexpected keyword '$word'"),
+        _ => (),
+    }
+    p.pos += 1
+    word
+}
+
+priv fn separator(mut p: Parser) fails { Error } {
+    if !take(mut p, ";") && line(p) == p.tokens[p.pos - 1].line {
+        fail invalid(line(p), "Expected a newline or ';'")
+    }
+}

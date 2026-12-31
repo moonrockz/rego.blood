@@ -1,0 +1,51 @@
+namespace rego
+
+/// Source lines are one-based. Evaluation failures never become a negative decision.
+@derive(Eq, Show)
+pub enum Error {
+    Invalid { line: u64, message: str }
+    UnknownRule(str)
+    Conflict(str)
+    Limit
+    Format
+    UnsupportedNumber(str)
+    InvalidData
+}
+
+priv enum Expr {
+    Literal(std.json.Value)
+    Name(str)
+    Qualified(str)
+    Apply(str, Vec<Expr>)
+    Object(Vec<str>, Vec<Expr>)
+    Array(Vec<Expr>)
+}
+
+priv enum Step {
+    Bind(str, Expr)
+    Each(str, Expr)
+    Check(bool, Expr)
+}
+
+priv struct Rule {
+    name: str
+    line: u64
+    fallback: bool
+    partial: bool
+    head: Expr
+    body: Vec<Step>
+}
+
+/// An immutable, validated module. Query by fully qualified data path.
+pub struct Policy {
+    pub package_name: str
+    priv rules: Vec<Rule>
+}
+
+priv fn invalid(line: u64, move message: str) -> Error {
+    .Invalid { line, message }
+}
+
+priv fn string(value: str) -> std.json.Value { .Str { value: value.clone() } }
+priv fn boolean(value: bool) -> std.json.Value { .Bool { value } }
+priv fn array(move values: Vec<std.json.Value>) -> std.json.Value { .List { items: values.items } }

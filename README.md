@@ -1,0 +1,123 @@
+# rego.blood
+
+Evaluate a [subset of OPA Rego v1](#supported-rego-subset) in Blood. Compile a
+module once and query its rules with different JSON inputs. The [library](pkg/rego)
+has no package dependencies or host capabilities. It never starts OPA or reads
+files. The [example CLI](examples/eval) owns file access.
+
+This is an early implementation. Check a policy against OPA before relying on
+it. The examples target [Moon-Lander](https://github.com/moonrockz/moon-lander-blood)
+request authorization and [Mission Control](https://github.com/moonrockz/mission-control-blood)
+document checks. Both applications can adopt the library independently.
+
+## Try two decisions
+
+Use Blood 0.0.28 and a native build toolchain. With mise, prefix each command
+with `mise x github:anomalyco/blood@0.0.28 --` if Blood is absent from your PATH.
+Run from the repository root.
+
+```sh
+blood run eval.main -- examples/gate.rego data.host.gate.allow examples/request.json examples/permissions.json
+# true
+blood run eval.main -- examples/reviews.rego data.kb.review.deny examples/documents.json
+# [{"path":"one.md","message":"Found 1 reviews, need 2."}]
+```
+
+The [gate](examples/gate.rego) checks each role against external permissions.
+Remove the analyst role from a copy of the request and the decision becomes
+`false`. The [review policy](examples/reviews.rego) collects findings. Give
+both documents two reviews and the result becomes `[]`.
+
+The CLI accepts `POLICY.rego data.package.rule INPUT.json [DATA.json]`. Exit 0
+means evaluation succeeded, including a false decision or the unquoted word
+`undefined`. Exit 1 reports errors on stderr. Exit 2 indicates incorrect usage.
+
+## Use from another Blood package
+
+Run these commands in a Blood 0.0.28 package. Review and pin the revision you
+want to use. Commit the generated dependency and lock file.
+
+```sh
+repo=https://github.com/moonrockz/rego.blood.git
+rev=$(git ls-remote "$repo" refs/heads/main | cut -f1)
+blood pkg add "$repo" --rev "$rev" --path pkg/rego
+```
+
+For a package named `shipping`, save this as `gate_tests.blood` and run
+`blood --frozen test`.
+
+```blood
+namespace shipping
+
+test "only reviewers may approve" {
+    let policy = rego.compile(r#"package shipping
+        default allow := false
+        allow if "reviewer" in input.roles
+    "#)?
+    let input = std.json.Value.parse(r#"{"roles":["reviewer"]}"#)?
+    let decision = rego.query(policy, "data.shipping.allow", input)?
+    assert decision is .Some(.Bool { value: true })
+}
+```
+
+- `rego.compile(source)` returns a validated `rego.Policy`. Syntax errors and
+  unsafe names identify a one-based source line. Rule checks use the head line.
+- `rego.query(policy, path, input)` uses empty base data and 100,000 steps.
+  `rego.evaluate(policy, path, input, data, budget)` accepts a JSON object
+  for base data and a fresh step budget. Reserve the first package segment
+  for the policy. For example, a module named `host.gate` can read
+  `data.permissions`, and external data containing a `host` key is rejected.
+- Both return `Option<std.json.Value>` and can fail with `rego.Error`. A
+  declared complete rule with no matching definition or default returns
+  `.None`. JSON null returns `.Some(.Null)`. A partial set yields an array of
+  distinct values, including an empty array when no clause matches. Treat
+  its order as unspecified.
+- Unknown rules, conflicting results, unsupported numbers, invalid base data,
+  formatting errors and exhausted limits are errors. For an authorization
+  gate, proceed only on an explicit boolean true. Handle failures separately.
+
+## Supported Rego subset
+
+| Area | Supported forms |
+| --- | --- |
+| Modules | One dotted package, optional `import rego.v1`, ASCII identifiers, `#` comments |
+| Rules | Complete values, constant defaults, multiple clauses, `if` with a single expression or a block, `contains` partial sets |
+| Bodies | Ordered `:=` bindings, `some x in collection`, `not`, comparisons, `in` including a literal set on its right |
+| Values | JSON null, booleans, strings, signed 64-bit integers, arrays, objects with quoted string keys |
+| References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access |
+| Built-ins | `count`, `object.get` with a string key, `startswith`, `endswith`, `contains`, `concat`, `sprintf` with %s for strings, %d for integers, %v for scalars and %%, plus `is_string`, `is_number`, `is_boolean`, `is_array`, `is_object`, `is_null` |
+
+Bind variables before use. Read partial sets directly as queries, or use
+them with `count`, `in` and `some`. Missing references and most built-in type
+mismatches yield undefined. Numeric inputs with fractions or exponents are
+rejected even in unused fields. Metadata comments are ignored.
+
+There is no general query parser, multi-module linking, unification, wildcard
+iteration, arithmetic, comprehensions, user functions, `else`, `with`, regex,
+or Wasm ABI. The parser and built-in diagnostics can differ from OPA.
+Policies are limited to 64 KiB and 64 statements per body. Nesting limits
+apply to parsing, evaluation and JSON. Steps charge rule branches, expression
+visits and result deduplication. Collection scans, allocation and built-in
+work can cost more than one step implies. Use trusted policies and bound
+input sizes in the host.
+
+## Verify
+
+```sh
+blood check
+blood lint
+blood test --engine native
+blood test --release
+blood build eval.main --release -o /tmp/rego-eval
+python3 conformance/compare.py /tmp/rego-eval
+```
+
+The last command needs Python 3 and OPA 1.23.0 on PATH. The [comparison
+suite](conformance/compare.py) runs the same policies and documents through
+both CLIs. It compares JSON types, ignores set order and distinguishes
+undefined from null. Passing these cases establishes compatibility for the
+tested decisions only.
+
+## License
+
+[Apache-2.0](LICENSE).

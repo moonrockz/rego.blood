@@ -1,0 +1,4 @@
+Workspace {
+    members: ["pkg/rego", "examples/eval"]
+    toolchain: "0.0.28"
+}

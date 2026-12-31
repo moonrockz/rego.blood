@@ -1,0 +1,136 @@
+namespace rego
+
+test "Moon-Lander style decisions read external permissions and fail closed on missing roles" {
+    let policy = compile(r#"package host.gate
+        default allow := false
+        allow if {
+            input.command in {"compare", "show"}
+            some role in input.roles
+            input.command in data.permissions[role]
+            not input.disabled
+        }
+    "#)?
+    let data = std.json.Value.parse(r#"{"permissions":{"reader":["compare"]}}"#)?
+    let good = std.json.Value.parse(r#"{"command":"compare","roles":["guest","reader"]}"#)?
+    let blocked = std.json.Value.parse(r#"{"command":"compare","roles":["reader"],"disabled":true}"#)?
+    for input in [blocked, std.json.Value.parse("{}")?, .Null] {
+        assert (evaluate(policy, "data.host.gate.allow", input, data, 500)? ?? .Null).as_bool() == .Some(false)
+    }
+    assert (evaluate(policy, "data.host.gate.allow", good, data, 500)? ?? .Null).as_bool() == .Some(true)
+    assert (try evaluate(policy, "data.host.gate.allow", good, data, 1)) is .Err(.Limit)
+    let collision = std.json.Value.parse(r#"{"host":{"gate":{"allow":true}}}"#)?
+    assert (try evaluate(policy, "data.host.gate.allow", good, collision, 500)) is .Err(.InvalidData)
+}
+
+test "Mission Control style findings use local bindings, formatting and set semantics" {
+    let policy = compile(r#"package check
+        # Both references are forward references
+        valid if count(data.check.deny) == 0
+        deny contains finding if {
+            some doc in input.documents
+            doc.type == "Decision"
+            actual := object.get(doc.fields, "reviews", 0)
+            actual < minimum
+            finding := {
+                "path": doc.path,
+                "message": sprintf("%s has %d of %d reviews", [doc.path, actual, minimum]),
+            }
+        }
+        minimum := 1
+    "#)?
+    let docs = std.json.Value.parse(r#"{"documents":[
+        {"path":"a","type":"Decision","fields":{}},
+        {"path":"b","type":"Decision","fields":{"reviews":1}},
+        {"path":"a","type":"Decision","fields":{"reviews":0}},
+        {"path":"c","type":"Report","fields":{}}
+    ]}"#)?
+    let result = query(policy, "data.check.deny", docs)? ?? .Null
+    assert result.len() == 1
+    assert result.at(0)?.get("path")?.as_str() == .Some("a")
+    assert result.at(0)?.get("message")?.as_str() == .Some("a has 0 of 1 reviews")
+    assert (query(policy, "data.check.valid", docs)?).is_none()
+    assert (query(policy, "data.check.valid", .Null)? ?? .Null).as_bool() == .Some(true)
+    assert (query(policy, "data.check.deny", .Null)? ?? .Null).encode() == "[]"
+}
+
+test "undefined, null, false and unknown entrypoints remain distinct" {
+    let policy = compile("package p\nvalue := input.x\npresent if input.x")?
+    assert query(policy, "data.p.value", .Null)?.is_none()
+    let input = std.json.Value.parse(r#"{"x":null}"#)?
+    assert query(policy, "data.p.value", input)? is .Some(.Null)
+    assert (query(policy, "data.p.present", input)? ?? .Null).as_bool() == .Some(true)
+    let negative = std.json.Value.parse(r#"{"x":false}"#)?
+    assert (query(policy, "data.p.value", negative)? ?? .Null).as_bool() == .Some(false)
+    assert query(policy, "data.p.present", negative)?.is_none()
+    assert (try query(policy, "data.other.value", input)) is .Err(.UnknownRule(_))
+    assert (try query(policy, "data.p.absent", input)) is .Err(.UnknownRule(_))
+}
+
+test "equal object results coalesce but different complete results conflict" {
+    let policy = compile(r#"package p
+        answer := {"x": 1, "y": false}
+        answer := {"y": false, "x": 1}
+        answer := 2 if input
+    "#)?
+    assert (query(policy, "data.p.answer", boolean(false))? ?? .Null).len() == 2
+    assert (try query(policy, "data.p.answer", boolean(true))) is .Err(.Conflict("answer"))
+}
+
+test "nested iteration preserves bindings and negation" {
+    let policy = compile(r#"package p
+        labels contains concat("/", [team.name, user.id]) if {
+            some team in input
+            some user in team.users
+            not user.suspended
+        }
+    "#)?
+    let input = std.json.Value.parse(r#"[
+        {"name":"a","users":[{"id":"1","suspended":true},{"id":"2"}]},
+        {"name":"b","users":[{"id":"3","suspended":false}]}
+    ]"#)?
+    assert (query(policy, "data.p.labels", input)? ?? .Null).encode() == r#"["a/2","b/3"]"#
+}
+
+test "comparison retains large integers and refuses unsupported numbers" {
+    let policy = compile("package p\nsame := input == 9007199254740993")?
+    let input = std.json.Value.parse("9007199254740992")?
+    assert (query(policy, "data.p.same", input)? ?? .Null).as_bool() == .Some(false)
+    let decimal = std.json.Value.parse("0.25")?
+    assert (try query(policy, "data.p.same", decimal)) is .Err(.UnsupportedNumber(_))
+}
+
+test "type predicates, string literals and array indexing" {
+    let policy = compile(r##"package p
+        ok if {
+            is_object(input)
+            is_array(input.names)
+            s := input.names[0]
+            is_string(s)
+            startswith(s, "é#")
+            contains(s, "\"")
+            endswith(s, "a")
+            count(s) == 4
+            not input.names[1]
+            is_boolean(false)
+            is_null(null)
+            is_number(-1)
+        }
+    "##)?
+    let input = std.json.Value.parse(r#"{"names":["é#\"a"]}"#)?
+    assert (query(policy, "data.p.ok", input)? ?? .Null).as_bool() == .Some(true)
+}
+
+test "reject unsafe, recursive, conflicting and unsupported policies at compile time" {
+    for source in [
+        "p := x", "p := data.demo.input", "p if { not missing }", "p := q\nq := p",
+        "p if data.demo.p", "p contains 1\np := 2",
+        "default p := false\ndefault p := true", "default p := input.flag",
+        "p if { a := 1; a := 2 }", "p if { }", "p if { true", "p if",
+        "p := typo(input)", "p := count(1,2)", "p := input[_]",
+        "p := \"unterminated", "p := true garbage", "p := 1.2", "p := 1 + 2",
+        "p := object.get", "p := data", "p := input.é", "p if 1 in {",
+    ] {
+        assert (try compile("package demo\n$source")).is_err()
+    }
+    assert (try compile("package demo\n\np := missing")) is .Err(.Invalid { line: 3, .. })
+}

@@ -1,0 +1,6 @@
+{
+  "documents": [
+    {"type": "Decision", "path": "one.md", "fields": {"reviews": 1}},
+    {"type": "Decision", "path": "two.md", "fields": {"reviews": 2}}
+  ]
+}

@@ -1,0 +1,93 @@
+namespace rego
+
+/// Rego considers false and undefined to be failed predicates. A null
+/// document, an empty collection and zero all succeed.
+priv fn holds(result: Option<std.json.Value>) -> bool {
+    let .Some(value) = result else { return false }
+    value.as_bool() ?? true
+}
+
+priv fn lookup(value: std.json.Value, key: std.json.Value) -> Option<std.json.Value> {
+    if key.as_str() is .Some(field) { return (try value.get(field)).ok() }
+    if key.as_u64() is .Some(i) { return (try value.at(i)).ok() }
+    .None
+}
+
+priv fn members(value: std.json.Value) -> Vec<std.json.Value> {
+    let result: Vec<std.json.Value> = []
+    match value {
+        .Object { values, .. } => {
+            for i in 0..value.len() { result.push(values.get(i).clone()) }
+        },
+        .List { items } => {
+            for i in 0..items.len() { result.push(items.get(i).clone()) }
+        },
+        _ => (),
+    }
+    result
+}
+
+priv fn rank(value: std.json.Value) -> u8 {
+    match value {
+        .Null => 0,
+        .Bool { value: b } => if b { 2 } else { 1 },
+        .Number { .. } => 3,
+        .Str { .. } => 4,
+        .List { .. } => 5,
+        .Object { .. } => 6,
+    }
+}
+
+priv fn sorted_keys(value: std.json.Value) -> Vec<str> {
+    let result: Vec<str> = []
+    if value is .Object { keys, .. } {
+        for i in 0..value.len() { result.push(keys.get(i).clone()) }
+    }
+    result.sort()
+    result
+}
+
+/// Compare JSON structurally, independent of object insertion order.
+priv fn compare(a: std.json.Value, b: std.json.Value) -> Ordering {
+    if rank(a) != rank(b) { return rank(a).cmp(rank(b)) }
+    if a.is_number() { return (a.as_i64() ?? 0).cmp(b.as_i64() ?? 0) }
+    if a.is_str() { return std.text.cmp(a.as_str() ?? "", b.as_str() ?? "") }
+    if a.is_array() || a.is_object() {
+        let left = sorted_keys(a)
+        let right = sorted_keys(b)
+        for i in 0..std.num.min(a.len(), b.len()) {
+            let order = if a.is_array() {
+                compare(a.at(i) ?? .Null, b.at(i) ?? .Null)
+            } else {
+                let key_order = std.text.cmp(left[i], right[i])
+                if key_order != .Equal { return key_order }
+                compare(a.get(left[i]) ?? .Null, b.get(right[i]) ?? .Null)
+            }
+            if order != .Equal { return order }
+        }
+        return a.len().cmp(b.len())
+    }
+    .Equal
+}
+
+/// Reject values outside this engine's exact numeric domain before evaluation.
+/// In particular, never round a large identifier through binary floating point.
+priv fn check_document(value: std.json.Value, depth: u64) fails { Error } {
+    if depth > 64 { fail .Limit }
+    match value {
+        .Number { .. } => {
+            if value.as_i64().is_none() { fail .UnsupportedNumber(value.encode()) }
+        },
+        .Object { keys, values } => {
+            let seen: Set<str> = Set.new()
+            for i in 0..value.len() {
+                if !seen.insert(keys.get(i).clone()) { fail .Conflict(keys.get(i).clone()) }
+                check_document(values.get(i), depth + 1)?
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() { check_document(items.get(i), depth + 1)? }
+        },
+        _ => (),
+    }
+}

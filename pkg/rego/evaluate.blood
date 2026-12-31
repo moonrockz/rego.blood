@@ -1,0 +1,123 @@
+namespace rego
+
+priv struct Evaluation {
+    input: std.json.Value
+    data: std.json.Value
+    remaining: u64
+    cache: Map<str, Option<std.json.Value>> = Map.new()
+}
+
+priv fn tick(mut state: Evaluation, depth: u64) fails { Error } {
+    if state.remaining == 0 || depth > 128 { fail .Limit }
+    state.remaining -= 1
+}
+
+priv fn evaluate_expr(policy: Policy, mut state: Evaluation, locals: Map<str, std.json.Value>, expr: Expr, depth: u64) -> Option<std.json.Value> fails { Error } {
+    tick(mut state, depth)?
+    match expr {
+        .Literal(value) => .Some(value.clone()),
+        .Qualified(name) => document(policy, mut state, name, depth + 1)?,
+        .Name(name) => {
+            if name == "input" { return .Some(state.input.clone()) }
+            if name == "data" { return .Some(state.data.clone()) }
+            if locals.lookup(name) is .Some(value) { return .Some(value.clone()) }
+            document(policy, mut state, name, depth + 1)?
+        },
+        .Object(keys, args) => {
+            let values: Vec<std.json.Value> = []
+            for arg in args {
+                let .Some(value) = evaluate_expr(policy, mut state, locals, arg, depth + 1)? else { return .None }
+                values.push(value.clone())
+            }
+            .Some(.Object { keys: keys.clone().items, values: values.items })
+        },
+        .Array(args) | .Apply(_, args) => {
+            let values: Vec<std.json.Value> = []
+            for arg in args {
+                let .Some(value) = evaluate_expr(policy, mut state, locals, arg, depth + 1)? else { return .None }
+                values.push(value.clone())
+            }
+            if expr is .Apply(op, _) { return builtin(op, values)? }
+            .Some(array(values))
+        },
+    }
+}
+
+priv struct Answers {
+    name: str
+    partial: bool
+    values: Vec<std.json.Value> = []
+}
+
+/// Each iteration has its own bindings. Successful branches contribute one
+/// head value, even when that value is false or null.
+priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, move locals: Map<str, std.json.Value>, mut answers: Answers, depth: u64) fails { Error } {
+    tick(mut state, depth)?
+    for i in start..rule.body.len() {
+        match rule.body[i] {
+            .Check(negated, expr) => {
+                let result = evaluate_expr(policy, mut state, locals, expr, depth + 1)?
+                if holds(result) == negated { return }
+            },
+            .Bind(name, expr) => {
+                let .Some(value) = evaluate_expr(policy, mut state, locals, expr, depth + 1)? else { return }
+                locals.insert(name.clone(), value.clone())
+            },
+            .Each(name, expr) => {
+                let .Some(items) = evaluate_expr(policy, mut state, locals, expr, depth + 1)? else { return }
+                for item in members(items) {
+                    let branch = locals.clone()
+                    branch.insert(name.clone(), item.clone())
+                    solve(policy, mut state, rule, i + 1, branch, mut answers, depth + 1)?
+                }
+                return
+            },
+        }
+    }
+    let .Some(value) = evaluate_expr(policy, mut state, locals, rule.head, depth + 1)? else { return }
+    for previous in answers.values {
+        tick(mut state, depth)?
+        if compare(previous, value) == .Equal { return }
+        if !answers.partial { fail .Conflict(answers.name.clone()) }
+    }
+    answers.values.push(value.clone())
+}
+
+priv fn document(policy: Policy, mut state: Evaluation, name: str, depth: u64) -> Option<std.json.Value> fails { Error } {
+    if state.cache.lookup(name) is .Some(cached) { return cached.clone() }
+    let answers = Answers { name: name.clone(), partial: false }
+    let fallback: Option<u64> = .None
+    let found = false
+    for i in 0..policy.rules.len() {
+        let rule = policy.rules[i]
+        if rule.name != name { continue }
+        found = true
+        answers.partial = rule.partial
+        if rule.fallback { fallback = .Some(i); continue }
+        solve(policy, mut state, rule, 0, Map.new(), mut answers, depth + 1)?
+    }
+    if !found { fail .UnknownRule(name.clone()) }
+    if answers.values.is_empty() && fallback is .Some(i) {
+        solve(policy, mut state, policy.rules[i], 0, Map.new(), mut answers, depth + 1)?
+    }
+    let result = if answers.partial { .Some(array(answers.values)) } else { answers.values.get_cloned(0) }
+    state.cache.insert(name.clone(), result.clone())
+    result
+}
+
+/// Evaluate a declared rule with JSON input, external base data and a fresh
+/// evaluation budget. None means undefined. Partial sets are returned as arrays.
+pub fn evaluate(policy: Policy, query: str, input: std.json.Value, data: std.json.Value, budget: u64) -> Option<std.json.Value> fails { Error } {
+    let prefix = "data.${policy.package_name}."
+    if !query.starts_with(prefix) { fail .UnknownRule(query.clone()) }
+    if !data.is_object() || data.get_view(policy.package_name.split(".")[0]).is_some() { fail .InvalidData }
+    check_document(input, 0)?
+    check_document(data, 0)?
+    let state = Evaluation { input: input.clone(), data: data.clone(), remaining: budget }
+    document(policy, mut state, query[prefix.len()..].clone(), 0)?
+}
+
+/// Evaluate with an empty base document and a 100,000-step budget.
+pub fn query(policy: Policy, path: str, input: std.json.Value) -> Option<std.json.Value> fails { Error } {
+    evaluate(policy, path, input, .Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }, 100000)?
+}

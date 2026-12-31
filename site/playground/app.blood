@@ -55,6 +55,25 @@ ready if {
             path: "data.launch.ready"
         }
     }
+    if index == 3 {
+        return State {
+            sample: index
+            policy: r#"package limits
+
+limit := units.parse_bytes("2MiB")
+
+oversize := [name |
+  some name, size in input
+  units.parse_bytes(size) > limit
+]"#
+            input: r#"{
+  "api": "512KiB",
+  "worker": "3MiB",
+  "agent": "1.5MiB"
+}"#
+            path: "data.limits.oversize"
+        }
+    }
     State {
         sample: 0
         policy: r#"package access
@@ -164,7 +183,7 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
     v.div(class: "console") { v =>
         v.div(class: "toolbar") { v =>
             v.div(class: "samples", role: "group", label: "Load example") { v =>
-                let labels = ["Access control", "Document review", "Launch check"]
+                let labels = ["Access control", "Document review", "Launch check", "Size limits"]
                 for i in 0..labels.len() {
                     v.el("button", key: labels[i], class: "sample") { v =>
                         v.attr("type", "button")

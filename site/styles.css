@@ -131,6 +131,10 @@ footer a:last-child { margin-left:auto }
   footer { gap:14px; font-size:12px; margin-top:48px }
   footer a:last-child { margin-left:0 }
 }
+@media(max-width:480px) {
+  .samples { display:grid; grid-template-columns:1fr 1fr; gap:0 12px }
+  .sample { min-height:44px }
+}
 @media(max-width:380px) {
   .btn { padding:0 10px; font-size:13px }
   .sample { font-size:11px }

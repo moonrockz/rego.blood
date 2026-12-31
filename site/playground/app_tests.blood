@@ -5,6 +5,11 @@ test "the browser handles all samples and recomputes decisions after an edit" {
     assert t.state().output == "true"
     assert t.click("Document review")
     assert t.state().output == r#"["one.md"]"#
+    assert t.click("Size limits")
+    assert t.state().output == r#"["worker"]"#
+    assert t.input("input.json", r#"{"worker":"2MiB"}"#)
+    assert t.click("run")
+    assert t.state().output == "[]"
     assert t.click("Launch check")
     assert t.state().output == "false"
     assert t.input("input.json", r#"{"fuel":81,"alerts":[]}"#)

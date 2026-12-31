@@ -26,7 +26,7 @@ priv fn start(mut v: web.View<()>) {
             v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
             v.text(" and Git. Create a library package or skip the first two lines in an existing project. The revision below includes the Rego features in the reference.")
         }
-        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev c4f95044553c6e53046a0a242b8a96ddf30310b9 --path pkg/rego")
+        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev b88a8b248463dca62b9032e72d928cd14e6fd393 --path pkg/rego")
         v.p { v => v.text("Commit package.blood and package.lock together. The evaluator needs no host capabilities. Your app decides where the policy and JSON come from.") }
         v.h2 { v => v.text("2. Test a decision") }
         v.p { v => v.text("Save this test beside package.blood. Change the namespace if your package has a different name.") }
@@ -63,13 +63,13 @@ priv fn reference(mut v: web.View<()>) {
         snippet(mut v, "Blood", "let decision = rego.query(policy, \"data.access.allow\", input)?")
         v.p { v => v.text("A path starts with data, followed by the package and a declared rule. The input is a std.json.Value. A query uses empty base data and a fresh budget of 100,000 steps.") }
         snippet(mut v, "Blood", "let decision = rego.evaluate(policy, path, input, data, 5000)?")
-        v.p { v => v.text("Supply an external JSON object and a step budget with evaluate. Keep the first package segment reserved for policy rules. For example, package host.gate can read data.permissions. Supplying a host key is an error.") }
+        v.p { v => v.text("Supply an external JSON object and a step budget with evaluate. Keep the first package segment reserved for policy rules. For example, package host.gate can read data.permissions. Supplying a host key is an error. To leave input undefined, use rego.evaluate_optional(policy, path, .None, data, 5000). A supplied JSON null is .Some(.Null).") }
         v.h2 { v => v.text("Handle results") }
-        v.p { v => v.text("Both functions return Option<std.json.Value>. A complete rule without a match or default yields .None. JSON null yields .Some(.Null). A partial set becomes an array of distinct values in unspecified order.") }
+        v.p { v => v.text("The evaluators return Option<std.json.Value>. A complete rule without a match or default yields .None. JSON null yields .Some(.Null). A partial set becomes an array of distinct values in unspecified order.") }
         v.p { v => v.text("Only an explicit boolean true should authorize a request. Handle rego.Error separately. An unknown rule, invalid data, conflicting results, formatting failure, unsupported number or exhausted limit can all stop evaluation.") }
         v.h2(id: "language") { v => v.text("Supported Rego v1 subset") }
         v.h3 { v => v.text("Rules and expressions") }
-        v.p { v => v.text("Use a dotted package, optional import rego.v1, complete rules, defaults and contains rules. Write if with a single expression or a block. Use := to assign a local name. The = operator binds a fresh name on either side or checks equality when both sides are known. Write statements in evaluation order. Use not for negation, in for membership and some x in collection for iteration.") }
+        v.p { v => v.text("Use complete rules, dotted rule names, defaults, else chains, functions, contains rules and keyed object rules. Write if with a single expression or a block. Use := to assign a local name. The = operator binds a fresh name on either side, matches array and object patterns or checks equality when both sides are known. Write statements in evaluation order. Use not for negation, in for membership and some x in collection for iteration.") }
         snippet(mut v, "review.rego", r#"package review
 
 deny contains doc.path if {
@@ -85,15 +85,27 @@ passing contains i if {
   points * 2 + input.bonus >= 10
 }"#)
         v.p { v => v.text("With scores [3, 5, 4] and a bonus of 1, only the score at index 1 passes. Query data.scores.passing to get [1].") }
+        v.h3 { v => v.text("Collections and conditions") }
+        v.p { v => v.text("Use some to find a match and every to check all members. Both can bind a key and a value. Array comprehensions keep duplicate values. Set comprehensions remove them. Object comprehensions require string keys.") }
+        snippet(mut v, "limits.rego", r#"package limits
+
+limit := units.parse_bytes("2MiB")
+
+oversize := [name |
+  some name, size in input
+  units.parse_bytes(size) > limit
+]"#)
+        v.p { v => v.text("Choose Size limits in the playground. Change the worker size from 3MiB to 2MiB and run it again. The array becomes empty because no artifact exceeds the limit.") }
+        v.p { v => v.text("Import future.keywords.and or future.keywords.or to use logical conditions. An and expression binds more tightly than or. Variables declared inside a condition block stay local to that block.") }
         v.h3 { v => v.text("Data and built-ins") }
         v.p { v => v.text("Use JSON strings, null, booleans, signed 64-bit integers, arrays and objects with quoted string keys. References can access input, external data and sibling rules. Partial sets support count, in and some.") }
-        v.p { v => v.text("Arithmetic supports addition, subtraction, multiplication, exact integer division and remainder. Division by zero yields undefined. A fractional quotient or overflow raises UnsupportedNumber.") }
+        v.p { v => v.text("Arithmetic supports addition, subtraction, multiplication, exact integer division and remainder. Division by zero yields undefined. A fractional quotient or overflow raises UnsupportedNumber. The units.parse and units.parse_bytes functions accept decimal and binary prefixes. Only units.parse_bytes truncates a fractional result.") }
         v.p { v => v.text("Use object.get with a single key or an array of path segments. Collection operations include sort, min, max, sum, product, array.concat, array.reverse, array.slice, array.flatten and numbers.range.") }
         v.p { v => v.text("String functions include startswith, endswith, contains, concat, lower, upper, split, substring, replace and sprintf. Formatting accepts %s for strings, %d for integers, %v for scalars and %% for a literal percent.") }
         v.h3 { v => v.text("Limits and compatibility") }
         v.p { v => v.text("The engine accepts up to 64 KiB of policy source and 64 statements per body. Steps count branches, expression visits, range elements and deduplication. Bound input sizes and use trusted policies. The budget does not cap memory or elapsed time.") }
-        v.p { v => v.text("The current subset excludes fractions, exponents, structural unification, comprehensions, user functions, else, with and multiple modules. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
-        v.p { v => v.text("The current baseline matches 391 of 2,538 upstream Rego v1 cases from OPA 1.23.0. The evaluator rejects 1,576 others. The test adapter cannot yet run the remaining 571 cases.") }
+        v.p { v => v.text("The current subset excludes fractional JSON numbers, arbitrary nested sets, general two-way unification, with overrides and multiple modules. Functions use named or wildcard parameters and JSON values. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
+        v.p { v => v.text("The current baseline matches 926 of 2,538 upstream Rego v1 cases from OPA 1.23.0. The evaluator rejects 1,084 others. The test adapter cannot yet run the remaining 528 cases.") }
         v.p { v =>
             v.text("Compare your policy with OPA before adoption. See the ")
             v.link("$REPO/tree/main/conformance") { v => v.text("compatibility checks") }

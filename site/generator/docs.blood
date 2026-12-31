@@ -26,7 +26,7 @@ priv fn start(mut v: web.View<()>) {
             v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
             v.text(" and Git. Create a library package or skip the first two lines in an existing project. The revision below includes the Rego features in the reference.")
         }
-        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev 70943c73aca6de5529e236e32355bece51af8e32 --path pkg/rego")
+        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev 0ba9bc2daa3926c88bde84cab04f919eaa0ffb55 --path pkg/rego")
         v.p { v => v.text("Commit package.blood and package.lock together. The evaluator needs no host capabilities. Your app decides where the policy and JSON come from.") }
         v.h2 { v => v.text("2. Test a decision") }
         v.p { v => v.text("Save this test beside package.blood. Change the namespace if your package has a different name.") }
@@ -63,7 +63,7 @@ priv fn reference(mut v: web.View<()>) {
         v.p { v => v.text("Pass a list of source strings to link several modules. Rules in the same package are visible across files. Import aliases apply to the file that declares them. You can query any linked package by its full data path.") }
         v.h2 { v => v.text("Query a rule") }
         snippet(mut v, "Blood", "let decision = rego.query(policy, \"data.access.allow\", input)?")
-        v.p { v => v.text("A path starts with data, followed by the package and a declared rule. The input is a std.json.Value. A query uses empty base data and a fresh budget of 100,000 steps.") }
+        v.p { v => v.text("Use data followed by the package and a declared rule. Querying the package itself returns its defined documents and omits functions. The input is a std.json.Value. A query uses empty base data and a fresh budget of 100,000 steps.") }
         snippet(mut v, "Blood", "let decision = rego.evaluate(policy, path, input, data, 5000)?")
         v.p { v => v.text("Supply an external JSON object and a step budget with evaluate. Keep the first package segment reserved for policy rules. For example, package host.gate can read data.permissions. Supplying a host key is an error. To leave input undefined, use rego.evaluate_optional(policy, path, .None, data, 5000). A supplied JSON null is .Some(.Null).") }
         v.h2 { v => v.text("Handle results") }
@@ -113,15 +113,33 @@ result := [before, proposed, after] if {
             v.link("$REPO/tree/main/examples/publish") { v => v.text("two-module publish gate") }
             v.text(" for a version check that imports shared rules.")
         }
+        v.h3 { v => v.text("Test a network restriction") }
+        snippet(mut v, "network.rego", r#"package network
+
+trusted(ip) := net.cidr_contains("192.0.2.0/24", ip)
+allowed := trusted(input.ip)
+preview := result if {
+  result := allowed with trusted as true
+}"#)
+        v.p { v =>
+            v.text("Run this policy with the input below and query data.network. You should see allowed set to false and preview set to true. Change the IP to 192.0.2.17 and both become true. The ")
+            v.link("$REPO/blob/main/examples/access.rego") { v => v.text("access example") }
+            v.text(" also checks expiration and inherited roles.")
+        }
+        snippet(mut v, "input.json", r#"{"ip":"198.51.100.1"}"#)
+        v.p { v => v.text("A with replacement applies only to the modified statement. Use a value or a function with the same number of parameters. The replacement can call the original. Calls to time.now_ns and http.send require replacements because the evaluator has no host clock or network access.") }
         v.h3 { v => v.text("Data and built-ins") }
         v.p { v => v.text("Use JSON strings, null, booleans, signed 64-bit integers, arrays and objects with quoted string keys. References can access input, external data and sibling rules. Partial sets support count, in and some.") }
         v.p { v => v.text("Arithmetic supports addition, subtraction, multiplication, exact integer division and remainder. Division by zero yields undefined. A fractional quotient or overflow raises UnsupportedNumber. The units.parse and units.parse_bytes functions accept decimal and binary prefixes. Only units.parse_bytes truncates a fractional result.") }
         v.p { v => v.text("Use object.get with a single key or an array of path segments. Merge nested objects with object.union, select keys with object.filter and test containment with object.subset. Collection operations include sort, min, max, sum, product, array.concat, array.reverse, array.slice, array.flatten and numbers.range.") }
         v.p { v => v.text("String operations include interpolation, raw multiline strings, indexof_n, strings.replace_n, format_int and sprintf. Other built-ins support glob patterns, semantic versions, Base64, hex and URL query encoding.") }
+        v.p { v => v.text("Check IPv4 and IPv6 networks with net.cidr_is_valid, net.cidr_contains, net.cidr_intersects and net.cidr_contains_matches. Merge prefixes with net.cidr_merge. Expansion with net.cidr_expand is limited to 65,536 addresses and the remaining step budget.") }
+        v.p { v => v.text("Use graph.reachable to collect vertices and graph.reachable_paths to trace routes. Select nested fields with json.filter or json.remove. Check and convert JSON strings with json.is_valid, json.unmarshal, json.marshal and json.marshal_with_options.") }
+        v.p { v => v.text("Use time.parse_rfc3339_ns for an instant and time.parse_duration_ns for a duration. Both return integer nanoseconds. Calendar operations use UTC and include time.date, time.clock, time.weekday, time.add_date and time.diff. The time.parse_ns function supports RFC 3339 layouts.") }
         v.h3 { v => v.text("Limits and compatibility") }
         v.p { v => v.text("The engine accepts up to 64 modules, 64 KiB per module, 1 MiB of combined source and 64 statements per body. The playground accepts one module. Steps count branches, expression visits, range elements and deduplication. Bound input sizes and use trusted policies. The budget does not cap memory or elapsed time.") }
-        v.p { v => v.text("The current subset excludes fractional JSON numbers, arbitrary nested sets, general two-way unification and function overrides. Functions use named or wildcard parameters and JSON values. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
-        v.p { v => v.text("The current baseline matches 1,232 of 2,538 upstream Rego v1 cases from OPA 1.23.0. The evaluator rejects 886 others. The test adapter cannot yet run the remaining 420 cases.") }
+        v.p { v => v.text("The current subset excludes fractional JSON numbers, arbitrary nested sets and general two-way unification. Functions accept JSON arguments and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
+        v.p { v => v.text("The current baseline matches 1,504 of 2,538 upstream Rego v1 cases from OPA 1.23.0. The evaluator rejects 708 others. The test adapter cannot yet run the remaining 326 cases.") }
         v.p { v =>
             v.text("Compare your policy with OPA before adoption. See the ")
             v.link("$REPO/tree/main/conformance") { v => v.text("compatibility checks") }

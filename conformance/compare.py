@@ -103,6 +103,39 @@ def main(binary, root):
                 compare(binary, publish / "gate.rego", f"data.publish.{rule}", path,
                         publish / "data.json", modules=[publish / "checks.rego"])
                 count += 1
+    access = json.loads((EXAMPLES / "access.json").read_text())
+    for changes in (
+        {},
+        {"ip": "2001:db8:1::9"},
+        {"ip": "198.51.100.1"},
+        {"ip": "invalid"},
+        {"role": "reader"},
+        {"now": "2026-12-31T13:30:00Z"},
+        {"now": "2026-12-31T13:29:59.999999999Z"},
+        {"now": "2026-12-31T10:59:59-01:00"},
+        {"ttl": "invalid"},
+        {"roles": {"reviewer": ["reviewer", "ops"], "ops": ["deploy"], "deploy": []}},
+    ):
+        path.write_text(json.dumps(access | changes))
+        for query in ("data.access.allow", "data.access.preview", "data.access"):
+            compare(binary, EXAMPLES / "access.rego", query, path)
+            count += 1
+
+    policy.write_text("""package networks
+        valid := [net.cidr_is_valid(block) | some block in input]
+        merged := net.cidr_merge(input)
+    """)
+    for blocks in (
+        ["192.0.2.1/024", "192.0.3.0/24"],
+        ["::/0", "192.0.2.1/32"],
+        ["::ffff:10.0.0.0/104", "11.1.1.1/8"],
+        ["::1/012", "1:2:3:4:5:6:7:8/128"],
+        ["01.2.3.4/32", "1::2::3/48", "::/129", "bad"],
+    ):
+        path.write_text(json.dumps(blocks))
+        for rule in ("valid", "merged"):
+            compare(binary, policy, f"data.networks.{rule}", path, partial=rule == "merged")
+            count += 1
     print(f"{count} decisions matched OPA")
 
 

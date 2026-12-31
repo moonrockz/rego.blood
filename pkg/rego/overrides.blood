@@ -1,5 +1,21 @@
 namespace rego
 
+priv enum Mock {
+    Constant(std.json.Value)
+    Function(str)
+}
+
+priv fn callable(name: str, scope: Scope) -> Option<str> {
+    if scope.functions.contains(name) { return .Some("call:$name") }
+    if builtin_arity(name).is_some() { return .Some(name.clone()) }
+    .None
+}
+
+priv fn arity(op: str, scope: Scope) -> u64 fails { Error } {
+    if op.starts_with("call:") { return scope.functions.get(op[5..]) ?? fail .Format }
+    builtin_arity(op) ?? fail .Format
+}
+
 priv fn resolve_changes(changes: Vec<Expr>, mut scope: Scope, kinds: Map<str, bool>) -> Vec<Expr> fails { Error } {
     let out: Vec<Expr> = []
     let i = 0u64
@@ -8,8 +24,28 @@ priv fn resolve_changes(changes: Vec<Expr>, mut scope: Scope, kinds: Map<str, bo
         let path = target.as_str() ?? fail .Format
         let replacement = changes[i + 1]
         let as_set = set_expr(replacement, scope, kinds)
+        let name = if path.starts_with("@") { path[1..].clone() } else { path.clone() }
+        if (!path.starts_with("@") || scope.functions.contains(name)) && callable(name, scope) is .Some(op) {
+            let redirect: Option<str> = match replacement {
+                .Name(other) | .Qualified(other) => callable(other, scope),
+                _ => .None,
+            }
+            if redirect is .Some(other) {
+                if arity(op, scope)? != arity(other, scope)? || set_operation(op) != set_operation(other) {
+                    fail invalid(scope.line, "Incompatible function replacement")
+                }
+                if other.starts_with("call:") { let _ = scope.dependencies.insert(other[5..].clone()) }
+                out.push(.Literal(string("#redirect:$op")))
+                out.push(.Literal(string(other)))
+            } else {
+                if as_set != set_operation(op) { fail invalid(scope.line, "Incompatible set replacement") }
+                out.push(.Literal(string("#constant:$op")))
+                out.push(resolve(replacement, mut scope, kinds, .Collection)?)
+            }
+            i += 2
+            continue
+        }
         if path.starts_with("@") {
-            let name = path[1..]
             let prefix = "$name."
             for other in kinds.keys_view() {
                 if other.starts_with(prefix) { fail invalid(scope.line, "Override a leaf document directly") }
@@ -61,20 +97,42 @@ priv fn overridden(policy: Policy, mut state: Evaluation, locals: Map<str, std.j
     // retaining outer overrides, then charge the parent for all nested work.
     let nested = Evaluation {
         input: state.input.clone(), data: state.data.clone(),
-        overrides: state.overrides.clone(), remaining: 0
+        mocks: state.mocks.clone(), overrides: state.overrides.clone(), remaining: 0
     }
     let i = 0u64
     while i + 1 < args.len() {
         let .Literal(target) = args[i] else { fail .Format }
         let path = target.as_str() ?? fail .Format
         let .Some(value) = evaluate_expr(policy, mut state, locals, args[i + 1], depth)? else { return .None }
-        if path.starts_with("@") { nested.overrides.insert(path[1..].clone(), value.clone()) }
+        if path.starts_with("#redirect:") {
+            let target_op = value.as_str() ?? fail .Format
+            nested.mocks.insert(path[10..].clone(), .Function(target_op.clone()))
+        } else if path.starts_with("#constant:") {
+            nested.mocks.insert(path[10..].clone(), .Constant(value.clone()))
+        } else if path.starts_with("@") { nested.overrides.insert(path[1..].clone(), value.clone()) }
         else if path.starts_with("data.") { nested.data = put_path(nested.data, path.split("."), 1, value)? }
         else { nested.input = .Some(put_path(nested.input ?? .Null, path.split("."), 1, value)?) }
         i += 2
     }
     nested.remaining = state.remaining
     let result = evaluate_expr(policy, mut nested, locals, args[i], depth)?
+    state.remaining = nested.remaining
+    result
+}
+
+// A replacement may delegate to the original. Hide this binding for the
+// duration of the call, and isolate any documents read in that environment.
+priv fn mocked(policy: Policy, mut state: Evaluation, op: str, args: Vec<std.json.Value>, depth: u64) -> Option<std.json.Value> fails { Error } {
+    let mock = state.mocks.get(op) ?? fail .Format
+    if mock is .Constant(value) { return .Some(value.clone()) }
+    let .Function(other) = mock else { fail .Format }
+    if !other.starts_with("call:") { return builtin(other, args, mut state.remaining)? }
+    let nested = Evaluation {
+        input: state.input.clone(), data: state.data.clone(), overrides: state.overrides.clone(),
+        mocks: state.mocks.clone(), remaining: state.remaining
+    }
+    let _ = nested.mocks.remove(op)
+    let result = invoke(policy, mut nested, other[5..].clone(), args, depth)?
     state.remaining = nested.remaining
     result
 }

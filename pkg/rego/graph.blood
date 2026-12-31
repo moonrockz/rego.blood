@@ -1,0 +1,61 @@
+namespace rego
+
+// A path stops at a leaf, a missing neighbor or a cycle. Track visits per
+// branch so two routes through the same vertex remain distinct.
+priv fn graph_paths(graph: std.json.Value, node: std.json.Value, mut path: Vec<std.json.Value>, mut seen: Set<str>, mut output: Vec<std.json.Value>, mut remaining: u64) fails { Error } {
+    spend(mut remaining)?
+    if path.len() >= 64 { fail .Limit }
+    let edges = lookup(graph, node)
+    // OPA seeds the first edge before checking for repeated vertices.
+    let repeated = for prior in path {
+        if compare(prior, node) == .Equal { break true }
+    } else { false }
+    if edges.is_none() || (path.len() > 1 && repeated) {
+        if !path.is_empty() { save_path(path, mut seen, mut output) }
+        return
+    }
+    let adjacent = edges ?? .Null
+    path.push(node.clone())
+    if !adjacent.is_array() || adjacent.len() == 0 { save_path(path, mut seen, mut output) }
+    else {
+        for next in members(adjacent) {
+            graph_paths(graph, next, mut path, mut seen, mut output, mut remaining)?
+        }
+    }
+    let _ = path.pop() ?? fail .Format
+}
+
+priv fn save_path(path: Vec<std.json.Value>, mut seen: Set<str>, mut output: Vec<std.json.Value>) {
+    let value = array(path.clone())
+    if seen.insert(value.encode()) { output.push(value) }
+}
+
+priv fn reachable(graph: std.json.Value, initial: std.json.Value, paths: bool, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    if !graph.is_object() || !initial.is_array() { return .None }
+    let seen: Set<str> = Set.new()
+    let output: Vec<std.json.Value> = []
+    if paths {
+        let path: Vec<std.json.Value> = []
+        for node in members(initial) {
+            graph_paths(graph, node, mut path, mut seen, mut output, mut remaining)?
+        }
+    } else {
+        let pending = members(initial)
+        while !pending.is_empty() {
+            spend(mut remaining)?
+            let node = pending.pop() ?? fail .Format
+            let .Some(key) = node.as_str() else { continue }
+            if !seen.insert(key.clone()) { continue }
+            let .Some(edges) = lookup(graph, node) else { continue }
+            output.push(node.clone())
+            if edges.is_array() {
+                for next in members(edges) {
+                    spend(mut remaining)?
+                    pending.push(next.clone())
+                }
+            }
+        }
+    }
+    output.sort_by { a, b => compare(a, b) }
+    .Some(array(output))
+}

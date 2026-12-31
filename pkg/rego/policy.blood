@@ -9,6 +9,9 @@ pub enum Error {
     Limit
     Format
     UnsupportedNumber(str)
+    UnmockedBuiltin(str)
+    UnsupportedTimeZone(str)
+    UnsupportedTimeLayout(str)
     InvalidData
 }
 
@@ -36,6 +39,7 @@ priv struct Rule {
     line: u64
     fallback: bool
     partial: bool
+    set_result: bool = false
     keyed: bool = false
     alternative: bool = false
     params: Vec<str> = []

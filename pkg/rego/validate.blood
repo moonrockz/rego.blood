@@ -10,20 +10,53 @@ priv struct Scope {
     dependencies: Set<str> = Set.new()
 }
 
+priv fn set_operation(op: str) -> bool {
+    op == "graph.reachable" || op == "graph.reachable_paths" || op == "set" || op == "object.keys" || op == "net.cidr_merge" ||
+        op == "net.cidr_expand" || op.starts_with("net.cidr_contains_matches")
+}
+
+// Track set results through output operands and simple aliases before
+// validating consumers, which may appear earlier in the module.
+priv fn infer_sets(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) {
+    for step in steps {
+        match step {
+            .Modified(inner, _) => infer_sets(inner, mut scope, kinds),
+            .Bind(name, expr) => {
+                if set_expr(expr, scope, kinds) { let _ = scope.sets.insert(name.clone()) }
+            },
+            .Unify(left, right) => {
+                if left is .Name(name) && set_expr(right, scope, kinds) { let _ = scope.sets.insert(name.clone()) }
+                if right is .Name(name) && set_expr(left, scope, kinds) { let _ = scope.sets.insert(name.clone()) }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn returns_set(rule: Rule, kinds: Map<str, bool>) -> bool {
+    if rule.partial { return true }
+    let scope = Scope { line: rule.line, fallback: false }
+    if rule.head is .Name(_) { infer_sets(rule.body, mut scope, kinds) }
+    set_expr(rule.head, scope, kinds)
+}
+
 priv fn set_expr(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> bool {
     match expr {
         .Name(name) => scope.sets.contains(name) || (kinds.get(name) ?? false),
         .Qualified(name) => kinds.get(name) ?? false,
-        .Apply(op, _) | .Query(op, _, _, _) => op == "set" || op == "object.keys",
+        .Apply(op, _) | .Query(op, _, _, _) => set_operation(op),
         _ => false,
     }
 }
 
 @derive(Copy)
-priv enum Context { Value, Collection, Predicate }
+priv enum Context { Value, Collection, Predicate, Json }
 
 priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Context) -> Expr fails { Error } {
     if !(context is .Collection) && set_expr(expr, scope, kinds) {
+        if context is .Json {
+            return .Apply("sort", [resolve(expr, mut scope, kinds, .Collection)?])
+        }
         fail invalid(scope.line, "Expected a JSON value, got a set")
     }
     match expr {
@@ -89,6 +122,10 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             let compiled: Vec<Expr> = []
             let method = op.clone()
             let is_set = !args.is_empty() && set_expr(args[0], scope, kinds)
+            if op == "net.cidr_contains_matches" {
+                if is_set { method.push("#left") }
+                if set_expr(args[1], scope, kinds) { method.push("#right") }
+            }
             if op == "object.subset" {
                 if set_expr(args[1], scope, kinds) { method = "set-subset" }
                 else if is_set { method = "invalid-subset" }
@@ -105,15 +142,16 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             }
             for i in 0..args.len() {
                 let allow_set = match op {
-                    "#interpolate" | "strings.any_prefix_match" | "strings.any_suffix_match" | "object.subset" => true,
+                    "net.cidr_merge" | "net.cidr_contains_matches" | "#interpolate" | "strings.any_prefix_match" | "strings.any_suffix_match" | "object.subset" => true,
                     "count" | "sum" | "product" | "min" | "max" | "sort" | "is_set" | "type_name" |
                     "is_array" | "is_number" | "is_boolean" | "is_string" | "is_object" | "is_null" |
                     "==" | "!=" | "keys" => true,
-                    "index" => i == 0,
-                    "concat" | "object.filter" | "object.remove" | "in" | "#entry" => i == 1,
+                    "index" => i == 0 || !is_set,
+                    "graph.reachable" | "graph.reachable_paths" | "json.filter" | "json.remove" | "concat" | "object.filter" | "object.remove" | "in" | "#entry" => i == 1,
                     _ => false,
                 }
                 let usage = if logical { Context.Predicate } else if allow_set { Context.Collection } else { Context.Value }
+                if i == 0 && (op == "graph.reachable" || op == "graph.reachable_paths" || op == "json.marshal" || op == "json.marshal_with_options") { usage = .Json }
                 let arg = resolve(args[i], mut scope, kinds, usage)?
                 if op == "#interpolate" && set_expr(args[i], scope, kinds) {
                     compiled.push(.Apply("#format-set", [arg]))
@@ -123,7 +161,8 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
         },
         .Object(_, args) | .Array(args) => {
             let values: Vec<Expr> = []
-            for arg in args { values.push(resolve(arg, mut scope, kinds, .Value)?) }
+            let child = if context is .Json { Context.Json } else { Context.Value }
+            for arg in args { values.push(resolve(arg, mut scope, kinds, child)?) }
             if expr is .Object(keys, _) { return .Object(keys.clone(), values) }
             return .Array(values)
         },
@@ -287,21 +326,27 @@ priv fn validate(mut policy: Policy) fails { Error } {
             if builtin_arity(rule.name).is_some() { fail invalid(rule.line, "Cannot redefine built-in") }
             functions.insert(rule.name.clone(), rule.params.len())
         }
-        let returns_set = rule.partial || match rule.head {
-            .Apply(op, _) | .Query(op, _, _, _) => op == "set" || op == "object.keys",
-            _ => false,
-        }
-        if returns_set && !rule.params.is_empty() { fail invalid(rule.line, "Unsupported set-valued function") }
-        if (kinds.get(rule.name) ?? returns_set) != returns_set {
-            fail invalid(rule.line, "Mixed complete and partial rules")
-        }
-        if returns_set && rule.name.contains(".") {
-            let parts = rule.name.split(".")
-            for i in 1..parts.len() { let _ = set_parents.insert(std.text.join(parts.slice(0, i), ".")) }
-        }
-        kinds.insert(rule.name.clone(), returns_set)
+        kinds.insert(rule.name.clone(), rule.partial)
         if rule.fallback && !defaults.insert(rule.name.clone()) {
             fail invalid(rule.line, "Duplicate default for '${rule.name}'")
+        }
+    }
+    loop {
+        let changed = false
+        for rule in policy.rules {
+            if !(kinds.get(rule.name) ?? false) && returns_set(rule, kinds) {
+                kinds.insert(rule.name.clone(), true)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    for rule in mut policy.rules {
+        rule.set_result = kinds.get(rule.name) ?? false
+        if rule.set_result && !rule.params.is_empty() { fail invalid(rule.line, "Unsupported set-valued function") }
+        if rule.set_result && rule.name.contains(".") {
+            let parts = rule.name.split(".")
+            for i in 1..parts.len() { let _ = set_parents.insert(std.text.join(parts.slice(0, i), ".")) }
         }
     }
     let edges: Map<str, Vec<str>> = Map.new()
@@ -315,8 +360,8 @@ priv fn validate(mut policy: Policy) fails { Error } {
         }
         rule.body = check_body(rule.body, mut scope, kinds)?
         rule.head = resolve(rule.head, mut scope, kinds, if rule.partial { .Value } else { .Collection })?
-        if !rule.partial && set_expr(rule.head, scope, kinds) && !(kinds.get(rule.name) ?? false) {
-            fail invalid(rule.line, "Unsupported indirect set result")
+        if !rule.partial && set_expr(rule.head, scope, kinds) != rule.set_result {
+            fail invalid(rule.line, "Mixed set and value results")
         }
         // Nested set fields are converted to arrays only for JSON export.
         // A dynamic read of the parent would lose the field's Rego type.

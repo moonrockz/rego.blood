@@ -1,0 +1,136 @@
+namespace rego
+
+// Index paths by their next segment at each level. A path ending at this
+// node takes precedence over any longer paths sharing the same prefix.
+priv fn select_json(value: std.json.Value, paths: Vec<Vec<std.json.Value>>, active: Vec<u64>, depth: u64, keep: bool, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    if depth > 64 { fail .Limit }
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for index in active {
+        spend(mut remaining)?
+        let path = paths[index]
+        if depth == path.len() {
+            if keep { return .Some(value.clone()) }
+            return .None
+        }
+        if path[depth].as_str() is .Some(field) { groups.push_entry(field.clone(), index) }
+    }
+    if !value.is_array() && !value.is_object() { return .Some(value.clone()) }
+    let fields: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for key in members(keys(value)) {
+        spend(mut remaining)?
+        // Pointers always refer to original indices, even after removal.
+        let field = key.as_str() ?? key.encode()
+        if keep && !groups.contains(field) { continue }
+        let child = lookup(value, key) ?? fail .Format
+        if groups.get_view(field) is .Some(indices) {
+            let .Some(selected) = select_json(child, paths, indices, depth + 1, keep, mut remaining)? else { continue }
+            values.push(selected.clone())
+        } else { values.push(child.clone()) }
+        if value.is_object() { fields.push(field.clone()) }
+    }
+    if value.is_array() { return .Some(array(values)) }
+    .Some(.Object { keys: fields.items, values: values.items })
+}
+
+priv fn json_paths(obj: std.json.Value, filters: std.json.Value, keep: bool, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    if !obj.is_object() || !filters.is_array() { return .None }
+    let paths: Vec<Vec<std.json.Value>> = []
+    let active: Vec<u64> = []
+    for path in members(filters) {
+        spend(mut remaining)?
+        let parts: Vec<std.json.Value> = []
+        if path.as_str() is .Some(s) {
+            if s.is_empty() { continue }
+            let start = 0u64
+            while start < s.len() && s.byte(start) == '/' { start += 1 }
+            for piece in s[start..].clone().split("/") {
+                spend(mut remaining)?
+                parts.push(string(piece.replace("~1", "/").replace("~0", "~")))
+            }
+        } else if path.is_array() { parts = members(path) }
+        else { return .None }
+        if parts.is_empty() { continue }
+        active.push(paths.len())
+        paths.push(parts)
+    }
+    select_json(obj, paths, active, 0, keep, mut remaining)?
+}
+
+priv struct JsonStyle {
+    pretty: bool = false
+    indent: str = "\t"
+    prefix: str = ""
+}
+
+priv fn json_style(options: std.json.Value) -> Option<JsonStyle> {
+    if !options.is_object() { return .None }
+    let style = JsonStyle {}
+    for field in sorted_keys(options) {
+        let v = options.get(field) ?? return .None
+        match field {
+            "indent" => style.indent = (v.as_str() ?? return .None).clone(),
+            "prefix" => style.prefix = (v.as_str() ?? return .None).clone(),
+            "pretty" => style.pretty = v.as_bool() ?? return .None,
+            _ => return .None,
+        }
+    }
+    if options.get_view("pretty").is_none() { style.pretty = options.len() > 0 }
+    .Some(style)
+}
+
+priv fn json_scalar(value: std.json.Value) -> str {
+    value.encode().replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+        .replace("\u{2028}", "\\u2028").replace("\u{2029}", "\\u2029")
+}
+
+priv fn json_line(mut out: str, style: JsonStyle, depth: u64) fails { Error } {
+    if !style.pretty { return }
+    if out.len() + style.prefix.len() + depth * style.indent.len() > 1048576 { fail .Limit }
+    out.push("\n")
+    out.push(style.prefix)
+    for i in 0..depth { out.push(style.indent) }
+}
+
+priv fn write_json(mut out: str, value: std.json.Value, style: JsonStyle, depth: u64, mut remaining: u64) fails { Error } {
+    if depth > 64 || out.len() > 1048576 { fail .Limit }
+    spend(mut remaining)?
+    if !value.is_array() && !value.is_object() { out.push(json_scalar(value)); return }
+    out.push(if value.is_object() { "{" } else { "[" })
+    let first = true
+    for key in members(keys(value)) {
+        if !first { out.push(",") }
+        first = false
+        json_line(mut out, style, depth + 1)?
+        if value.is_object() {
+            out.push(json_scalar(key))
+            out.push(if style.pretty { ": " } else { ":" })
+        }
+        let child = lookup(value, key) ?? fail .Format
+        write_json(mut out, child, style, depth + 1, mut remaining)?
+    }
+    if !first { json_line(mut out, style, depth)? }
+    out.push(if value.is_object() { "}" } else { "]" })
+}
+
+priv fn json_op(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    if op == "json.filter" || op == "json.remove" {
+        return json_paths(args[0], args[1], op == "json.filter", mut remaining)?
+    }
+    if op == "json.is_valid" || op == "json.unmarshal" {
+        let .Some(s) = args[0].as_str() else { return .None }
+        let parsed = (try std.json.Value.parse(s)).ok()
+        if op == "json.is_valid" { return .Some(boolean(parsed.is_some())) }
+        if parsed is .Some(value) { check_document(value, 0)? }
+        return parsed
+    }
+    let style = JsonStyle {}
+    if op == "json.marshal_with_options" {
+        let .Some(selected) = json_style(args[1]) else { return .None }
+        style = selected.clone()
+    }
+    let out = if style.pretty { style.prefix.clone() } else { "" }
+    write_json(mut out, args[0], style, 0, mut remaining)?
+    if out.len() > 1048576 { fail .Limit }
+    .Some(string(out))
+}

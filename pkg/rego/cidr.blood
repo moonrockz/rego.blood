@@ -1,0 +1,225 @@
+namespace rego
+
+// Store only the significant bits, prefixed by the address family. Lexical
+// order then puts a network directly before all of its descendants.
+priv fn binary_digits(n: u64, width: u64) -> str {
+    let bits = ""
+    let v = n
+    for i in 0..width {
+        bits = if v % 2 == 0 { "0$bits" } else { "1$bits" }
+        v = v / 2
+    }
+    bits
+}
+
+priv fn ip_number(s: str, base: u64) -> Option<u64> {
+    if s.is_empty() || s.len() > 4 { return .None }
+    let n = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let digit = if b >= '0' && b <= '9' { b.to_u64() - 48 }
+            else if b >= 'a' && b <= 'f' { b.to_u64() - 87 }
+            else if b >= 'A' && b <= 'F' { b.to_u64() - 55 }
+            else { return .None }
+        if digit >= base { return .None }
+        n = n * base + digit
+    }
+    .Some(n)
+}
+
+priv fn ipv4_bits(s: str) -> Option<str> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let bits = ""
+    for part in parts {
+        if part.len() > 1 && part.starts_with("0") { return .None }
+        let .Some(n) = ip_number(part, 10) else { return .None }
+        if n > 255 { return .None }
+        bits.push(binary_digits(n, 8))
+    }
+    .Some(bits)
+}
+
+priv fn ipv6_groups(s: str, tail: bool) -> Option<str> {
+    let bits = ""
+    if s.is_empty() { return .Some(bits) }
+    let groups = s.split(":")
+    for i in 0..groups.len() {
+        if tail && i + 1 == groups.len() && groups[i].contains(".") {
+            let .Some(v4) = ipv4_bits(groups[i]) else { return .None }
+            bits.push(v4)
+        } else {
+            let .Some(n) = ip_number(groups[i], 16) else { return .None }
+            bits.push(binary_digits(n, 16))
+        }
+    }
+    .Some(bits)
+}
+
+priv fn ip_bits(address: str) -> Option<str> {
+    if !address.contains(":") { return ipv4_bits(address) }
+    if (try address.find("::")).ok() is .Some(at) {
+        let .Some(left) = ipv6_groups(address[0..at], false) else { return .None }
+        let .Some(right) = ipv6_groups(address[at + 2..], true) else { return .None }
+        if left.len() + right.len() >= 128 { return .None }
+        return .Some("$left${binary_digits(0, 128 - left.len() - right.len())}$right")
+    }
+    let .Some(bits) = ipv6_groups(address, true) else { return .None }
+    if bits.len() != 128 { return .None }
+    .Some(bits.clone())
+}
+
+@derive(Copy)
+priv enum IpMode { Network, AddressOrNetwork, Merge }
+
+priv fn network(s: str, mode: IpMode) -> Option<str> {
+    let slash = s.find("/") ?? s.len()
+    if slash > 45 { return .None }
+    let .Some(bits) = ip_bits(s[0..slash]) else { return .None }
+    let width = bits.len()
+    if slash < s.len() {
+        let pos = slash + 1
+        while pos + 1 < s.len() && s.byte(pos) == '0' { pos += 1 }
+        let .Some(prefix) = ip_number(s[pos..], 10) else { return .None }
+        if prefix > width { return .None }
+        width = prefix
+    } else if mode is .Network { return .None }
+    let start = 0u64
+    if bits.len() == 128 {
+        // IPv4-mapped IPv6 becomes IPv4 only if the mask retains the marker.
+        if width >= 96 && bits.starts_with("${binary_digits(0, 80)}1111111111111111") { start = 96 }
+        else if slash == s.len() && mode is .Merge { return .None }
+        else { return .Some("6${bits[0..width]}") }
+    }
+    let v4 = bits[start..width]
+    if slash == s.len() && mode is .Merge {
+        // OPA applies the classful default mask to bare IPv4 addresses.
+        let n = if v4.starts_with("0") { 8u64 } else if v4.starts_with("10") { 16u64 } else { 24u64 }
+        return .Some("4${v4[0..n]}")
+    }
+    .Some("4$v4")
+}
+
+priv fn ip_text(prefix: str, suffix: u64) -> str {
+    let v4 = prefix.starts_with("4")
+    let width = if v4 { 32u64 } else { 128u64 }
+    let size = if v4 { 8u64 } else { 16u64 }
+    let bits = "${prefix[1..]}${binary_digits(suffix, width + 1 - prefix.len())}"
+    let fields: Vec<str> = []
+    let run = 0u64
+    let best = 1u64
+    let start = 0u64
+    for i in 0..(width / size) {
+        let n = 0u64
+        for j in 0..size { n = n * 2 + (bits.byte(i * size + j).to_u64() - 48) }
+        if v4 { fields.push("$n"); continue }
+        run = if n == 0 { run + 1 } else { 0 }
+        if run > best { best = run; start = i + 1 - run }
+        let text = format_integer(std.json.Value.from_u64(n), std.json.Value.from_u64(16)) ?? .Null
+        fields.push((text.as_str() ?? "").clone())
+    }
+    if v4 { return std.text.join(fields, ".") }
+    if best == 1 { return std.text.join(fields, ":") }
+    let left = std.text.join(fields.slice(0, start), ":")
+    let right = std.text.join(fields.slice(start + best, fields.len()), ":")
+    "$left::$right"
+}
+
+priv fn merge_networks(value: std.json.Value, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    if !value.is_array() { return .None }
+    let prefixes: Vec<str> = []
+    for item in members(value) {
+        spend(mut remaining)?
+        let .Some(s) = item.as_str() else { return .None }
+        let .Some(prefix) = network(s, .Merge) else { return .None }
+        prefixes.push(prefix.clone())
+    }
+    prefixes.sort()
+    let stack: Vec<str> = []
+    for prefix in prefixes {
+        let current = prefix.clone()
+        if !stack.is_empty() && current.starts_with(stack[stack.len() - 1]) { continue }
+        // Fold adjacent siblings, then try the resulting parent again.
+        while !stack.is_empty() && current.len() > 1 {
+            let prev = stack[stack.len() - 1]
+            let end = current.len() - 1
+            if prev.len() != current.len() || prev[0..end] != current[0..end] { break }
+            let _ = stack.pop() ?? fail .Format
+            current = current[0..end].clone()
+        }
+        stack.push(current)
+    }
+    // The merge built-in compares IPv4 ranges in the mapped IPv6 space.
+    // A larger IPv6 network can therefore already cover the IPv4 results.
+    let mapped = "6${binary_digits(0, 80)}1111111111111111"
+    let covered = for prefix in stack {
+        if mapped.starts_with(prefix) { break true }
+    } else { false }
+    let result: Vec<std.json.Value> = []
+    for prefix in stack {
+        if covered && prefix.starts_with("4") { continue }
+        result.push(string("${ip_text(prefix, 0)}/${prefix.len() - 1}"))
+    }
+    result.sort_by { a, b => compare(a, b) }
+    .Some(array(result))
+}
+
+priv struct NetworkEntry { prefix: str, key: std.json.Value }
+
+priv fn network_entries(value: std.json.Value, as_set: bool, first: bool, mut remaining: u64) -> Option<Vec<NetworkEntry>> fails { Error } {
+    let result: Vec<NetworkEntry> = []
+    if !value.is_array() && !value.is_object() && !value.is_str() { return .None }
+    let indices: Vec<std.json.Value> = if value.is_str() { [value.clone()] } else { members(keys(value)) }
+    for index in indices {
+        spend(mut remaining)?
+        let entry = if value.is_str() { value.clone() } else { lookup(value, index) ?? fail .Format }
+        let item = if entry.is_array() { entry.at(0) ?? .Null } else { entry.clone() }
+        let .Some(s) = item.as_str() else { return .None }
+        let .Some(prefix) = network(s, if first { IpMode.Network } else { IpMode.AddressOrNetwork }) else { return .None }
+        result.push(NetworkEntry { prefix: prefix.clone(), key: if as_set { entry } else { index.clone() } })
+    }
+    .Some(result)
+}
+
+priv fn cidr(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    if op == "net.cidr_merge" { return merge_networks(args[0], mut remaining)? }
+    if op.starts_with("net.cidr_contains_matches") {
+        let .Some(left) = network_entries(args[0], op.contains("#left"), true, mut remaining)? else { return .None }
+        let .Some(right) = network_entries(args[1], op.contains("#right"), false, mut remaining)? else { return .None }
+        let pairs: Vec<std.json.Value> = []
+        for a in left {
+            for b in right {
+                spend(mut remaining)?
+                if b.prefix.starts_with(a.prefix) { pairs.push(array([a.key.clone(), b.key.clone()])) }
+            }
+        }
+        pairs.sort_by { a, b => compare(a, b) }
+        return .Some(array(pairs))
+    }
+    let .Some(s) = args[0].as_str() else {
+        if op == "net.cidr_is_valid" { return .Some(boolean(false)) }
+        return .None
+    }
+    let parsed = network(s, .Network)
+    if op == "net.cidr_is_valid" { return .Some(boolean(parsed.is_some())) }
+    let .Some(a) = parsed else { return .None }
+    if op == "net.cidr_expand" {
+        let width = if a.starts_with("4") { 32u64 } else { 128u64 }
+        let count = 1u64
+        for i in 0..(width + 1 - a.len()) {
+            if count > remaining / 2 || count >= 65536 { fail .Limit }
+            count *= 2
+        }
+        let items: Vec<std.json.Value> = []
+        for i in 0..count {
+            spend(mut remaining)?
+            items.push(string(ip_text(a, i)))
+        }
+        items.sort_by { x, y => compare(x, y) }
+        return .Some(array(items))
+    }
+    let .Some(other) = args[1].as_str() else { return .None }
+    let intersects = op == "net.cidr_intersects"
+    let .Some(b) = network(other, if intersects { IpMode.Network } else { IpMode.AddressOrNetwork }) else { return .None }
+    .Some(boolean(b.starts_with(a) || intersects && a.starts_with(b)))
+}

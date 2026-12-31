@@ -2,6 +2,17 @@ namespace rego
 
 priv fn builtin_arity(name: str) -> Option<u64> {
     match name {
+        "to_number" => .Some(1),
+        "graph.reachable" | "graph.reachable_paths" => .Some(2),
+        "json.is_valid" | "json.unmarshal" | "json.marshal" => .Some(1),
+        "json.filter" | "json.remove" | "json.marshal_with_options" => .Some(2),
+        "time.now_ns" => .Some(0),
+        "time.date" | "time.clock" | "time.weekday" | "time.parse_duration_ns" | "time.parse_rfc3339_ns" => .Some(1),
+        "time.diff" | "time.parse_ns" => .Some(2),
+        "time.add_date" => .Some(4),
+        "http.send" => .Some(1),
+        "net.cidr_is_valid" | "net.cidr_merge" | "net.cidr_expand" => .Some(1),
+        "net.cidr_contains" | "net.cidr_intersects" | "net.cidr_contains_matches" => .Some(2),
         "glob.match" | "strings.split_n" | "numbers.range_step" | "object.get" | "array.slice" | "replace" | "substring" => .Some(3),
         "base64.encode" | "base64.decode" | "base64.is_valid" | "base64url.encode" | "base64url.encode_no_pad" |
         "base64url.decode" | "hex.encode" | "hex.decode" | "urlquery.encode" | "urlquery.decode" |
@@ -66,10 +77,26 @@ priv fn format_message(pattern: str, args: std.json.Value) -> Option<std.json.Va
 }
 
 priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    // The evaluator has no clock or network capability.
+    if op == "time.now_ns" || op == "http.send" { fail .UnmockedBuiltin(op.clone()) }
+    if op.starts_with("time.") { return time_op(op, args)? }
     if op == "#entry" { return .Some(array(args.clone())) }
     if op == "set" { return .Some(unique(args, mut remaining)?) }
+    if op.starts_with("json.") && op != "json.pointer_escape" { return json_op(op, args, mut remaining)? }
+    if op.starts_with("net.cidr_") { return cidr(op, args, mut remaining)? }
     let a = args[0]
     match op {
+        "graph.reachable" | "graph.reachable_paths" => return reachable(a, args[1], op == "graph.reachable_paths", mut remaining)?,
+        "to_number" => {
+            if a.is_null() || a.is_bool() { return .Some(std.json.Value.from_i64(if a.as_bool() ?? false { 1 } else { 0 })) }
+            if a.is_number() { return .Some(a.clone()) }
+            let .Some(s) = a.as_str() else { return .None }
+            if s.is_empty() || std.text.is_ascii_space(s.byte(0)) || std.text.is_ascii_space(s.byte(s.len() - 1)) { return .None }
+            let parsed = std.json.Value.parse(s) ?? return .None
+            if !parsed.is_number() { return .None }
+            check_document(parsed, 0)?
+            return .Some(parsed)
+        },
         "object.keys" | "object.filter" | "object.remove" | "object.union" | "object.union_n" |
         "object.subset" | "set-subset" => return object_op(op, args, mut remaining)?,
         "invalid-subset" => return .None,

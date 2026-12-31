@@ -13,7 +13,7 @@ import yaml
 
 REVISION = "7c0ba9de299900febb624e46c8255fdf97847b12"
 BASELINE = Path(__file__).with_name("passing.txt")
-QUERY = re.compile(r"(data(?:\.\w+){2,})\s*=\s*(\w+)")
+QUERY = re.compile(r"(data(?:\.\w+)+)\s*=\s*(\w+)")
 UNDEFINED = object()
 
 
@@ -58,7 +58,12 @@ def evaluate(binary, root, case):
     if not case.get("modules"):
         return "outside: module count", ""
     if "input_term" in case:
-        return "outside: Rego input", ""
+        # Preserve the original number spelling and document bytes. Some
+        # Rego terms contain sets or trailing commas and aren't JSON.
+        try:
+            json.loads(case["input_term"])
+        except json.JSONDecodeError:
+            return "outside: Rego input", ""
     match = QUERY.fullmatch(case["query"])
     if not match:
         return "outside: query", ""
@@ -82,10 +87,14 @@ def evaluate(binary, root, case):
     policy.write_text(module)
     args = [binary, policy, path]
     for key, default in (("input", None), ("data", {})):
+        doc = root / f"{key}.json"
+        if key == "input" and "input_term" in case:
+            doc.write_text(case["input_term"])
+            args.append(doc)
+            continue
         if key == "input" and key not in case:
             args.append("--no-input")
             continue
-        doc = root / f"{key}.json"
         doc.write_text(json.dumps(case.get(key, default), ensure_ascii=False, allow_nan=False))
         args.append(doc)
     for index, extra in enumerate(case["modules"][1:], 1):

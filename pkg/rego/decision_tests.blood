@@ -1,0 +1,127 @@
+namespace rego
+
+test "CIDR operations canonicalize mapped addresses, masks and merged siblings" {
+    let policy = compile(r#"package p
+        blocks := net.cidr_merge({"::ffff:10.0.0.0/104", "11.1.1.1/08", "2001:db8::1/64"})
+        covered := net.cidr_merge(["::/0", "10.0.0.0/8"])
+        valid := net.cidr_is_valid(input)
+        ok if {
+            is_set(blocks)
+            net.cidr_contains("10.0.0.0/8", "::ffff:10.1.2.3")
+            not net.cidr_contains("::/0", "10.0.0.1")
+            net.cidr_intersects("2001:db8::1/64", "2001:db8::/48")
+        }
+    "#)?
+    assert (query(policy, "data.p.blocks", .Null)? ?? .Null).encode() == r#"["10.0.0.0/7","2001:db8::/64"]"#
+    assert (query(policy, "data.p.covered", .Null)? ?? .Null).encode() == r#"["::/0"]"#
+    assert (query(policy, "data.p.ok", .Null)? ?? .Null).as_bool() == .Some(true)
+    for s in ["::1/129", ":::/1", "010.0.0.0/8", "1::2::3/96", "example.org"] {
+        assert (query(policy, "data.p.valid", string(s))? ?? .Null).as_bool() == .Some(false)
+    }
+}
+
+test "CIDR matching preserves collection keys and expansion checks limits first" {
+    let policy = compile(r#"package p
+        pairs := net.cidr_contains_matches({"office": ["192.0.2.0/24", 1]}, {"192.0.2.4", "10.0.0.1"})
+        ips := net.cidr_expand(input)
+    "#)?
+    assert (query(policy, "data.p.pairs", .Null)? ?? .Null).encode() == r#"[["office","192.0.2.4"]]"#
+    assert (query(policy, "data.p.ips", string("::3/127"))? ?? .Null).encode() == r#"["::2","::3"]"#
+    assert (try query(policy, "data.p.ips", string("::/0"))) is .Err(.Limit)
+    assert (try evaluate(policy, "data.p.ips", string("10.0.0.0/24"), std.json.Value.parse("{}")?, 100)) is .Err(.Limit)
+}
+
+test "mock functions delegate to original calls without contaminating document caches" {
+    let policy = compile(r#"package p
+        length("special") := 8
+        length(x) := count(x) if x != "special"
+        sizes := s if { s := {count(x) | some x in ["special", "abc", "z"]} }
+        result := [a, b, c] if {
+            a := count("hi")
+            b := count("hi") with count as 9
+            c := count("hi")
+        }
+        fixed := x if { x := time.now_ns() with time.now_ns as 10 }
+        raw := time.now_ns()
+        mock := v if { v := sizes with count as length }
+    "#)?
+    assert (query(policy, "data.p.mock", .Null)? ?? .Null).encode() == "[1,3,8]"
+    assert (query(policy, "data.p.result", .Null)? ?? .Null).encode() == "[2,9,2]"
+    assert (query(policy, "data.p.fixed", .Null)? ?? .Null).encode() == "10"
+    assert (try query(policy, "data.p.raw", .Null)) is .Err(.UnmockedBuiltin(_))
+    assert (try compile("package p\nok if { true with count as concat }")).is_err()
+}
+
+test "linked mocks resolve imports and restore the original function inside a replacement" {
+    let policy = compile_modules([r#"package service
+        import data.helper as h
+        via(x) := h.f(x) + 1
+        out := [before, mock, after] if {
+            before := h.answer
+            mock := h.answer with h.f as via
+            after := h.answer
+        }
+    "#, "package helper\nf(x) := x * 2\nanswer := f(3)"])?
+    assert (query(policy, "data.service.out", .Null)? ?? .Null).encode() == "[6,7,6]"
+}
+
+test "package queries omit functions and undefined rules and preserve empty namespaces" {
+    let policy = compile(r#"package a.b
+        child.twice(x) := x + x
+        answer := child.twice(21)
+        missing := input.x
+        flags contains "z"
+        flags contains "a"
+    "#)?
+    let actual = query(policy, "data.a", .Null)? ?? .Null
+    let expected = std.json.Value.parse(r#"{"b":{"child":{},"answer":42,"flags":["a","z"]}}"#)?
+    assert compare(actual, expected) == .Equal
+    let linked = compile_modules(["package a.b", "package p\nresult := data.a.b"])?
+    assert (query(linked, "data.p", .Null)? ?? .Null).encode() == r#"{"result":{}}"#
+}
+
+test "JSON selection uses original array positions and unescapes pointers exactly once" {
+    let policy = compile(r#"package p
+        kept := json.filter(input, {"/a~1b/2/~0", ["a/b", "0"]})
+        rest := json.remove(input, ["a~1b/0", "a~1b/2", "a~1b/2/~0"])
+        encoded := json.marshal({"z": {3, 1}, "a": "<&>"})
+        again := json.unmarshal(encoded)
+        pretty := json.marshal_with_options([1], {"prefix": ">", "indent": "  "})
+    "#)?
+    let input = std.json.Value.parse(r#"{"a/b":[1,2,{"~":3,"keep":4}]}"#)?
+    assert (query(policy, "data.p.kept", input)? ?? .Null).encode() == r#"{"a/b":[1,{"~":3}]}"#
+    assert (query(policy, "data.p.rest", input)? ?? .Null).encode() == r#"{"a/b":[2]}"#
+    assert (query(policy, "data.p.encoded", input)? ?? .Null).as_str() == .Some(r#"{"a":"\u003c\u0026\u003e","z":[1,3]}"#)
+    assert (query(policy, "data.p.again", input)? ?? .Null).encode() == r#"{"a":"<&>","z":[1,3]}"#
+    assert (query(policy, "data.p.pretty", input)? ?? .Null).as_str() == .Some(">[\n>  1\n>]")
+}
+
+test "nanosecond arithmetic preserves offset instants, month rollover and signed limits" {
+    let policy = compile(r#"package p
+        start := time.parse_rfc3339_ns("2024-02-29T10:00:00.000000001+01:00")
+        next := time.add_date(start, 1, 0, 0)
+        date := time.date(next)
+        clock := time.clock(start)
+        elapsed := time.diff(next, start)
+        duration := time.parse_duration_ns(input)
+        zone := time.date([0, "America/New_York"])
+    "#)?
+    assert (query(policy, "data.p.date", .Null)? ?? .Null).encode() == "[2025,3,1]"
+    assert (query(policy, "data.p.clock", .Null)? ?? .Null).encode() == "[9,0,0]"
+    assert (query(policy, "data.p.elapsed", .Null)? ?? .Null).encode() == "[1,0,1,0,0,0]"
+    assert (query(policy, "data.p.duration", string("-1h30.5m"))? ?? .Null).encode() == "-5430000000000"
+    assert (query(policy, "data.p.duration", string("-9223372036854775808ns"))? ?? .Null).encode() == "-9223372036854775808"
+    assert query(policy, "data.p.duration", string("9223372036854775808ns"))?.is_none()
+    assert (try query(policy, "data.p.zone", .Null)) is .Err(.UnsupportedTimeZone(_))
+}
+
+test "graph traversals stop cycles per path and distinguish missing neighbors from leaves" {
+    let policy = compile(r#"package p
+        graph_data := {"a": ["b", "c"], "b": ["a", "missing"], "c": ["b"]}
+        nodes := graph.reachable(graph_data, {"a", "missing"})
+        paths := graph.reachable_paths(graph_data, ["a"])
+    "#)?
+    assert (query(policy, "data.p.nodes", .Null)? ?? .Null).encode() == r#"["a","b","c"]"#
+    assert (query(policy, "data.p.paths", .Null)? ?? .Null).encode() == r#"[["a","b"],["a","c","b"]]"#
+    assert (try evaluate(policy, "data.p.paths", .Null, std.json.Value.parse("{}")?, 10)) is .Err(.Limit)
+}

@@ -28,7 +28,7 @@ request authorization and [Mission Control](https://github.com/moonrockz/mission
 document checks. Both applications can adopt the library independently.
 See the [OPA conformance report](conformance/) for measured coverage and remaining gaps.
 
-## Try two decisions
+## Try the examples
 
 Use Blood 0.0.28 and a native build toolchain. With mise, prefix each command
 with `mise x github:anomalyco/blood@0.0.28 --` if Blood is absent from your PATH.
@@ -60,7 +60,20 @@ blood run eval.main -- "$dir/gate.rego" data.publish.preview "$dir/request.json"
 # [true,false,true]
 ```
 
+The [access policy](examples/access.rego) checks a client network, a
+time-limited grant and inherited roles. Change the IP in a copy of
+[the request](examples/access.json) to `198.51.100.1`. The real decision
+becomes false. The preview replaces only the network check and stays true.
+
+```sh
+blood run eval.main -- examples/access.rego data.access.allow examples/access.json
+# true
+blood run eval.main -- examples/access.rego data.access examples/access.json
+# All defined documents, including allow, preview and the filtered audit record
+```
+
 The CLI accepts `POLICY.rego data.package.rule INPUT.json [DATA.json [MORE.rego ...]]`.
+A package path such as `data.access` returns its defined documents and omits functions.
 Supply a file containing `{}` for empty base data when passing extra modules.
 Pass `--no-input` in place of the input file to leave input undefined. Exit 0
 means evaluation succeeded, including a false decision or the unquoted word
@@ -124,17 +137,21 @@ test "only reviewers may approve" {
 | Area | Supported forms |
 | --- | --- |
 | Modules | Dotted packages, `import data` paths and aliases, optional `import rego.v1`, ASCII identifiers, `#` comments |
-| Rules | Complete values, dotted heads, defaults, multiple clauses, `if`, ordered `else`, `contains` partial sets, keyed object rules, functions with named or wildcard parameters |
+| Rules | Complete values, dotted heads, defaults, multiple clauses, `if`, ordered `else`, `contains` partial sets, keyed object rules, functions with named, wildcard, literal or structural parameters |
 | Bodies | Ordered `:=` bindings, `=` with name, array and object patterns, function output operands, `some` and `every` over values or key/value pairs, `not`, comparisons and `in` |
 | Logic | Import `future.keywords.and` or `future.keywords.or` for logical conditions. Blocks have local bindings. `and` binds more tightly than `or` |
 | Comprehensions | Arrays, sets and objects with string keys, including nested queries over outer variables |
 | Values | JSON null, booleans, strings, signed 64-bit integers, arrays, objects with quoted string keys, set literals and `set()` |
 | References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access, `input.items[i]` and `input.items[_]` iteration in positive body expressions |
-| Overrides | `with input as value`, dotted input and base-data fields, and declared leaf documents of matching set or JSON kind |
-| Arithmetic | Checked `+`, `-`, `*`, exact `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
+| Overrides | `with input as value`, dotted input and base-data fields, matching leaf documents, and scoped function replacements with a value or a function of matching arity |
+| Arithmetic | Integer `to_number`, checked `+`, `-`, `*`, exact `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
 | Quantities | `units.parse` and `units.parse_bytes` for decimal and binary prefixes with checked integer intermediates |
 | Collections | `count`, `sort`, `min`, `max`, `object.get` with a key or path, `array.concat`, `array.slice`, `array.reverse`, `array.flatten` |
 | Objects | `object.keys`, `object.union`, `object.union_n`, `object.filter`, `object.remove`, `object.subset` |
+| Networks | `net.cidr_is_valid`, `net.cidr_contains`, `net.cidr_intersects`, `net.cidr_contains_matches`, `net.cidr_merge` and `net.cidr_expand` for IPv4 and IPv6 |
+| JSON | `json.filter`, `json.remove`, `json.is_valid`, `json.marshal`, `json.marshal_with_options`, `json.unmarshal` |
+| Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
+| Time | `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns` and RFC 3339 layouts for `time.parse_ns` |
 | Matching | `glob.match` with delimiters, wildcards, alternatives and character classes, `semver.is_valid`, `semver.compare` |
 | Encodings | `base64`, `base64url` and `hex` encode/decode, `base64.is_valid`, `base64url.encode_no_pad`, `json.pointer_escape`, `urlquery` string and object encode/decode |
 | Strings | `startswith`, `endswith`, `contains`, `concat`, `upper`, `lower`, `substring`, `indexof`, `indexof_n`, `replace`, `strings.replace_n`, `split`, trim functions, `strings.count`, `strings.reverse`, `strings.split_n`, `strings.any_prefix_match`, `strings.any_suffix_match` |
@@ -151,8 +168,14 @@ mismatches yield undefined. Numeric inputs with fractions or exponents are
 rejected even in unused fields. Overflow and fractional quotients raise
 `UnsupportedNumber`. Division by zero is undefined. Metadata comments are ignored.
 
-The engine does not yet support arbitrary query expressions, function
-overrides, statement reordering, general two-way unification, arbitrary nested
+Calendar operations use UTC. Supply an instant through input, or use
+`with time.now_ns as instant` for a scoped replacement. Unmocked calls to
+`time.now_ns` and `http.send` raise `UnmockedBuiltin`. Unsupported zones and
+layouts raise `UnsupportedTimeZone` and `UnsupportedTimeLayout`. Network
+expansion is limited to 65,536 addresses and the remaining evaluation budget.
+
+The engine does not yet support arbitrary query expressions,
+statement reordering, general two-way unification, arbitrary nested
 sets, regex or the OPA Wasm ABI. Numeric values and intermediate
 calculations must fit signed 64-bit integers. Quantity strings can contain a
 decimal or exponent. Only `units.parse_bytes` truncates fractional results. The parser and built-in diagnostics can differ from OPA.
@@ -179,7 +202,9 @@ suite](conformance/compare.py) runs the same policies and documents through
 both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
-and fails on lost passes or unexpected decisions.
+and fails on lost passes or unexpected decisions. The baseline matches
+1,504 of 2,538 cases in OPA 1.23.0. Another 708 return errors and 326
+are outside the adapter.
 
 ## Website
 

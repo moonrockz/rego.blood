@@ -37,7 +37,7 @@ test "with isolates caches and retains unrelated fields and the step budget" {
     let result = query(policy, "data.p.answer", doc)? ?? .Null
     assert result.encode() == r#"[["writer",4],["reader",4],["guest",4],["writer",4]]"#
     assert (try evaluate(policy, "data.p.limited", doc, std.json.Value.parse("{}")?, 1100)) is .Err(.Limit)
-    assert (try compile("package p\nok if { true with count as 1 }")).is_err()
+    assert (try compile("package p\nok if { true with missing as 1 }")).is_err()
 }
 
 test "glob alternatives operate on Unicode scalars and delimiters" {

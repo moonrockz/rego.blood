@@ -1,0 +1,9 @@
+{
+  "networks": ["192.0.2.0/24", "2001:db8::/32"],
+  "ip": "192.0.2.17",
+  "issued": "2026-12-31T12:00:00Z",
+  "now": "2026-12-31T12:05:00Z",
+  "ttl": "1h30m",
+  "role": "reviewer",
+  "roles": {"reviewer": ["deploy"], "deploy": [], "reader": []}
+}

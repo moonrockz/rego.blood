@@ -29,6 +29,6 @@ Plus Jakarta Sans sets headings and body copy. IBM Plex Mono sets code.
 
 The built-in image generation tool created the artwork using the corresponding
 [Mission Control Blood designs](https://github.com/moonrockz/mission-control-blood/tree/d652f0a7361a0948313d0bca61ca78dc1ca64ecf/docs/assets/brand)
-as visual references. See the [three prompts](generation-prompts.txt).
+as visual references. See the [generation and correction prompts](generation-prompts.txt).
 The [Moon-Lander brand kit](https://github.com/moonrockz/moon-lander/tree/main/docs/assets/brand)
 informed the choice of sizes and file formats.

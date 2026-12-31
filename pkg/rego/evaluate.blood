@@ -37,7 +37,7 @@ priv fn evaluate_expr(policy: Policy, mut state: Evaluation, locals: Map<str, st
                 let .Some(value) = evaluate_expr(policy, mut state, locals, arg, depth + 1)? else { return .None }
                 values.push(value.clone())
             }
-            if expr is .Apply(op, _) { return builtin(op, values)? }
+            if expr is .Apply(op, _) { return builtin(op, values, mut state.remaining)? }
             .Some(array(values))
         },
     }
@@ -55,6 +55,7 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
     tick(mut state, depth)?
     for i in start..rule.body.len() {
         match rule.body[i] {
+            .Unify(_, _) => fail invalid(rule.line, "Unresolved unification"),
             .Check(negated, expr) => {
                 let result = evaluate_expr(policy, mut state, locals, expr, depth + 1)?
                 if holds(result) == negated { return }

@@ -26,6 +26,7 @@ This is an early implementation. Check a policy against OPA before relying on
 it. The examples target [Moon-Lander](https://github.com/moonrockz/moon-lander-blood)
 request authorization and [Mission Control](https://github.com/moonrockz/mission-control-blood)
 document checks. Both applications can adopt the library independently.
+See the [OPA conformance report](conformance/) for measured coverage and remaining gaps.
 
 ## Try two decisions
 
@@ -99,22 +100,29 @@ test "only reviewers may approve" {
 | --- | --- |
 | Modules | One dotted package, optional `import rego.v1`, ASCII identifiers, `#` comments |
 | Rules | Complete values, constant defaults, multiple clauses, `if` with a single expression or a block, `contains` partial sets |
-| Bodies | Ordered `:=` bindings, `some x in collection`, `not`, comparisons, `in` including a literal set on its right |
+| Bodies | Ordered `:=` bindings, simple `=` unification, built-in output operands, `some x in collection`, `not`, comparisons and `in` including literal sets |
 | Values | JSON null, booleans, strings, signed 64-bit integers, arrays, objects with quoted string keys |
-| References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access |
-| Built-ins | `count`, `object.get` with a string key, `startswith`, `endswith`, `contains`, `concat`, `sprintf` with %s for strings, %d for integers, %v for scalars and %%, plus `is_string`, `is_number`, `is_boolean`, `is_array`, `is_object`, `is_null` |
+| References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access, `input.items[i]` and `input.items[_]` iteration in positive body expressions |
+| Arithmetic | Checked `+`, `-`, `*`, exact `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
+| Collections | `count`, `sort`, `min`, `max`, `object.get` with a key or path, `array.concat`, `array.slice`, `array.reverse`, `array.flatten` |
+| Strings | `startswith`, `endswith`, `contains`, `concat`, `upper`, `lower`, `substring`, `indexof`, `replace`, `split`, trim functions, `strings.count`, `strings.reverse`, `strings.split_n`, `strings.any_prefix_match`, `strings.any_suffix_match` |
+| Formatting | `sprintf` with %s for strings, %d for integers, %v for scalars and %% |
+| Types | `type_name`, `is_string`, `is_number`, `is_boolean`, `is_array`, `is_object`, `is_null`, `is_set` on JSON values |
 
-Bind variables before use. Read partial sets directly as queries, or use
+A single fresh name on either side of `=` binds to the other expression.
+Two bound operands are compared. Reusing an index name joins on the same key.
+Each `[_]` scans independently. Read partial sets directly as queries, or use
 them with `count`, `in` and `some`. Missing references and most built-in type
 mismatches yield undefined. Numeric inputs with fractions or exponents are
-rejected even in unused fields. Metadata comments are ignored.
+rejected even in unused fields. Overflow and fractional quotients raise
+`UnsupportedNumber`. Division by zero is undefined. Metadata comments are ignored.
 
-There is no general query parser, multi-module linking, unification, wildcard
-iteration, arithmetic, comprehensions, user functions, `else`, `with`, regex,
+There is no general query parser, multi-module linking, structural unification,
+statement reordering, comprehensions, user functions, `else`, `with`, regex,
 or Wasm ABI. The parser and built-in diagnostics can differ from OPA.
 Policies are limited to 64 KiB and 64 statements per body. Nesting limits
 apply to parsing, evaluation and JSON. Steps charge rule branches, expression
-visits and result deduplication. Collection scans, allocation and built-in
+visits, range elements and result deduplication. Collection scans, allocation and built-in
 work can cost more than one step implies. Use trusted policies and bound
 input sizes in the host.
 
@@ -133,7 +141,8 @@ The last command needs Python 3 and OPA 1.23.0 on PATH. The [comparison
 suite](conformance/compare.py) runs the same policies and documents through
 both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
-tested decisions only.
+tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
+and fails on lost passes or unexpected decisions.
 
 ## Website
 

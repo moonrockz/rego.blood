@@ -22,6 +22,7 @@ priv enum Expr {
 }
 
 priv enum Step {
+    Unify(Expr, Expr)
     Bind(str, Expr)
     Each(str, Expr)
     Check(bool, Expr)

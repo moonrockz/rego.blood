@@ -127,10 +127,57 @@ test "reject unsafe, recursive, conflicting and unsupported policies at compile 
         "default p := false\ndefault p := true", "default p := input.flag",
         "p if { a := 1; a := 2 }", "p if { }", "p if { true", "p if",
         "p := typo(input)", "p := count(1,2)", "p := input[_]",
-        "p := \"unterminated", "p := true garbage", "p := 1.2", "p := 1 + 2",
+        "p := \"unterminated", "p := true garbage", "p := 1.2", "p := 1 +",
         "p := object.get", "p := data", "p := input.é", "p if 1 in {",
     ] {
         assert (try compile("package demo\n$source")).is_err()
     }
     assert (try compile("package demo\n\np := missing")) is .Err(.Invalid { line: 3, .. })
+}
+
+test "arithmetic respects precedence and fails safely outside the integer domain" {
+    let policy = compile(r#"package math
+        answer := 2 + 3 * 4 - (8 / 2) % 3
+        bad := 1 / input
+        overflow := 9223372036854775807 + 1
+        descending := numbers.range_step(6, -1, 2)
+        large := numbers.range(1, 10000)
+    "#)?
+    assert (query(policy, "data.math.answer", .Null)? ?? .Null).encode() == "13"
+    assert query(policy, "data.math.bad", std.json.Value.from_i64(0))?.is_none()
+    assert (try query(policy, "data.math.bad", std.json.Value.from_i64(2))) is .Err(.UnsupportedNumber(_))
+    assert (try query(policy, "data.math.overflow", .Null)) is .Err(.UnsupportedNumber(_))
+    assert (query(policy, "data.math.descending", .Null)? ?? .Null).encode() == "[6,4,2,0]"
+    assert (try evaluate(policy, "data.math.large", .Null, std.json.Value.parse("{}")?, 50)) is .Err(.Limit)
+}
+
+test "a named index joins rows while two wildcards search independently" {
+    let policy = compile(r#"package joins
+        same if { input.left[i] = x; x = input.right[i] }
+        any if { input.left[_] = input.right[_] }
+        names contains key if { false = input.flags[key] }
+        size := n if { count(input.left, n); n = 2 }
+    "#)?
+    let input = std.json.Value.parse(r#"{"left":[1,2],"right":[2,1],"flags":{"a":false,"b":true}}"#)?
+    assert query(policy, "data.joins.same", input)?.is_none()
+    assert (query(policy, "data.joins.any", input)? ?? .Null).as_bool() == .Some(true)
+    assert (query(policy, "data.joins.names", input)? ?? .Null).encode() == r#"["a"]"#
+    assert (query(policy, "data.joins.size", input)? ?? .Null).encode() == "2"
+    for source in ["not input[i]", "x = y", "data[input.key]", "input[x] == missing"] {
+        assert (try compile("package demo\np if { $source }")).is_err()
+    }
+}
+
+test "nested lookups preserve null and array operations leave input untouched" {
+    let policy = compile(r#"package docs
+        value := object.get(input, ["rows", 1], false)
+        absent := object.get(input, ["rows", 2], false)
+        result := [array.reverse(input.rows), input.rows]
+        scalars := [indexof("éx", "x"), substring("aβγ", 1, 1), strings.reverse("éx")]
+    "#)?
+    let input = std.json.Value.parse(r#"{"rows":[1,null]}"#)?
+    assert query(policy, "data.docs.value", input)? is .Some(.Null)
+    assert (query(policy, "data.docs.absent", input)? ?? .Null).as_bool() == .Some(false)
+    assert (query(policy, "data.docs.result", input)? ?? .Null).encode() == "[[null,1],[1,null]]"
+    assert (query(policy, "data.docs.scalars", input)? ?? .Null).encode() == r#"[1,"β","xé"]"#
 }

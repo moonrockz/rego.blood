@@ -38,3 +38,22 @@ jobs:
           opa version
           blood build eval.main --release -o "$RUNNER_TEMP/eval"
           python3 conformance/compare.py "$RUNNER_TEMP/eval"
+      - name: Fetch OPA v1.23.0 test cases
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: open-policy-agent/opa
+          ref: 7c0ba9de299900febb624e46c8255fdf97847b12
+          sparse-checkout: v1/test/cases/testdata/v1
+          path: .opa
+          persist-credentials: false
+      - name: Check upstream Rego decisions
+        run: |
+          python3 -m venv "$RUNNER_TEMP/conformance"
+          "$RUNNER_TEMP/conformance/bin/pip" install PyYAML==6.0.3
+          "$RUNNER_TEMP/conformance/bin/python" conformance/upstream.py "$RUNNER_TEMP/eval" .opa --report "$RUNNER_TEMP/opa-report.json"
+      - name: Save per-case results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: opa-conformance
+          path: ${{ runner.temp }}/opa-report.json

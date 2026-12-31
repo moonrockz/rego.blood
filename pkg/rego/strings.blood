@@ -1,0 +1,112 @@
+namespace rego
+
+priv fn text_op(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(s) = args[0].as_str() else { return .None }
+    match op {
+        "lower" => return .Some(string(std.text.lower(s))),
+        "upper" => return .Some(string(std.text.upper(s))),
+        "trim_space" => return .Some(string(s.trim())),
+        "strings.reverse" => {
+            let chars: Vec<std.text.Char> = []
+            for c in s.chars() { chars.push(c) }
+            chars.reverse()
+            let result = ""
+            for c in chars { std.text.push_char(mut result, c) }
+            return .Some(string(result))
+        },
+        "substring" => {
+            let .Some(start) = args[1].as_i64() else { return .None }
+            let .Some(length) = args[2].as_i64() else { return .None }
+            if start < 0 { return .None }
+            let pos = 0i64
+            let result = ""
+            for c in s.chars() {
+                if length >= 0 && pos - start >= length { break }
+                if pos >= start { std.text.push_char(mut result, c) }
+                pos += 1
+            }
+            return .Some(string(result))
+        },
+        _ => (),
+    }
+    let .Some(part) = args[1].as_str() else { return .None }
+    match op {
+        "trim" => .Some(string(std.text.trim_matches(s, part))),
+        "trim_prefix" => .Some(string(if s.starts_with(part) { s[part.len()..].clone() } else { s.clone() })),
+        "trim_suffix" => .Some(string(if s.ends_with(part) { s[0..s.len() - part.len()].clone() } else { s.clone() })),
+        "trim_left" | "trim_right" => {
+            let offset = 0u64
+            let boundary = 0u64
+            for c in s.chars() {
+                let scalar = std.text.from_scalar(c)
+                if !part.contains(scalar) {
+                    if op == "trim_left" { break }
+                    boundary = offset + scalar.len()
+                }
+                offset += scalar.len()
+            }
+            if op == "trim_left" { return .Some(string(s[offset..].clone())) }
+            .Some(string(s[0..boundary].clone()))
+        },
+        "indexof" => {
+            if part.is_empty() { return .None }
+            let .Some(offset) = (try s.find(part)).ok() else { return .Some(std.json.Value.from_i64(-1)) }
+            .Some(std.json.Value.from_u64(std.text.char_count(s[0..offset])))
+        },
+        "strings.count" => {
+            let n = if part.is_empty() { std.text.char_count(s) + 1 } else { std.text.count(s, part) }
+            .Some(std.json.Value.from_u64(n))
+        },
+        "split" | "strings.split_n" => {
+            let parts: Vec<std.json.Value> = []
+            if part.is_empty() {
+                for c in s.chars() { parts.push(string(std.text.from_scalar(c))) }
+            } else {
+                for item in s.split(part) { parts.push(string(item)) }
+            }
+            if op == "strings.split_n" {
+                let .Some(n) = args[2].as_i64() else { return .None }
+                let size = parts.len().to_i64()
+                let count = std.num.clamp(n, -size, size)
+                if count < 0 { return .Some(array(parts.slice((size + count).to_u64(), parts.len()))) }
+                return .Some(array(parts.slice(0, count.to_u64())))
+            }
+            .Some(array(parts))
+        },
+        "replace" => {
+            let .Some(replacement) = args[2].as_str() else { return .None }
+            if !part.is_empty() { return .Some(string(s.replace(part, replacement))) }
+            let result = replacement.clone()
+            for c in s.chars() {
+                std.text.push_char(mut result, c)
+                result.push(replacement)
+            }
+            .Some(string(result))
+        },
+        _ => .None,
+    }
+}
+
+priv fn strings(value: std.json.Value) -> Option<Vec<str>> {
+    if value.as_str() is .Some(item) { return .Some([item.clone()]) }
+    if !value.is_array() { return .None }
+    let result: Vec<str> = []
+    for item in members(value) {
+        let .Some(s) = item.as_str() else { return .None }
+        result.push(s.clone())
+    }
+    .Some(result)
+}
+
+priv fn any_match(op: str, a: std.json.Value, b: std.json.Value) -> Option<std.json.Value> {
+    // Validate both collections before short-circuiting on the first match.
+    let .Some(values) = strings(a) else { return .None }
+    let .Some(parts) = strings(b) else { return .None }
+    for s in values {
+        for part in parts {
+            let matches = if op == "strings.any_prefix_match" { s.starts_with(part) } else { s.ends_with(part) }
+            if matches { return .Some(boolean(true)) }
+        }
+    }
+    .Some(boolean(false))
+}

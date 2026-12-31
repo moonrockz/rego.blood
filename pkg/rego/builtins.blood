@@ -1,5 +1,20 @@
 namespace rego
 
+priv fn builtin_arity(name: str) -> Option<u64> {
+    match name {
+        "strings.split_n" | "numbers.range_step" | "object.get" | "array.slice" | "replace" | "substring" => .Some(3),
+        "startswith" | "endswith" | "contains" | "sprintf" | "concat" |
+        "strings.count" | "strings.any_prefix_match" | "strings.any_suffix_match" |
+        "numbers.range" | "array.concat" | "split" | "trim" | "trim_prefix" | "trim_suffix" |
+        "trim_left" | "trim_right" | "indexof" => .Some(2),
+        "count" | "is_string" | "is_number" | "is_boolean" | "is_array" | "is_object" |
+        "is_null" | "is_set" | "type_name" | "array.reverse" | "array.flatten" |
+        "sort" | "sum" | "product" | "min" | "max" | "abs" | "upper" | "lower" |
+        "trim_space" | "strings.reverse" => .Some(1),
+        _ => .None,
+    }
+}
+
 /// A deliberately small formatting language for diagnostic messages.
 priv fn format_message(pattern: str, args: std.json.Value) -> Option<std.json.Value> fails { Error } {
     if !args.is_array() { return .None }
@@ -26,9 +41,20 @@ priv fn format_message(pattern: str, args: std.json.Value) -> Option<std.json.Va
     .Some(string(result))
 }
 
-priv fn builtin(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> fails { Error } {
+priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
     let a = args[0]
     match op {
+        "numbers.range" | "numbers.range_step" => return number_range(args, mut remaining)?,
+        "strings.any_prefix_match" | "strings.any_suffix_match" => return any_match(op, a, args[1]),
+        "strings.count" | "strings.split_n" | "lower" | "upper" | "trim_space" | "trim" | "trim_left" | "trim_right" |
+        "trim_prefix" | "trim_suffix" | "strings.reverse" | "indexof" | "split" |
+        "substring" | "replace" => return text_op(op, args),
+        "keys" => return .Some(keys(a)),
+        "type_name" => return .Some(string(type_name(a))),
+        "is_set" => return .Some(boolean(false)),
+        "array.reverse" | "array.concat" | "array.flatten" | "array.slice" |
+        "min" | "max" | "sort" => return array_op(op, args),
+        "+" | "-" | "*" | "/" | "%" | "sum" | "product" | "abs" => return numeric(op, args)?,
         "is_null" => return .Some(boolean(a.is_null())),
         "is_number" => return .Some(boolean(a.is_number())),
         "is_boolean" => return .Some(boolean(a.is_bool())),
@@ -45,10 +71,13 @@ priv fn builtin(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> fa
     let b = args[1]
     match op {
         "index" => lookup(a, b),
-        "object.get" => {
-            if !a.is_object() || !b.is_str() { return .None }
-            .Some(lookup(a, b) ?? args[2].clone())
+        "data-index" => {
+            // JSON object keys in OPA's base store are strings, even
+            // when the document path uses a numeric segment.
+            if a.is_object() && b.is_number() { return lookup(a, string(b.encode())) }
+            lookup(a, b)
         },
+        "object.get" => object_get(a, b, args[2]),
         "in" => {
             for item in members(b) {
                 if compare(a, item) == .Equal { return .Some(boolean(true)) }

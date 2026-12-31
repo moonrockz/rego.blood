@@ -1,0 +1,131 @@
+"""Run OPA's pinned v1 decision cases through the public Blood CLI."""
+
+import argparse
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+import yaml
+
+REVISION = "7c0ba9de299900febb624e46c8255fdf97847b12"
+BASELINE = Path(__file__).with_name("passing.txt")
+QUERY = re.compile(r"(data(?:\.\w+){2,})\s*=\s*(\w+)")
+UNDEFINED = object()
+
+
+class Loader(yaml.SafeLoader):
+    """Keep timestamps and YAML 1.1 words such as 'on' as JSON strings."""
+
+
+Loader.yaml_implicit_resolvers = {
+    key: [(tag, rx) for tag, rx in rules if not tag.endswith((":timestamp", ":bool"))]
+    for key, rules in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+Loader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(true|false)$"), list("tf"))
+
+
+def inventory(checkout):
+    source = checkout / "v1/test/cases/testdata/v1"
+    digest = hashlib.sha256()
+    cases = {}
+    for path in sorted(source.rglob("*.yaml")):
+        name = path.relative_to(source).as_posix()
+        raw = path.read_bytes()
+        digest.update(f"{name}\0".encode() + hashlib.sha256(raw).digest())
+        for n, case in enumerate(yaml.load(raw, Loader=Loader)["cases"], 1):
+            cases[f"{name}#{n}"] = case
+    if digest.hexdigest() != "34297a0fcd16be09ae19cea61c6187c1c675b75f3bb32d65043e121d9643b05b":
+        raise SystemExit(f"Expected OPA {REVISION} v1 corpus, got {digest.hexdigest()}")
+    return cases
+
+
+def canonical(value, unordered):
+    if value is UNDEFINED:
+        return "undefined"
+    if unordered and isinstance(value, list):
+        # OPA's sort_bindings applies to the binding, not nested arrays.
+        value = sorted(value, key=lambda item: json.dumps(item, sort_keys=True))
+    return json.dumps(value, sort_keys=True, allow_nan=False)
+
+
+def evaluate(binary, root, case):
+    if "want_result" not in case or case.get("strict_error"):
+        return "outside: error contract", ""
+    if len(case.get("modules", [])) != 1:
+        return "outside: module count", ""
+    if "input_term" in case:
+        return "outside: Rego input", ""
+    match = QUERY.fullmatch(case["query"])
+    if not match:
+        return "outside: query", ""
+    path, binding = match.groups()
+    rows = case["want_result"]
+    if rows and (len(rows) != 1 or set(rows[0]) != {binding}):
+        return "outside: bindings", ""
+    expected = rows[0][binding] if rows else UNDEFINED
+    module = case["modules"][0]
+    if "input" not in case and re.search(r"\binput\b", module):
+        # A missing input is different from an explicit JSON null.
+        return "outside: absent input", ""
+    policy = root / "policy.rego"
+    policy.write_text(module)
+    args = [binary, policy, path]
+    for key, default in (("input", None), ("data", {})):
+        doc = root / f"{key}.json"
+        doc.write_text(json.dumps(case.get(key, default), ensure_ascii=False, allow_nan=False))
+        args.append(doc)
+    result = subprocess.run(args, capture_output=True, text=True, timeout=5)
+    if result.returncode == 1 and result.stderr.startswith("Error."):
+        return "rejected", result.stderr.strip()
+    result.check_returncode()
+    actual = UNDEFINED if result.stdout.strip() == "undefined" else json.loads(result.stdout)
+    sort = case.get("sort_bindings", False)
+    if canonical(actual, sort) != canonical(expected, sort):
+        return "mismatch", f"expected {canonical(expected, sort)}, got {canonical(actual, sort)}"
+    return "pass", ""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("checkout", type=Path, help=f"OPA checkout at {REVISION}")
+    parser.add_argument("--report", type=Path, help="write per-case JSON results")
+    parser.add_argument("--record", action="store_true", help="add newly passing IDs to the baseline")
+    args = parser.parse_args()
+    cases = inventory(args.checkout)
+    records = {}
+    with tempfile.TemporaryDirectory() as directory:
+        for key, case in cases.items():
+            status, detail = evaluate(args.binary.resolve(), Path(directory), case)
+            records[key] = dict(note=case["note"], status=status, detail=detail)
+    if args.report:
+        args.report.write_text(json.dumps(records, indent=2, sort_keys=True) + "\n")
+    print(f"OPA {REVISION} · {len(cases)} cases")
+    for status, count in Counter(r["status"] for r in records.values()).most_common():
+        print(f"  {status}: {count}")
+    passed = {key for key, record in records.items() if record["status"] == "pass"}
+    required = BASELINE.read_text().splitlines()
+    if not required or len(required) != len(set(required)):
+        raise SystemExit("Empty or duplicate baseline")
+    lost = set(required) - passed
+    if lost:
+        for key in sorted(lost):
+            print(f"{key}: {records.get(key, 'missing')}")
+        raise SystemExit(f"{len(lost)} upstream regressions")
+    mismatches = [key for key, record in records.items() if record["status"] == "mismatch"]
+    if mismatches:
+        for key in mismatches:
+            print(f"{key}: {records[key]}")
+        raise SystemExit(f"{len(mismatches)} unexpected decisions")
+    if args.record:
+        BASELINE.write_text("".join(key + "\n" for key in sorted(passed)))
+    elif passed - set(required):
+        raise SystemExit("New passes found. Review the report and run with --record.")
+
+
+if __name__ == "__main__":
+    main()

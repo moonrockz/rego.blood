@@ -63,6 +63,19 @@ def main(binary, root):
         path.write_text(json.dumps(value))
         compare(binary, policy, "data.values.result", path)
         count += 1
+
+    policy.write_text("""package checks
+        selected contains i if { input.reviews[i] = n; n * 2 + 1 >= 5 }
+        approved if { input.reviews[_] = 2 }
+        first := object.get(input, ["reviews", 0], "missing")
+        total := n if { sum(input.reviews, n) }
+        sorted := sort(array.concat(input.reviews, [-1]))
+    """)
+    for reviews in ([], [1, 2, 3], [0, 0], [2, 2], [-3, 10, 1]):
+        path.write_text(json.dumps(dict(reviews=reviews)))
+        for rule in ("selected", "approved", "first", "total", "sorted"):
+            compare(binary, policy, f"data.checks.{rule}", path, partial=rule == "selected")
+            count += 1
     print(f"{count} decisions matched OPA")
 
 

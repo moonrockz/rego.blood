@@ -1,0 +1,57 @@
+namespace rego
+
+/// Exact integral arithmetic only. An out-of-domain value must never be
+/// rounded into a different authorization decision.
+priv fn calculate(op: str, x: i64, y: i64) -> i64 fails { Error } {
+    let value: Option<i64> = match op {
+        "+" => (try std.i64.checked_add(x, y)).ok(),
+        "-" => (try std.i64.checked_sub(x, y)).ok(),
+        "*" => (try std.i64.checked_mul(x, y)).ok(),
+        "/" => {
+            if (std.i64.checked_rem(x, y) ?? 1) != 0 { fail .UnsupportedNumber("$x / $y") }
+            (try std.i64.checked_div(x, y)).ok()
+        },
+        "%" => if y == -1 { .Some(0) } else { (try std.i64.checked_rem(x, y)).ok() },
+        _ => .None,
+    }
+    value ?? fail .UnsupportedNumber("$x $op $y")
+}
+
+priv fn numeric(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> fails { Error } {
+    if op == "sum" || op == "product" {
+        if !args[0].is_array() { return .None }
+        let total: i64 = if op == "sum" { 0 } else { 1 }
+        for item in members(args[0]) {
+            let .Some(n) = item.as_i64() else { return .None }
+            total = calculate(if op == "sum" { "+" } else { "*" }, total, n)?
+        }
+        return .Some(std.json.Value.from_i64(total))
+    }
+    let .Some(x) = args[0].as_i64() else { return .None }
+    if op == "abs" {
+        return .Some(std.json.Value.from_i64(if x < 0 { calculate("-", 0, x)? } else { x }))
+    }
+    let .Some(y) = args[1].as_i64() else { return .None }
+    if (op == "/" || op == "%") && y == 0 { return .None }
+    .Some(std.json.Value.from_i64(calculate(op, x, y)?))
+}
+
+priv fn number_range(args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    let .Some(start) = args[0].as_i64() else { return .None }
+    let .Some(end) = args[1].as_i64() else { return .None }
+    let step = if args.len() == 3 { args[2].as_i64() ?? 0 } else { 1i64 }
+    if step <= 0 { return .None }
+    let delta = if start > end { -step } else { step }
+    let result: Vec<std.json.Value> = []
+    let n = start
+    loop {
+        if remaining == 0 { fail .Limit }
+        remaining -= 1
+        result.push(std.json.Value.from_i64(n))
+        if n == end { break }
+        let .Some(next) = (try std.i64.checked_add(n, delta)).ok() else { break }
+        if (delta > 0 && next > end) || (delta < 0 && next < end) { break }
+        n = next
+    }
+    .Some(array(result))
+}

@@ -21,6 +21,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, collection:
         },
         .Apply(op, args) => {
             if scope.fallback { fail invalid(scope.line, "Expected a constant default") }
+            if op == "output" { fail invalid(scope.line, "Output arguments require a standalone call") }
             for i in 0..args.len() {
                 resolve(args[i], mut scope, kinds, op == "count" || (op == "in" && i == 1))?
             }
@@ -31,26 +32,73 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, collection:
     }
 }
 
-priv fn check_rule(rule: Rule, kinds: Map<str, bool>) -> Set<str> fails { Error } {
+priv fn fresh(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> Option<str> {
+    if expr is .Name(name) && name != "input" && name != "data" &&
+        !scope.locals.contains(name) && !kinds.contains(name) { return .Some(name.clone()) }
+    .None
+}
+
+/// An unbound index enumerates keys before its containing expression runs.
+/// Each anonymous index has a separate, unspellable name assigned by the parser.
+priv fn scans(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, mut body: Vec<Step>) fails { Error } {
+    match expr {
+        .Apply(op, args) => {
+            for arg in args { scans(arg, mut scope, kinds, mut body)? }
+            if (op == "index" || op == "data-index") && fresh(args[1], scope, kinds) is .Some(key) {
+                resolve(args[0], mut scope, kinds, false)?
+                let _ = scope.locals.insert(key.clone())
+                body.push(.Each(key.clone(), .Apply("keys", [args[0].clone()])))
+            }
+        },
+        .Object(_, args) | .Array(args) => {
+            for arg in args { scans(arg, mut scope, kinds, mut body)? }
+        },
+        _ => (),
+    }
+}
+
+priv fn check_rule(mut rule: Rule, kinds: Map<str, bool>) -> Set<str> fails { Error } {
     let scope = Scope { line: rule.line, fallback: rule.fallback }
+    let body: Vec<Step> = []
     for step in rule.body {
-        match step {
+        let lowered: Step = match step {
+            .Unify(left, right) => {
+                scans(left, mut scope, kinds, mut body)?
+                scans(right, mut scope, kinds, mut body)?
+                if fresh(left, scope, kinds) is .Some(name) { .Bind(name.clone(), right.clone()) }
+                else if fresh(right, scope, kinds) is .Some(name) { .Bind(name.clone(), left.clone()) }
+                else { .Check(false, .Apply("==", [left.clone(), right.clone()])) }
+            },
+            .Check(negated, expr) => {
+                if !negated { scans(expr, mut scope, kinds, mut body)? }
+                step.clone()
+            },
+            .Bind(_, expr) | .Each(_, expr) => {
+                scans(expr, mut scope, kinds, mut body)?
+                step.clone()
+            },
+        }
+        match lowered {
             .Check(_, expr) => resolve(expr, mut scope, kinds, false)?,
             .Each(name, expr) | .Bind(name, expr) => {
-                resolve(expr, mut scope, kinds, step is .Each(_, _))?
+                resolve(expr, mut scope, kinds, lowered is .Each(_, _))?
                 if name == "input" || name == "data" || kinds.contains(name) || !scope.locals.insert(name.clone()) {
                     fail invalid(rule.line, "Duplicate or reserved binding '$name'")
                 }
             },
+            .Unify(_, _) => fail invalid(rule.line, "Unresolved unification"),
         }
+        body.push(lowered)
+        if body.len() > 128 { fail .Limit }
     }
     resolve(rule.head, mut scope, kinds, false)?
+    rule.body = body
     scope.dependencies
 }
 
 /// Resolve after collecting all heads so forward references are legal. All
 /// clauses for one document must be acyclic, even unreachable clauses.
-priv fn validate(policy: Policy) fails { Error } {
+priv fn validate(mut policy: Policy) fails { Error } {
     let kinds: Map<str, bool> = Map.new()
     let defaults: Set<str> = Set.new()
     for rule in policy.rules {
@@ -63,8 +111,8 @@ priv fn validate(policy: Policy) fails { Error } {
         }
     }
     let edges: Map<str, Vec<str>> = Map.new()
-    for rule in policy.rules {
-        let names = check_rule(rule, kinds)?
+    for rule in mut policy.rules {
+        let names = check_rule(mut rule, kinds)?
         for name in names.items_view() { edges.push_entry(rule.name.clone(), name.clone()) }
     }
     let ready: Set<str> = Set.new()

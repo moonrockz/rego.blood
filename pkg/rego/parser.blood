@@ -36,7 +36,13 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
     }
     if take(mut p, "[") { return .Array(arguments(mut p, "]", depth)?) }
     if take(mut p, "{") { return object(mut p, depth)? }
+    if take(mut p, "_") { return .Name("#${p.pos}") }
+    let negative = take(mut p, "-")
     let word = peek(p)
+    if negative {
+        if word.is_empty() || !std.text.is_ascii_digit(word.byte(0)) { fail invalid(line(p), "Expected an integer") }
+        word = "-$word"
+    }
     if word.is_empty() { fail invalid(line(p), "Expected an expression") }
     let b = word.byte(0)
     if b == '"' || std.text.is_ascii_digit(b) || b == '-' || word == "true" || word == "false" || word == "null" {
@@ -53,10 +59,20 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
     } else { identifier(mut p)? }
     // The module owns its package root. Other roots read external base data.
     if name == "data" {
+        if take(mut p, "[") {
+            // A computed root could select the current virtual package.
+            // Only numeric keys are guaranteed to refer to base data.
+            let key = expression(mut p, depth + 1)?
+            expect(mut p, "]")?
+            if key is .Literal(value) && value.is_number() {
+                return .Apply("data-index", [.Name("data"), key])
+            }
+            fail invalid(line(p), "Expected a numeric base data key or a dotted reference")
+        }
         expect(mut p, ".")?
         let root = identifier(mut p)?
         if root != p.package_path[0] {
-            return .Apply("index", [.Name("data"), .Literal(string(root))])
+            return .Apply("data-index", [.Name("data"), .Literal(string(root))])
         }
         for i in 1..p.package_path.len() {
             expect(mut p, ".")?
@@ -66,17 +82,17 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
         expect(mut p, ".")?
         return .Qualified(identifier(mut p)?)
     }
-    if name == "object" && peek(p) == "." && p.tokens[p.pos + 1].text == "get" && p.tokens[p.pos + 2].text == "(" {
-        p.pos += 2
-        name.push(".get")
+    if peek(p) == "." && p.tokens[p.pos + 1].text != "" && p.tokens[p.pos + 2].text == "(" {
+        p.pos += 1
+        let method = identifier(mut p)?
+        name.push(".$method")
     }
     if !take(mut p, "(") { return .Name(name) }
     let args = arguments(mut p, ")", depth)?
-    let arity: u64 = match name {
-        "object.get" => 3,
-        "startswith" | "endswith" | "contains" | "sprintf" | "concat" => 2,
-        "count" | "is_string" | "is_number" | "is_boolean" | "is_array" | "is_object" | "is_null" => 1,
-        _ => fail invalid(line(p), "Unknown function '$name'"),
+    let arity = builtin_arity(name) ?? fail invalid(line(p), "Unknown function '$name'")
+    if args.len() == arity + 1 {
+        // Only a standalone body call may have an output operand.
+        return .Apply("output", [.Apply(name, args.slice(0, arity)), args[arity].clone()])
     }
     if args.len() != arity { fail invalid(line(p), "Expected $arity arguments to $name") }
     .Apply(name, args)
@@ -85,6 +101,7 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
 priv fn term(mut p: Parser, depth: u64) -> Expr fails { Error } {
     if depth > 48 { fail invalid(line(p), "Expression nesting limit exceeded") }
     let expr = atom(mut p, depth)?
+    let external = expr is .Apply(op, _) && op == "data-index"
     let level = depth
     while peek(p) == "." || peek(p) == "[" {
         level += 1
@@ -98,13 +115,29 @@ priv fn term(mut p: Parser, depth: u64) -> Expr fails { Error } {
             expect(mut p, "]")?
             index
         }
-        expr = .Apply("index", [expr, key])
+        expr = .Apply(if external { "data-index" } else { "index" }, [expr, key])
     }
     expr
 }
 
+priv fn arithmetic(mut p: Parser, depth: u64, product: bool) -> Expr fails { Error } {
+    let left = if product { term(mut p, depth)? } else { arithmetic(mut p, depth, true)? }
+    let level = depth
+    loop {
+        let op = peek(p)
+        let high = op == "*" || op == "/" || op == "%"
+        if high != product || (!high && op != "+" && op != "-") { break }
+        level += 1
+        if level > 48 { fail invalid(line(p), "Expression too deep") }
+        p.pos += 1
+        let right = if product { term(mut p, level)? } else { arithmetic(mut p, level, true)? }
+        left = .Apply(op, [left, right])
+    }
+    left
+}
+
 priv fn expression(mut p: Parser, depth: u64) -> Expr fails { Error } {
-    let left = term(mut p, depth)?
+    let left = arithmetic(mut p, depth, false)?
     let op = peek(p)
     match op {
         "==" | "!=" | ">" | "<" | ">=" | "<=" | "in" => {
@@ -116,7 +149,7 @@ priv fn expression(mut p: Parser, depth: u64) -> Expr fails { Error } {
                 p.pos += 1
                 return .Apply(op, [left, .Array(arguments(mut p, "}", depth)?)])
             }
-            .Apply(op, [left, term(mut p, depth)?])
+            .Apply(op, [left, arithmetic(mut p, depth, false)?])
         },
         _ => left,
     }
@@ -134,7 +167,12 @@ priv fn statement(mut p: Parser) -> Step fails { Error } {
         return .Bind(name, expression(mut p, 0)?)
     }
     let negated = take(mut p, "not")
-    .Check(negated, expression(mut p, 0)?)
+    let left = expression(mut p, 0)?
+    if !negated && take(mut p, "=") { return .Unify(left, expression(mut p, 0)?) }
+    if !negated && left is .Apply(op, args) && op == "output" {
+        return .Unify(args[0].clone(), args[1].clone())
+    }
+    .Check(negated, left)
 }
 
 priv fn rule(mut p: Parser) -> Rule fails { Error } {
@@ -180,6 +218,6 @@ pub fn compile(source: str) -> Policy fails { Error } {
     let rules: Vec<Rule> = []
     while !peek(p).is_empty() { rules.push(rule(mut p)?) }
     let policy = Policy { package_name, rules }
-    validate(policy)?
+    validate(mut policy)?
     policy
 }

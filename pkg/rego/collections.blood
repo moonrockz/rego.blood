@@ -1,0 +1,68 @@
+namespace rego
+
+priv fn keys(value: std.json.Value) -> std.json.Value {
+    let result: Vec<std.json.Value> = []
+    if value.is_array() {
+        for i in 0..value.len() { result.push(std.json.Value.from_u64(i)) }
+    } else if value.is_object() {
+        for key in sorted_keys(value) { result.push(string(key)) }
+    }
+    array(result)
+}
+
+priv fn object_get(obj: std.json.Value, key: std.json.Value, fallback: std.json.Value) -> Option<std.json.Value> {
+    if !obj.is_object() { return .None }
+    if !key.is_array() { return .Some(lookup(obj, key) ?? fallback.clone()) }
+    let current = obj.clone()
+    for segment in members(key) {
+        let .Some(next) = lookup(current, segment) else { return .Some(fallback.clone()) }
+        current = next.clone()
+    }
+    .Some(current)
+}
+
+priv fn array_op(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> {
+    if !args[0].is_array() { return .None }
+    let items = members(args[0])
+    match op {
+        "array.concat" => {
+            if !args[1].is_array() { return .None }
+            for item in members(args[1]) { items.push(item.clone()) }
+        },
+        "array.slice" => {
+            let .Some(start) = args[1].as_i64() else { return .None }
+            let .Some(end) = args[2].as_i64() else { return .None }
+            let lo = std.num.clamp(start, 0, items.len().to_i64())
+            let hi = std.num.clamp(end, lo, items.len().to_i64())
+            return .Some(array(items.slice(lo.to_u64(), hi.to_u64())))
+        },
+        "array.flatten" => {
+            let result: Vec<std.json.Value> = []
+            for item in items {
+                if item.is_array() {
+                    for child in members(item) { result.push(child.clone()) }
+                } else { result.push(item.clone()) }
+            }
+            return .Some(array(result))
+        },
+        "array.reverse" => items.reverse(),
+        "sort" | "min" | "max" => {
+            items.sort_by { a, b => compare(a, b) }
+            if op == "min" { return items.get_cloned(0) }
+            if op == "max" { return (try items.pop()).ok() }
+        },
+        _ => return .None,
+    }
+    .Some(array(items))
+}
+
+priv fn type_name(value: std.json.Value) -> str {
+    match value {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}

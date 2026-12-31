@@ -1,5 +1,22 @@
 # rego.blood
 
+<p align="center">
+  <a href="https://moonrockz.github.io/rego.blood/">
+    <img src="docs/assets/brand/rego-blood-badge.png" width="340" alt="rego.blood — the Moonrockz astronaut with a crimson check-mark shield">
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://moonrockz.github.io/rego.blood/">Website</a> ·
+  <a href="https://moonrockz.github.io/rego.blood/start/">Quickstart</a> ·
+  <a href="https://moonrockz.github.io/rego.blood/#playground">Playground</a> ·
+  <a href="https://moonrockz.github.io/rego.blood/reference/">API reference</a> ·
+  <a href="docs/assets/brand/">Brand kit</a>
+</p>
+
+[![Blood and OPA](https://github.com/moonrockz/rego.blood/actions/workflows/ci.yml/badge.svg)](https://github.com/moonrockz/rego.blood/actions/workflows/ci.yml)
+[![Blood Web site](https://github.com/moonrockz/rego.blood/actions/workflows/site.yml/badge.svg)](https://github.com/moonrockz/rego.blood/actions/workflows/site.yml)
+
 Evaluate a [subset of OPA Rego v1](#supported-rego-subset) in Blood. Compile a
 module once and query its rules with different JSON inputs. The [library](pkg/rego)
 has no package dependencies or host capabilities. It never starts OPA or reads
@@ -117,6 +134,12 @@ suite](conformance/compare.py) runs the same policies and documents through
 both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only.
+
+## Website
+
+The [Blood Web site](site/) runs this package in the browser through WebAssembly.
+Use `site/build.sh` to run the site tests and regenerate the pages. See the
+[site guide](site/README.md) for prerequisites and local preview instructions.
 
 ## License
 

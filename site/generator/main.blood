@@ -1,0 +1,158 @@
+namespace generator
+
+priv const ROOT: str = "/rego.blood"
+priv const REPO: str = "https://github.com/moonrockz/rego.blood"
+priv const ORIGIN: str = "https://moonrockz.github.io"
+
+priv fn brand(mut v: web.View<()>) {
+    v.link("$ROOT/", class: "wordmark", label: "rego.blood home") { v =>
+        v.el("img") { v =>
+            v.attr("src", "$ROOT/logo-64.png")
+            v.attr("width", "38")
+            v.attr("height", "38")
+            v.attr("alt", "")
+        }
+        v.span { v => v.text("rego"); v.span { v => v.text(".blood") } }
+    }
+}
+
+priv fn header(mut v: web.View<()>) {
+    v.link("#main", class: "skip") { v => v.text("Skip to content") }
+    v.header(class: "top") { v =>
+        v.div(class: "wrap bar") { v =>
+            brand(mut v)
+            v.nav(label: "Main") { v =>
+                v.link("$ROOT/start/") { v => v.text("Quickstart") }
+                v.link("$ROOT/#playground") { v => v.text("Playground") }
+                v.link("$ROOT/reference/") { v => v.text("API reference") }
+            }
+            v.div(class: "tools") { v =>
+                v.el("button", class: "moon", label: "Use dark theme") { v =>
+                    v.tap(.DocAttr { name: "data-theme", value: "dark", remember: true })
+                    v.html(web.Html.trusted(r#"<svg viewBox="0 0 24 24"><path d="M21 13a9 9 0 1 1-10-10 7 7 0 0 0 10 10Z"/></svg>"#))
+                }
+                v.el("button", class: "sun", label: "Use light theme") { v =>
+                    v.tap(.DocAttr { name: "data-theme", value: "light", remember: true })
+                    v.html(web.Html.trusted(r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg>"#))
+                }
+                v.link(REPO, class: "github", label: "GitHub repository") { v =>
+                    v.html(web.Html.trusted(r#"<svg viewBox="0 0 24 24"><path d="M12 .5a12 12 0 0 0-3.79 23.39c.6.11.82-.26.82-.58v-2.23c-3.34.72-4.04-1.41-4.04-1.41-.55-1.39-1.34-1.76-1.34-1.76-1.09-.75.09-.73.09-.73 1.2.09 1.84 1.24 1.84 1.24 1.07 1.84 2.81 1.31 3.49 1 .11-.78.42-1.31.76-1.61-2.67-.3-5.47-1.33-5.47-5.93 0-1.31.47-2.38 1.24-3.22-.13-.31-.54-1.53.11-3.18 0 0 1.01-.32 3.3 1.23a11.4 11.4 0 0 1 6 0c2.29-1.55 3.3-1.23 3.3-1.23.65 1.65.24 2.87.11 3.18.77.84 1.24 1.91 1.24 3.22 0 4.61-2.81 5.62-5.48 5.92.43.37.82 1.1.82 2.22v3.29c0 .32.22.7.83.58A12 12 0 0 0 12 .5Z"/></svg>"#))
+                    v.text("GitHub")
+                }
+            }
+        }
+    }
+}
+
+priv fn footer(mut v: web.View<()>) {
+    v.footer(class: "wrap") { v =>
+        v.link("https://github.com/moonrockz") { v => v.text("Moonrockz") }
+        v.link("$REPO/blob/main/LICENSE") { v => v.text("Apache-2.0") }
+        v.link("$REPO/tree/main/docs/assets/brand") { v => v.text("Brand kit") }
+        v.link("https://github.com/anomalyco/blood-web") { v => v.text("Built with Blood Web ↗") }
+    }
+}
+
+priv fn home(mut v: web.View<()>, wasm: str, mark: str) {
+    v.section(class: "hero") { v =>
+        v.div(class: "intro") { v =>
+            v.div(class: "kicker") { v =>
+                v.span { v => v.text("v0.1.0") }
+                v.text("A Moonrockz project")
+            }
+            v.h1 { v =>
+                v.text("Rego policies")
+                v.void_tag("br")
+                v.text("in pure ")
+                v.span { v => v.text("Blood.") }
+            }
+            v.p { v => v.text("Evaluate a subset of OPA Rego v1 inside your app. Compile once and query JSON without a server or external dependencies.") }
+            v.div(class: "ctas") { v =>
+                v.link("$ROOT/start/", class: "btn primary") { v => v.text("Get started"); v.span(decorative: true) { v => v.text("→") } }
+                v.link("#playground", class: "btn secondary") { v =>
+                    v.html(web.Html.trusted(r#"<svg viewBox="0 0 24 24"><path d="m6 4 13 8-13 8Z"/></svg>"#))
+                    v.text("Try playground")
+                }
+            }
+        }
+        v.div(class: "space", decorative: true) { v =>
+            v.el("img") { v =>
+                v.attr("src", mark)
+                v.attr("alt", "")
+                v.attr("width", "880")
+                v.attr("height", "880")
+                v.attr("fetchpriority", "high")
+            }
+        }
+    }
+    v.section(id: "playground", label: "Policy playground") { v =>
+        v.div(class: "section-title") { v =>
+            v.h2 { v => v.text("Policy playground") }
+            v.span { v => v.text("Runs in your browser") }
+        }
+        v.mount(playground.app(), src: wasm, boot: .Eager)
+        v.el("noscript") { v => v.text("Enable JavaScript for the playground or run the CLI in Quickstart.") }
+        v.p(class: "hint") { v =>
+            v.text("Edit the policy or input, then run the query. See the ")
+            v.link("$ROOT/reference/#language") { v => v.text("supported Rego v1 subset") }
+            v.text(".")
+        }
+    }
+}
+
+priv struct Assets { css: str, wasm: str, mark: str }
+
+priv fn page(mut site: web.build.Site, route: str, title: str, description: str, assets: Assets) {
+    let canonical = site.canonical(route)
+    let head = web.Head {
+        title, description, canonical
+        noindex: route == "/404.html"
+        styles: [assets.css.clone()]
+        theme_color: "#101a32"
+        icons: web.Icons { ico: "$ROOT/favicon.ico", png32: "$ROOT/favicon-32.png", apple: "$ROOT/apple-touch-icon.png" }
+        preload_fonts: ["$ROOT/fonts/plus-jakarta-sans.woff2"]
+        social: web.Social {
+            card: .Summary
+            site_name: "rego.blood"
+            image: "$ORIGIN$ROOT/icon-512.png"
+            image_width: 512
+            image_height: 512
+            image_alt: "Moonrockz policy inspector with a crimson shield"
+        }
+    }
+    site.add_page(route, head) { v =>
+        header(mut v)
+        v.main(id: "main", class: "wrap") { v =>
+            match route {
+                "/" => home(mut v, assets.wasm, assets.mark),
+                "/start/" => start(mut v),
+                "/reference/" => reference(mut v),
+                _ => {
+                    v.h1 { v => v.text("Page not found") }
+                    v.link("$ROOT/") { v => v.text("Back to rego.blood") }
+                },
+            }
+        }
+        footer(mut v)
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let site = web.build.Site.for_subpath("target/www/rego.blood", ROOT)
+    site.origin = ORIGIN
+    site.clean = true
+    site.public_dir = "public"
+    for file in ["logo-64.png", "favicon.ico", "favicon-32.png", "apple-touch-icon.png", "icon-512.png"] {
+        site.add_raw_file(file, "../docs/assets/brand/icons/$file")?
+    }
+    let css = site.add_asset("styles.css", "styles.css")?
+    let wasm = site.add_asset("playground.wasm", "target/playground.wasm")?
+    let mark = site.add_asset("bunny.webp", "../docs/assets/brand/rego-blood-mark.webp")?
+    let assets = Assets { css, wasm, mark }
+    page(mut site, "/", "rego.blood — Rego policies in pure Blood", "Evaluate a subset of OPA Rego v1 in Blood. Try an authorization or review policy in the browser.", assets)
+    page(mut site, "/start/", "Quickstart · rego.blood", "Install rego.blood, run a policy and test the result in a Blood package.", assets)
+    page(mut site, "/reference/", "API reference · rego.blood", "Query paths, JSON values, evaluation limits and supported Rego v1 syntax.", assets)
+    page(mut site, "/404.html", "Page not found · rego.blood", "Return to the rego.blood documentation.", assets)
+    let report = site.build()?
+    std.sys.Stdio.write_out(report.format_table())?
+}

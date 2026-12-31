@@ -1,0 +1,95 @@
+namespace generator
+
+priv fn snippet(mut v: web.View<()>, label: str, code: str) {
+    v.div(class: "snippet") { v =>
+        v.div { v =>
+            v.text(label)
+            v.el("button") { v =>
+                v.attr("type", "button")
+                v.tap(.Copy { text: code.clone(), done: "Copied" })
+                v.text("Copy")
+            }
+        }
+        v.pre { v => v.code { v => v.text(code) } }
+    }
+}
+
+priv fn start(mut v: web.View<()>) {
+    v.el("article", class: "prose") { v =>
+        v.h1 { v => v.text("Quickstart") }
+        v.p { v =>
+            v.text("Start with a small deployment gate. Only a reviewer can approve a release. The policy stays in memory while the request changes.")
+        }
+        v.h2 { v => v.text("1. Add the library") }
+        v.p { v =>
+            v.text("Use ")
+            v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
+            v.text(" and Git. Create a library package or skip the first two lines in an existing project. This pins the first published implementation.")
+        }
+        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev ccd64f00882d1ccacdb2abef4532990337825c3d --path pkg/rego")
+        v.p { v => v.text("Commit package.blood and package.lock together. The evaluator needs no host capabilities. Your app decides where the policy and JSON come from.") }
+        v.h2 { v => v.text("2. Test a decision") }
+        v.p { v => v.text("Save this test beside package.blood. Change the namespace if your package has a different name.") }
+        snippet(mut v, "gate_tests.blood", r##"namespace shipping
+
+test "only reviewers may approve" {
+    let policy = rego.compile(r#"package shipping
+        default allow := false
+        allow if "reviewer" in input.roles
+    "#)?
+    let path = "data.shipping.allow"
+    let request = std.json.Value.parse(r#"{"roles":["reviewer"]}"#)?
+    assert rego.query(policy, path, request)? is .Some(.Bool { value: true })
+    assert rego.query(policy, path, .Null)? is .Some(.Bool { value: false })
+}"##)
+        snippet(mut v, "Shell", "blood --frozen test")
+        v.p { v => v.text("The second request has no roles. Its membership check cannot succeed, so the default produces false. Remove the default and the result becomes undefined.") }
+        v.h2 { v => v.text("3. Try a policy file") }
+        v.p { v => v.text("From a checkout of rego.blood, run the example CLI. This time the role permissions live in a separate JSON document.") }
+        snippet(mut v, "Shell", "blood run eval.main -- examples/gate.rego data.host.gate.allow \\\n  examples/request.json examples/permissions.json")
+        v.p { v => v.text("Expect true. Remove analyst from the request and run it again. The reader role alone cannot run compare.") }
+        v.link("$ROOT/reference/", class: "btn primary") { v => v.text("Read the API reference →") }
+    }
+}
+
+priv fn reference(mut v: web.View<()>) {
+    v.el("article", class: "prose") { v =>
+        v.h1 { v => v.text("API reference") }
+        v.p { v => v.text("rego.blood 0.1.0 evaluates a subset of OPA Rego v1. The core package has no I/O, host capabilities or package dependencies.") }
+        v.h2 { v => v.text("Compile a module") }
+        snippet(mut v, "Blood", "let policy = rego.compile(source)?")
+        v.p { v => v.text("Pass one source string. Keep the returned rego.Policy for repeated queries. Compilation validates names, detects dependency cycles and rejects duplicate defaults. Syntax diagnostics use one-based lines.") }
+        v.h2 { v => v.text("Query a rule") }
+        snippet(mut v, "Blood", "let decision = rego.query(policy, \"data.access.allow\", input)?")
+        v.p { v => v.text("A path starts with data, followed by the package and a declared rule. The input is a std.json.Value. A query uses empty base data and a fresh budget of 100,000 steps.") }
+        snippet(mut v, "Blood", "let decision = rego.evaluate(policy, path, input, data, 5000)?")
+        v.p { v => v.text("Supply an external JSON object and a step budget with evaluate. Keep the first package segment reserved for policy rules. For example, package host.gate can read data.permissions. Supplying a host key is an error.") }
+        v.h2 { v => v.text("Handle results") }
+        v.p { v => v.text("Both functions return Option<std.json.Value>. A complete rule without a match or default yields .None. JSON null yields .Some(.Null). A partial set becomes an array of distinct values in unspecified order.") }
+        v.p { v => v.text("Only an explicit boolean true should authorize a request. Handle rego.Error separately. An unknown rule, invalid data, conflicting results, formatting failure, unsupported number or exhausted limit can all stop evaluation.") }
+        v.h2(id: "language") { v => v.text("Supported Rego v1 subset") }
+        v.h3 { v => v.text("Rules and expressions") }
+        v.p { v => v.text("Use a dotted package, optional import rego.v1, complete rules, defaults and contains rules. Write if with a single expression or a block. Bind names with := before use. Compare values, use not, test membership with in or iterate with some x in collection.") }
+        snippet(mut v, "review.rego", r#"package review
+
+deny contains doc.path if {
+  some doc in input.docs
+  not doc.owner
+}"#)
+        v.p { v => v.text("A missing field is undefined. Negating it succeeds, so the rule reports every document without a defined, non-false owner. Add is_string or a separate check if you need to validate the owner value.") }
+        v.h3 { v => v.text("Data and built-ins") }
+        v.p { v => v.text("Use JSON strings, null, booleans, signed 64-bit integers, arrays and objects with quoted string keys. References can access input, external data and sibling rules. Partial sets support count, in and some.") }
+        v.p { v => v.text("Built-ins include count, object.get with a string key, startswith, endswith, contains, concat, sprintf and the is_string, is_number, is_boolean, is_array, is_object and is_null predicates. Formatting accepts %s for strings, %d for integers, %v for scalars and %% for a literal percent.") }
+        v.h3 { v => v.text("Limits and compatibility") }
+        v.p { v => v.text("The engine accepts up to 64 KiB of policy source and 64 statements per body. Steps count branches, expression visits and deduplication. Bound input sizes and use trusted policies. The budget does not cap memory or elapsed time.") }
+        v.p { v => v.text("Fractions, exponents, arithmetic, unification, wildcard iteration, comprehensions, user functions, else, with and multiple modules are outside this release. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
+        v.p { v =>
+            v.text("Compare your policy with OPA before adoption. See the ")
+            v.link("$REPO/tree/main/conformance") { v => v.text("compatibility checks") }
+            v.text(" and ")
+            v.link("$REPO/tree/main/pkg/rego") { v => v.text("library source") }
+            v.text(".")
+        }
+        v.link("$ROOT/#playground", class: "btn primary") { v => v.text("Try the playground →") }
+    }
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "generator"
+    entry: "generator.main"
+    caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "playground" }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "e0bcb2ca9cf91076653179434d17bd2b7ecc718e", path: "pkg/web" } }
+        Dep { name: "web.build", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "e0bcb2ca9cf91076653179434d17bd2b7ecc718e", path: "pkg/web/build" }, caps: [.Fs, .Stdio] }
+    ]
+}

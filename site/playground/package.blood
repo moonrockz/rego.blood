@@ -1,0 +1,9 @@
+Package {
+    name: "playground"
+    caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "rego" }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "e0bcb2ca9cf91076653179434d17bd2b7ecc718e", path: "pkg/web" } }
+    ]
+}

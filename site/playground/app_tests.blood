@@ -1,0 +1,31 @@
+namespace playground
+
+test "the browser handles all samples and recomputes decisions after an edit" {
+    let t = web.TestApp.new(app(), ())?
+    assert t.state().output == "true"
+    assert t.click("Document review")
+    assert t.state().output == r#"["one.md"]"#
+    assert t.click("Launch check")
+    assert t.state().output == "false"
+    assert t.input("input.json", r#"{"fuel":81,"alerts":[]}"#)
+    assert t.state().status == "pending"
+    assert t.click("run")
+    assert t.state().output == "true"
+    assert t.click("reset")
+    assert t.state().output == "false"
+}
+
+test "invalid input, missing paths and syntax errors clear the previous answer" {
+    let t = web.TestApp.new(app(), ())?
+    assert t.input("input.json", "{")
+    assert t.click("run")
+    assert t.state().output.contains("Invalid JSON")
+    assert t.click("reset")
+    assert t.input("path", "data.wrong.rule")
+    assert t.click("run")
+    assert t.state().output.contains("Unknown rule")
+    assert t.input("policy.rego", "package access\nallow if {")
+    assert t.click("run")
+    assert t.state().status == "error"
+    assert t.state().output.contains("Line")
+}

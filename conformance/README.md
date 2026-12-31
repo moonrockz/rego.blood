@@ -4,9 +4,10 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 63 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 99 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
-  iteration, arithmetic and collection operations.
+  iteration, arithmetic, collections and a [release policy](../examples/release.rego)
+  that combines functions, comprehensions, resource units and logical conditions.
 - [upstream.py](upstream.py) checks the original modules and expected results
   from the [OPA v1.23.0 corpus](https://github.com/open-policy-agent/opa/tree/7c0ba9de299900febb624e46c8255fdf97847b12/v1/test/cases/testdata/v1).
   It verifies a digest of the paths and file contents before testing.
@@ -15,18 +16,21 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 391 | Blood returned the expected result. |
+| Pass | 926 | Blood returned the expected result. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 1,576 | Blood reported an error for a case expecting a result. |
-| Outside the adapter | 571 | The CLI or test adapter cannot express this case yet. |
+| Rejected | 1,084 | Blood reported an error for a case expecting a result. |
+| Outside the adapter | 528 | The CLI or test adapter cannot express this case yet. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 
 These numbers measure specific test cases. They do not imply full Rego
-support. The adapter currently accepts a single module, a query of the form
-`data.package.rule = x` and JSON documents. In order of classification it
-excludes 283 error cases, 150 cases without exactly one module, 54 Rego input
-terms, 43 policies referencing an absent input and 41 other queries. Missing
-input and explicit JSON null have different semantics.
+support. The adapter runs 2,010 cases. Most bind a single variable with
+`data.package.rule = x`. Two compare a document path against `input` or a
+numeric literal. For those, the adapter appends a rule containing the original
+query and checks for success or undefined. Missing input uses the CLI's
+`--no-input` option so it remains distinct from explicit JSON null.
+
+In order of classification, the adapter excludes 283 error cases, 150 cases
+without exactly one module, 54 Rego input terms and 41 other queries.
 
 Each eligible case runs in its own CLI process. An empty result set means
 undefined. JSON types and array order matter. When a case requests

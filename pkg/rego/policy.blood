@@ -17,6 +17,8 @@ priv enum Expr {
     Name(str)
     Qualified(str)
     Apply(str, Vec<Expr>)
+    // Kind, projection or domain, nested body, and every's local names.
+    Query(str, Vec<Expr>, Vec<Step>, Vec<str>)
     Object(Vec<str>, Vec<Expr>)
     Array(Vec<Expr>)
 }
@@ -33,6 +35,9 @@ priv struct Rule {
     line: u64
     fallback: bool
     partial: bool
+    keyed: bool = false
+    alternative: bool = false
+    params: Vec<str> = []
     head: Expr
     body: Vec<Step>
 }

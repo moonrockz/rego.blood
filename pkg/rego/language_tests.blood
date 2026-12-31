@@ -1,0 +1,140 @@
+namespace rego
+
+test "logic uses precedence, short circuiting and isolated block bindings" {
+    let policy = compile(r#"package p
+        import future.keywords.and
+        import future.keywords.or
+        allow if { input.admin or input.owner and not input.disabled }
+        scoped if {
+            a := 7
+            { a := 2; a == 2 } and { a := 1; a > 0 }
+            a == 7
+        }
+        safe if { true or count(numbers.range(0, 1000000)) > 0 }
+    "#)?
+    let admin = std.json.Value.parse(r#"{"admin":true,"disabled":true}"#)?
+    let blocked = std.json.Value.parse(r#"{"owner":true,"disabled":true}"#)?
+    assert (query(policy, "data.p.allow", admin)? ?? .Null).as_bool() == .Some(true)
+    assert query(policy, "data.p.allow", blocked)?.is_none()
+    assert (query(policy, "data.p.scoped", .Null)? ?? .Null).as_bool() == .Some(true)
+    assert (query(policy, "data.p.safe", .Null)? ?? .Null).as_bool() == .Some(true)
+}
+
+test "every scopes names, distinguishes empty and absent domains and charges nested work" {
+    let policy = compile(r#"package p
+        ok if { every i, x in input { x == i + 1 } }
+        nested := [[v | some v in row; v > 0] | some row in input]
+        all if { every k, v in {1, 3} { k == v } }
+    "#)?
+    let data = std.json.Value.parse("{}")?
+    assert evaluate_optional(policy, "data.p.ok", .None, data, 100)?.is_none()
+    for doc in ["[]", "[1,2,3]"] {
+        assert (query(policy, "data.p.ok", std.json.Value.parse(doc)?)? ?? .Null).as_bool() == .Some(true)
+    }
+    assert query(policy, "data.p.ok", std.json.Value.parse("[1,1]")?)?.is_none()
+    assert (query(policy, "data.p.all", .Null)? ?? .Null).as_bool() == .Some(true)
+    let input = std.json.Value.parse("[[1,1,-2],[],[2]]")?
+    assert (query(policy, "data.p.nested", input)? ?? .Null).encode() == "[[1,1],[],[2]]"
+    assert (try evaluate(policy, "data.p.nested", input, data, 10)) is .Err(.Limit)
+}
+
+test "functions keep arguments separate and else stops on a defined false" {
+    let policy = compile(r#"package p
+        default positive(_) := false
+        positive(n) if n > 0
+        gate.check(n) := false if n == 1 else := positive(n)
+        answer := [gate.check(1), gate.check(2), gate.check(-1)]
+        via_output := result if { gate.check(1, result) }
+    "#)?
+    assert (query(policy, "data.p.answer", .Null)? ?? .Null).encode() == "[false,true,false]"
+    assert (query(policy, "data.p.via_output", .Null)? ?? .Null).as_bool() == .Some(false)
+    assert (try query(policy, "data.p.gate.check", .Null)) is .Err(.UnknownRule(_))
+}
+
+test "sets deduplicate, compare without order and index by value" {
+    let policy = compile(r#"package p
+        stable := {2, 1}
+        stable := {1, 2}
+        roles := {x | some x in input}
+        ok if {
+            stable == {1, 2}
+            s := roles
+            s == {"reader", "writer"}
+            s != ["writer", "reader"]
+            is_set(s)
+            not is_array(s)
+            type_name(s) == "set"
+            s["reader"]
+            count(s) == 2
+            sum({2, 2, 3}) == 5
+        }
+    "#)?
+    let input = std.json.Value.parse(r#"["writer","reader","reader"]"#)?
+    assert (query(policy, "data.p.ok", input)? ?? .Null).as_bool() == .Some(true)
+}
+
+test "object rules and comprehensions check keys, conflicts and dotted children" {
+    let policy = compile(r#"package p
+        docs.fixed := 1
+        docs[k] := x if { some k, x in input }
+        index := {k: x | some k, x in input}
+        clash := {"k": i | some i in [1, 2]}
+    "#)?
+    let input = std.json.Value.parse(r#"{"dynamic":false}"#)?
+    let docs = query(policy, "data.p.docs", input)? ?? .Null
+    assert docs.get("fixed")?.encode() == "1"
+    assert docs.get("dynamic")?.encode() == "false"
+    assert (query(policy, "data.p.index", input)? ?? .Null).encode() == input.encode()
+    assert (try query(policy, "data.p.clash", .Null)) is .Err(.Conflict("k"))
+    let conflict = std.json.Value.parse(r#"{"fixed":2}"#)?
+    assert (try query(policy, "data.p.docs", conflict)) is .Err(.Conflict("fixed"))
+}
+
+test "structural unification enforces shape and repeated names" {
+    let policy = compile(r#"package p
+        answer := x if { [x, {"id": x}] = input }
+    "#)?
+    let doc = std.json.Value.parse(r#"[42,{"id":42}]"#)?
+    assert (query(policy, "data.p.answer", doc)? ?? .Null).encode() == "42"
+    for source in [r#"[42,{"id":1}]"#, r#"[42,{"id":42,"extra":1}]"#, "[42]", "null"] {
+        assert query(policy, "data.p.answer", std.json.Value.parse(source)?)?.is_none()
+    }
+}
+
+test "unit conversions keep integer precision and distinguish milli from mega" {
+    let policy = compile(r#"package p
+        bytes := units.parse_bytes(input)
+        amount := units.parse(input)
+    "#)?
+    assert (query(policy, "data.p.bytes", string("1.1KiB"))? ?? .Null).encode() == "1126"
+    assert (query(policy, "data.p.bytes", string("3.2E2MiB"))? ?? .Null).encode() == "335544320"
+    assert (query(policy, "data.p.amount", string("1000m"))? ?? .Null).encode() == "1"
+    assert (query(policy, "data.p.amount", string("1M"))? ?? .Null).encode() == "1000000"
+    assert (try query(policy, "data.p.amount", string("1m"))) is .Err(.UnsupportedNumber(_))
+    assert (try query(policy, "data.p.bytes", string("10EiB"))) is .Err(.UnsupportedNumber(_))
+    for source in ["1.2.3k", "", "5 KB", "MB", "bad"] {
+        assert query(policy, "data.p.bytes", string(source))?.is_none()
+    }
+}
+
+test "absent input is distinct from explicit null" {
+    let policy = compile("package p\nvalue := input")?
+    let data = std.json.Value.parse("{}")?
+    assert evaluate_optional(policy, "data.p.value", .None, data, 100)?.is_none()
+    assert evaluate_optional(policy, "data.p.value", .Some(.Null), data, 100)? is .Some(.Null)
+}
+
+test "reject invalid parameters, recursion through nested queries and escaping locals" {
+    for source in [
+        "import future.keywords.or
+p := true or false",
+        "a.b contains 1
+p := is_array(a[input])",
+        "f(n) := f(n)", "f(x, x) := x", "f(n) := n\np := f(1, 2)",
+        "p := [x | x := p[_]]", "p if { every n in [1] { n > 0 }; n > 0 }",
+        "p := 1\np[k] := 2 if k := \"x\"", "p if { true or false }",
+        "p := x if { values := [x | some x in input]; count(values) > 0 }",
+    ] {
+        assert (try compile("package demo\n$source")).is_err()
+    }
+}

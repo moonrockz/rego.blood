@@ -66,3 +66,29 @@ priv fn type_name(value: std.json.Value) -> str {
         .Object { .. } => "object",
     }
 }
+
+priv fn object_pairs(pairs: Vec<std.json.Value>) -> std.json.Value fails { Error } {
+    let names: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for pair in pairs {
+        let key = pair.at(0) ?? fail .Format
+        let field = key.as_str() ?? fail invalid(0, "Expected a string key in object comprehension")
+        if names.contains(field) { fail .Conflict(field.clone()) }
+        names.push(field.clone())
+        values.push(pair.at(1) ?? fail .Format)
+    }
+    .Object { keys: names.items, values: values.items }
+}
+
+priv fn unique(items: Vec<std.json.Value>, mut remaining: u64) -> std.json.Value fails { Error } {
+    let result: Vec<std.json.Value> = []
+    for item in items {
+        let found = for prior in result {
+            if remaining == 0 { fail .Limit }
+            remaining -= 1
+            if compare(item, prior) == .Equal { break true }
+        } else { false }
+        if !found { result.push(item.clone()) }
+    }
+    array(result)
+}

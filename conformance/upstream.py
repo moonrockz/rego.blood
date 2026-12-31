@@ -64,17 +64,27 @@ def evaluate(binary, root, case):
         return "outside: query", ""
     path, binding = match.groups()
     rows = case["want_result"]
-    if rows and (len(rows) != 1 or set(rows[0]) != {binding}):
-        return "outside: bindings", ""
-    expected = rows[0][binding] if rows else UNDEFINED
     module = case["modules"][0]
-    if "input" not in case and re.search(r"\binput\b", module):
-        # A missing input is different from an explicit JSON null.
-        return "outside: absent input", ""
+    if binding == "input" or binding.isdecimal():
+        # A ground equality produces a success row with no variable bindings.
+        # Run the equality in Blood, including any nested path dereferences.
+        package = re.search(r"(?m)^package\s+([\w.]+)", module)
+        if not package or rows not in ([], [{}]) or "__conformance_check" in module:
+            return "outside: bindings", ""
+        module += f"\n__conformance_check if {{ {case['query']} }}\n"
+        path = f"data.{package[1]}.__conformance_check"
+        expected = True if rows else UNDEFINED
+    else:
+        if rows and (len(rows) != 1 or set(rows[0]) != {binding}):
+            return "outside: bindings", ""
+        expected = rows[0][binding] if rows else UNDEFINED
     policy = root / "policy.rego"
     policy.write_text(module)
     args = [binary, policy, path]
     for key, default in (("input", None), ("data", {})):
+        if key == "input" and key not in case:
+            args.append("--no-input")
+            continue
         doc = root / f"{key}.json"
         doc.write_text(json.dumps(case.get(key, default), ensure_ascii=False, allow_nan=False))
         args.append(doc)

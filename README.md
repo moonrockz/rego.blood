@@ -46,7 +46,12 @@ Remove the analyst role from a copy of the request and the decision becomes
 `false`. The [review policy](examples/reviews.rego) collects findings. Give
 both documents two reviews and the result becomes `[]`.
 
-The CLI accepts `POLICY.rego data.package.rule INPUT.json [DATA.json]`. Exit 0
+The [release example](examples/release.rego) checks a size limit on each artifact.
+It uses a function to classify sizes, a comprehension to collect labels and
+a keyed rule to build an index by service name.
+
+The CLI accepts `POLICY.rego data.package.rule INPUT.json [DATA.json]`.
+Pass `--no-input` in place of the input file to leave input undefined. Exit 0
 means evaluation succeeded, including a false decision or the unquoted word
 `undefined`. Exit 1 reports errors on stderr. Exit 2 indicates incorrect usage.
 
@@ -85,7 +90,10 @@ test "only reviewers may approve" {
   for base data and a fresh step budget. Reserve the first package segment
   for the policy. For example, a module named `host.gate` can read
   `data.permissions`, and external data containing a `host` key is rejected.
-- Both return `Option<std.json.Value>` and can fail with `rego.Error`. A
+- `rego.evaluate_optional(policy, path, input, data, budget)` accepts
+  `.None` for absent input or `.Some(value)` for a supplied document.
+  Use `.Some(.Null)` for an explicit JSON null.
+- All three evaluators return `Option<std.json.Value>` and can fail with `rego.Error`. A
   declared complete rule with no matching definition or default returns
   `.None`. JSON null returns `.Some(.Null)`. A partial set yields an array of
   distinct values, including an empty array when no clause matches. Treat
@@ -99,11 +107,14 @@ test "only reviewers may approve" {
 | Area | Supported forms |
 | --- | --- |
 | Modules | One dotted package, optional `import rego.v1`, ASCII identifiers, `#` comments |
-| Rules | Complete values, constant defaults, multiple clauses, `if` with a single expression or a block, `contains` partial sets |
-| Bodies | Ordered `:=` bindings, simple `=` unification, built-in output operands, `some x in collection`, `not`, comparisons and `in` including literal sets |
-| Values | JSON null, booleans, strings, signed 64-bit integers, arrays, objects with quoted string keys |
+| Rules | Complete values, dotted heads, defaults, multiple clauses, `if`, ordered `else`, `contains` partial sets, keyed object rules, functions with named or wildcard parameters |
+| Bodies | Ordered `:=` bindings, `=` with name, array and object patterns, function output operands, `some` and `every` over values or key/value pairs, `not`, comparisons and `in` |
+| Logic | Import `future.keywords.and` or `future.keywords.or` for logical conditions. Blocks have local bindings. `and` binds more tightly than `or` |
+| Comprehensions | Arrays, sets and objects with string keys, including nested queries over outer variables |
+| Values | JSON null, booleans, strings, signed 64-bit integers, arrays, objects with quoted string keys, set literals and `set()` |
 | References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access, `input.items[i]` and `input.items[_]` iteration in positive body expressions |
 | Arithmetic | Checked `+`, `-`, `*`, exact `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
+| Quantities | `units.parse` and `units.parse_bytes` for decimal and binary prefixes with checked integer intermediates |
 | Collections | `count`, `sort`, `min`, `max`, `object.get` with a key or path, `array.concat`, `array.slice`, `array.reverse`, `array.flatten` |
 | Strings | `startswith`, `endswith`, `contains`, `concat`, `upper`, `lower`, `substring`, `indexof`, `replace`, `split`, trim functions, `strings.count`, `strings.reverse`, `strings.split_n`, `strings.any_prefix_match`, `strings.any_suffix_match` |
 | Formatting | `sprintf` with %s for strings, %d for integers, %v for scalars and %% |
@@ -111,15 +122,19 @@ test "only reviewers may approve" {
 
 A single fresh name on either side of `=` binds to the other expression.
 Two bound operands are compared. Reusing an index name joins on the same key.
-Each `[_]` scans independently. Read partial sets directly as queries, or use
-them with `count`, `in` and `some`. Missing references and most built-in type
+Each `[_]` scans independently. Use sets for membership, indexing by value,
+equality, iteration and aggregates. Sets are distinct from arrays during
+evaluation and become arrays on JSON export. Functions accept JSON values.
+Use dotted references to read set fields directly. Missing references and most built-in type
 mismatches yield undefined. Numeric inputs with fractions or exponents are
 rejected even in unused fields. Overflow and fractional quotients raise
 `UnsupportedNumber`. Division by zero is undefined. Metadata comments are ignored.
 
-There is no general query parser, multi-module linking, structural unification,
-statement reordering, comprehensions, user functions, `else`, `with`, regex,
-or Wasm ABI. The parser and built-in diagnostics can differ from OPA.
+The engine does not yet support arbitrary query expressions, multi-module
+linking, statement reordering, general two-way unification, arbitrary nested
+sets, `with`, regex or the OPA Wasm ABI. Numeric values and intermediate
+calculations must fit signed 64-bit integers. Quantity strings can contain a
+decimal or exponent. Only `units.parse_bytes` truncates fractional results. The parser and built-in diagnostics can differ from OPA.
 Policies are limited to 64 KiB and 64 statements per body. Nesting limits
 apply to parsing, evaluation and JSON. Steps charge rule branches, expression
 visits, range elements and result deduplication. Collection scans, allocation and built-in

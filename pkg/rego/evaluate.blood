@@ -1,7 +1,7 @@
 namespace rego
 
 priv struct Evaluation {
-    input: std.json.Value
+    input: Option<std.json.Value>
     data: std.json.Value
     remaining: u64
     cache: Map<str, Option<std.json.Value>> = Map.new()
@@ -18,10 +18,36 @@ priv fn evaluate_expr(policy: Policy, mut state: Evaluation, locals: Map<str, st
         .Literal(value) => .Some(value.clone()),
         .Qualified(name) => document(policy, mut state, name, depth + 1)?,
         .Name(name) => {
-            if name == "input" { return .Some(state.input.clone()) }
+            if name == "input" { return state.input.clone() }
             if name == "data" { return .Some(state.data.clone()) }
             if locals.lookup(name) is .Some(value) { return .Some(value.clone()) }
             document(policy, mut state, name, depth + 1)?
+        },
+        .Query(kind, args, steps, names) => {
+            let universal = kind == "every" || kind == "every-set"
+            let head = if universal { Expr.Literal(boolean(true)) } else { args[0].clone() }
+            let rule = Rule { name: kind.clone(), head, line: 0, partial: true, fallback: false, body: steps.clone() }
+            if universal {
+                let .Some(domain) = evaluate_expr(policy, mut state, locals, args[0], depth + 1)? else { return .None }
+                if !domain.is_object() && !domain.is_array() { return .None }
+                for key in members(keys(domain)) {
+                    let item = lookup(domain, key) ?? fail .Format
+                    let branch = locals.clone()
+                    if names.len() == 2 {
+                        branch.insert(names[0].clone(), if kind == "every-set" { item.clone() } else { key.clone() })
+                    }
+                    branch.insert(names[names.len() - 1].clone(), item)
+                    let found = Answers { name: kind.clone(), partial: true, once: true }
+                    solve(policy, mut state, rule, 0, branch, mut found, depth + 1)?
+                    if !found.matched { return .None }
+                }
+                return .Some(boolean(true))
+            }
+            let answers = Answers { name: kind.clone(), partial: true, once: kind == "exists", sequence: kind == "array" }
+            solve(policy, mut state, rule, 0, locals.clone(), mut answers, depth + 1)?
+            if kind == "exists" { return .Some(boolean(answers.matched)) }
+            if kind == "object" { return .Some(object_pairs(answers.values)?) }
+            .Some(array(answers.values))
         },
         .Object(keys, args) => {
             let values: Vec<std.json.Value> = []
@@ -32,12 +58,23 @@ priv fn evaluate_expr(policy: Policy, mut state: Evaluation, locals: Map<str, st
             .Some(.Object { keys: keys.clone().items, values: values.items })
         },
         .Array(args) | .Apply(_, args) => {
+            if expr is .Apply(op, _) && (op == "and" || op == "or" || op == "not") {
+                for arg in args {
+                    let success = holds(evaluate_expr(policy, mut state, locals, arg, depth + 1)?)
+                    if op == "not" { return .Some(boolean(!success)) }
+                    if success == (op == "or") { return .Some(boolean(success)) }
+                }
+                return .Some(boolean(op == "and"))
+            }
             let values: Vec<std.json.Value> = []
             for arg in args {
                 let .Some(value) = evaluate_expr(policy, mut state, locals, arg, depth + 1)? else { return .None }
                 values.push(value.clone())
             }
-            if expr is .Apply(op, _) { return builtin(op, values, mut state.remaining)? }
+            if expr is .Apply(op, _) {
+                if op.starts_with("call:") { return invoke(policy, mut state, op[5..].clone(), values, depth + 1)? }
+                return builtin(op, values, mut state.remaining)?
+            }
             .Some(array(values))
         },
     }
@@ -46,6 +83,9 @@ priv fn evaluate_expr(policy: Policy, mut state: Evaluation, locals: Map<str, st
 priv struct Answers {
     name: str
     partial: bool
+    matched: bool = false
+    once: bool = false
+    sequence: bool = false
     values: Vec<std.json.Value> = []
 }
 
@@ -70,12 +110,20 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
                     let branch = locals.clone()
                     branch.insert(name.clone(), item.clone())
                     solve(policy, mut state, rule, i + 1, branch, mut answers, depth + 1)?
+                    if answers.once && answers.matched { break }
                 }
                 return
             },
         }
     }
     let .Some(value) = evaluate_expr(policy, mut state, locals, rule.head, depth + 1)? else { return }
+    // Complete rules with equal sets agree even if their enumeration differs.
+    if !rule.partial && !rule.keyed && ((rule.head is .Apply(op, _) && op == "set") ||
+        (rule.head is .Query(kind, _, _, _) && kind == "set")) {
+        value = array_op("sort", [value.clone()]) ?? fail .Format
+    }
+    answers.matched = true
+    if answers.sequence { answers.values.push(value.clone()); return }
     for previous in answers.values {
         tick(mut state, depth)?
         if compare(previous, value) == .Equal { return }
@@ -86,33 +134,50 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
 
 priv fn document(policy: Policy, mut state: Evaluation, name: str, depth: u64) -> Option<std.json.Value> fails { Error } {
     if state.cache.lookup(name) is .Some(cached) { return cached.clone() }
+    let result = invoke(policy, mut state, name, [], depth)?
+    state.cache.insert(name.clone(), result.clone())
+    result
+}
+
+/// Function results depend on the operands, so only documents use the cache.
+priv fn invoke(policy: Policy, mut state: Evaluation, name: str, args: Vec<std.json.Value>, depth: u64) -> Option<std.json.Value> fails { Error } {
     let answers = Answers { name: name.clone(), partial: false }
     let fallback: Option<u64> = .None
     let found = false
+    let keyed = false
     for i in 0..policy.rules.len() {
         let rule = policy.rules[i]
-        if rule.name != name { continue }
+        if rule.name != name || rule.params.len() != args.len() { continue }
         found = true
-        answers.partial = rule.partial
+        if rule.alternative && answers.matched { continue }
+        answers.matched = false
+        keyed = rule.keyed
+        answers.partial = rule.partial || keyed
         if rule.fallback { fallback = .Some(i); continue }
-        solve(policy, mut state, rule, 0, Map.new(), mut answers, depth + 1)?
+        let locals: Map<str, std.json.Value> = Map.new()
+        for j in 0..args.len() { locals.insert(rule.params[j].clone(), args[j].clone()) }
+        solve(policy, mut state, rule, 0, locals, mut answers, depth + 1)?
     }
     if !found { fail .UnknownRule(name.clone()) }
     if answers.values.is_empty() && fallback is .Some(i) {
         solve(policy, mut state, policy.rules[i], 0, Map.new(), mut answers, depth + 1)?
     }
-    let result = if answers.partial { .Some(array(answers.values)) } else { answers.values.get_cloned(0) }
-    state.cache.insert(name.clone(), result.clone())
-    result
+    if keyed { return .Some(object_pairs(answers.values)?) }
+    if answers.partial { .Some(array(answers.values)) } else { answers.values.get_cloned(0) }
 }
 
 /// Evaluate a declared rule with JSON input, external base data and a fresh
 /// evaluation budget. None means undefined. Partial sets are returned as arrays.
 pub fn evaluate(policy: Policy, query: str, input: std.json.Value, data: std.json.Value, budget: u64) -> Option<std.json.Value> fails { Error } {
+    evaluate_optional(policy, query, .Some(input.clone()), data, budget)?
+}
+
+/// OPA distinguishes a missing input document from a present JSON null.
+pub fn evaluate_optional(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, budget: u64) -> Option<std.json.Value> fails { Error } {
     let prefix = "data.${policy.package_name}."
     if !query.starts_with(prefix) { fail .UnknownRule(query.clone()) }
     if !data.is_object() || data.get_view(policy.package_name.split(".")[0]).is_some() { fail .InvalidData }
-    check_document(input, 0)?
+    if input is .Some(doc) { check_document(doc, 0)? }
     check_document(data, 0)?
     let state = Evaluation { input: input.clone(), data: data.clone(), remaining: budget }
     document(policy, mut state, query[prefix.len()..].clone(), 0)?

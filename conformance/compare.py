@@ -76,6 +76,22 @@ def main(binary, root):
         for rule in ("selected", "approved", "first", "total", "sorted"):
             compare(binary, policy, f"data.checks.{rule}", path, partial=rule == "selected")
             count += 1
+
+    for sizes, flags, pair in (
+        ([], {}, []),
+        (["1KiB", "1.1KB", "2MiB"], {"ready": True}, [5, {"id": 5}]),
+        (["2MiB", "200"], {"admin": True, "blocked": True}, [1, {"id": 2}]),
+        (["3MiB"], {"admin": True}, [1, {"id": 1, "extra": 2}]),
+        (["100", "100", "2e2KB"], {"ready": True, "blocked": True}, [None, {"id": None}]),
+        (["invalid"], {"ready": True}, [False, {"id": False}]),
+    ):
+        resources = {f"service-{i}": size for i, size in enumerate(sizes)}
+        path.write_text(json.dumps(dict(sizes=sizes, resources=resources, pair=pair, **flags)))
+        for rule in ("allow", "labels", "distinct", "by_name", "values", "matched"):
+            compare(binary, EXAMPLES / "release.rego", f"data.release.{rule}", path,
+                    partial=rule == "distinct")
+            count += 1
+
     print(f"{count} decisions matched OPA")
 
 

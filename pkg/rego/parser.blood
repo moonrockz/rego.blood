@@ -10,20 +10,50 @@ priv fn arguments(mut p: Parser, end: str, depth: u64) -> Vec<Expr> fails { Erro
     args
 }
 
-priv fn object(mut p: Parser, depth: u64) -> Expr fails { Error } {
+priv fn body(mut p: Parser, end: str, depth: u64) -> Vec<Step> fails { Error } {
+    if depth > 48 { fail .Limit }
+    let steps: Vec<Step> = []
+    loop {
+        if steps.len() >= 64 { fail invalid(line(p), "Rule body too long") }
+        steps.push(statement(mut p, depth)?)
+        if take(mut p, end) { break }
+        separator(mut p)?
+    }
+    steps
+}
+
+priv fn braced(mut p: Parser, depth: u64) -> Expr fails { Error } {
+    if take(mut p, "}") { return .Object([], []) }
+    let first = expression(mut p, depth + 1)?
+    if take(mut p, "|") { return .Query("set", [first], body(mut p, "}", depth + 1)?, []) }
+    if !take(mut p, ":") {
+        let items: Vec<Expr> = [first]
+        while !take(mut p, "}") {
+            expect(mut p, ",")?
+            if take(mut p, "}") { break }
+            items.push(expression(mut p, depth + 1)?)
+        }
+        return .Apply("set", items)
+    }
+    let value = expression(mut p, depth + 1)?
+    if take(mut p, "|") {
+        return .Query("object", [.Array([first, value])], body(mut p, "}", depth + 1)?, [])
+    }
     let keys: Vec<str> = []
     let values: Vec<Expr> = []
-    while !take(mut p, "}") {
-        let key = std.json.decode<str>(peek(p)) catch {
-            std.json.Bad { .. } => fail invalid(line(p), "Expected a quoted object key")
-        }
-        if keys.contains(key) { fail invalid(line(p), "Duplicate key '$key'") }
-        keys.push(key)
-        p.pos += 1
-        expect(mut p, ":")?
-        values.push(expression(mut p, depth + 1)?)
+    let key = first
+    loop {
+        let .Literal(literal) = key else { fail invalid(line(p), "Expected a quoted object key") }
+        let field = literal.as_str() ?? fail invalid(line(p), "Expected a quoted object key")
+        if keys.contains(field) { fail invalid(line(p), "Duplicate key '$field'") }
+        keys.push(field.clone())
+        values.push(value)
         if take(mut p, "}") { break }
         expect(mut p, ",")?
+        if take(mut p, "}") { break }
+        key = expression(mut p, depth + 1)?
+        expect(mut p, ":")?
+        value = expression(mut p, depth + 1)?
     }
     .Object(keys, values)
 }
@@ -34,8 +64,19 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
         expect(mut p, ")")?
         return value
     }
-    if take(mut p, "[") { return .Array(arguments(mut p, "]", depth)?) }
-    if take(mut p, "{") { return object(mut p, depth)? }
+    if take(mut p, "[") {
+        if take(mut p, "]") { return .Array([]) }
+        let first = expression(mut p, depth + 1)?
+        if take(mut p, "|") { return .Query("array", [first], body(mut p, "]", depth + 1)?, []) }
+        let items: Vec<Expr> = [first]
+        while !take(mut p, "]") {
+            expect(mut p, ",")?
+            if take(mut p, "]") { break }
+            items.push(expression(mut p, depth + 1)?)
+        }
+        return .Array(items)
+    }
+    if take(mut p, "{") { return braced(mut p, depth)? }
     if take(mut p, "_") { return .Name("#${p.pos}") }
     let negative = take(mut p, "-")
     let word = peek(p)
@@ -45,7 +86,7 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
     }
     if word.is_empty() { fail invalid(line(p), "Expected an expression") }
     let b = word.byte(0)
-    if b == '"' || std.text.is_ascii_digit(b) || b == '-' || word == "true" || word == "false" || word == "null" {
+    if b == '"' || std.text.is_ascii_digit(b) || b == '-' || ((word == "true" || word == "false" || word == "null") && p.tokens[p.pos + 1].text != ".") {
         let value = std.json.Value.parse(word) catch {
             std.json.Bad { .. } => fail invalid(line(p), "Invalid literal")
         }
@@ -56,7 +97,7 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
     let name = if word == "contains" && p.tokens[p.pos + 1].text == "(" {
         p.pos += 1
         word.clone()
-    } else { identifier(mut p)? }
+    } else if word == "data" { identifier(mut p)? } else { path_name(mut p)? }
     // The module owns its package root. Other roots read external base data.
     if name == "data" {
         if take(mut p, "[") {
@@ -70,7 +111,7 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
             fail invalid(line(p), "Expected a numeric base data key or a dotted reference")
         }
         expect(mut p, ".")?
-        let root = identifier(mut p)?
+        let root = field_name(mut p)?
         if root != p.package_path[0] {
             return .Apply("data-index", [.Name("data"), .Literal(string(root))])
         }
@@ -80,16 +121,13 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
             if part != p.package_path[i] { fail invalid(line(p), "Unknown package") }
         }
         expect(mut p, ".")?
-        return .Qualified(identifier(mut p)?)
-    }
-    if peek(p) == "." && p.tokens[p.pos + 1].text != "" && p.tokens[p.pos + 2].text == "(" {
-        p.pos += 1
-        let method = identifier(mut p)?
-        name.push(".$method")
+        name = path_name(mut p)?
+        if peek(p) != "(" { return .Qualified(name) }
     }
     if !take(mut p, "(") { return .Name(name) }
     let args = arguments(mut p, ")", depth)?
-    let arity = builtin_arity(name) ?? fail invalid(line(p), "Unknown function '$name'")
+    if name == "set" && args.is_empty() { return .Apply("set", []) }
+    let .Some(arity) = builtin_arity(name) else { return .Apply("call:$name", args) }
     if args.len() == arity + 1 {
         // Only a standalone body call may have an output operand.
         return .Apply("output", [.Apply(name, args.slice(0, arity)), args[arity].clone()])
@@ -103,11 +141,11 @@ priv fn term(mut p: Parser, depth: u64) -> Expr fails { Error } {
     let expr = atom(mut p, depth)?
     let external = expr is .Apply(op, _) && op == "data-index"
     let level = depth
-    while peek(p) == "." || peek(p) == "[" {
+    while line(p) == p.tokens[p.pos - 1].line && (peek(p) == "." || peek(p) == "[") {
         level += 1
         if level > 48 { fail invalid(line(p), "Reference too deep") }
         let key = if take(mut p, ".") {
-            let field = identifier(mut p)?
+            let field = field_name(mut p)?
             Expr.Literal(string(field))
         } else {
             expect(mut p, "[")?
@@ -136,68 +174,129 @@ priv fn arithmetic(mut p: Parser, depth: u64, product: bool) -> Expr fails { Err
     left
 }
 
-priv fn expression(mut p: Parser, depth: u64) -> Expr fails { Error } {
+priv fn comparison(mut p: Parser, depth: u64) -> Expr fails { Error } {
     let left = arithmetic(mut p, depth, false)?
     let op = peek(p)
+    if op == "in" && p.tokens[p.pos + 1].text == "." { return left }
     match op {
         "==" | "!=" | ">" | "<" | ">=" | "<=" | "in" => {
             p.pos += 1
-            // Membership is insensitive to order and duplicates, so a literal
-            // set in this position can use the same scan as an array.
-            if op == "in" && peek(p) == "{" && p.tokens[p.pos + 1].text != "}" &&
-                p.tokens[p.pos + 1].text != "" && p.tokens[p.pos + 2].text != ":" {
-                p.pos += 1
-                return .Apply(op, [left, .Array(arguments(mut p, "}", depth)?)])
-            }
             .Apply(op, [left, arithmetic(mut p, depth, false)?])
         },
         _ => left,
     }
 }
 
-priv fn statement(mut p: Parser) -> Step fails { Error } {
-    if take(mut p, "some") {
-        let name = identifier(mut p)?
+priv fn condition(mut p: Parser, depth: u64, blocks: bool) -> Expr fails { Error } {
+    if depth > 48 { fail .Limit }
+    let negated = keyword(mut p, "not")
+    let value = if blocks && take(mut p, "{") {
+        Expr.Query("exists", [.Literal(boolean(true))], body(mut p, "}", depth + 1)?, [])
+    } else { comparison(mut p, depth)? }
+    if negated { return .Apply("not", [value]) }
+    value
+}
+
+priv fn conjunction(mut p: Parser, depth: u64, blocks: bool) -> Expr fails { Error } {
+    let terms: Vec<Expr> = [condition(mut p, depth, blocks)?]
+    while p.keywords.contains("and") && keyword(mut p, "and") {
+        terms.push(condition(mut p, depth, true)?)
+    }
+    if terms.len() == 1 { return terms[0].clone() }
+    .Apply("and", terms)
+}
+
+priv fn logic(mut p: Parser, depth: u64, blocks: bool) -> Expr fails { Error } {
+    let terms: Vec<Expr> = [conjunction(mut p, depth, blocks)?]
+    while p.keywords.contains("or") && keyword(mut p, "or") {
+        terms.push(conjunction(mut p, depth, true)?)
+    }
+    if terms.len() == 1 { return terms[0].clone() }
+    .Apply("or", terms)
+}
+
+priv fn expression(mut p: Parser, depth: u64) -> Expr fails { Error } {
+    if p.keywords.is_empty() { return comparison(mut p, depth)? }
+    logic(mut p, depth, false)?
+}
+
+priv fn binder(mut p: Parser) -> str fails { Error } {
+    if take(mut p, "_") { return "#${p.pos}" }
+    identifier(mut p)?
+}
+
+priv fn statement(mut p: Parser, depth: u64) -> Step fails { Error } {
+    if keyword(mut p, "every") {
+        let names: Vec<str> = [binder(mut p)?]
+        if take(mut p, ",") { names.push(binder(mut p)?) }
         expect(mut p, "in")?
-        return .Each(name, expression(mut p, 0)?)
+        let domain = expression(mut p, depth)?
+        expect(mut p, "{")?
+        return .Check(false, .Query("every", [domain], body(mut p, "}", depth + 1)?, names))
+    }
+    if keyword(mut p, "some") {
+        let first = term(mut p, depth)?
+        let pair = take(mut p, ",")
+        let value = if pair { term(mut p, depth)? } else { first.clone() }
+        expect(mut p, "in")?
+        let domain = expression(mut p, depth)?
+        if !pair && value is .Name(name) && !name.contains(".") { return .Each(name.clone(), domain) }
+        let key = if pair { first } else { Expr.Name("#key${p.pos}") }
+        return .Unify(value, .Apply("index", [domain, key]))
     }
     if !peek(p).is_empty() && p.tokens[p.pos + 1].text == ":=" {
         let name = identifier(mut p)?
         p.pos += 1
-        return .Bind(name, expression(mut p, 0)?)
+        return .Bind(name, expression(mut p, depth)?)
     }
-    let negated = take(mut p, "not")
-    let left = expression(mut p, 0)?
-    if !negated && take(mut p, "=") { return .Unify(left, expression(mut p, 0)?) }
+    let negated = p.keywords.is_empty() && keyword(mut p, "not")
+    let left = if p.keywords.is_empty() { expression(mut p, depth)? } else { logic(mut p, depth, true)? }
+    if !negated && take(mut p, "=") { return .Unify(left, expression(mut p, depth)?) }
     if !negated && left is .Apply(op, args) && op == "output" {
         return .Unify(args[0].clone(), args[1].clone())
     }
     .Check(negated, left)
 }
 
-priv fn rule(mut p: Parser) -> Rule fails { Error } {
-    let line = line(p)
-    let fallback = take(mut p, "default")
-    let name = identifier(mut p)?
-    if name == "input" || name == "data" { fail invalid(line, "Reserved name '$name'") }
-    let partial = take(mut p, "contains")
-    let explicit = partial || take(mut p, ":=") || take(mut p, "=")
-    let head = if explicit { expression(mut p, 0)? } else { Expr.Literal(boolean(true)) }
-    let body: Vec<Step> = []
-    if !fallback && take(mut p, "if") {
-        if take(mut p, "{") {
-            loop {
-                if body.len() >= 64 { fail invalid(line, "Rule body too long") }
-                body.push(statement(mut p)?)
-                if take(mut p, "}") { break }
-                separator(mut p)?
-            }
-        } else { body.push(statement(mut p)?) }
-    } else if !explicit || (fallback && partial) {
-        fail invalid(line, "Expected a rule value or an 'if' body")
+priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
+    let fallback = keyword(mut p, "default")
+    let name = path_name(mut p)?
+    let params: Vec<str> = []
+    if take(mut p, "(") {
+        loop {
+            params.push(binder(mut p)?)
+            if take(mut p, ")") { break }
+            expect(mut p, ",")?
+        }
+    }
+    if name == "input" || name.starts_with("input.") || name.starts_with("data.") || name == "data" { fail invalid(line(p), "Reserved name '$name'") }
+    let keyed = take(mut p, "[")
+    let key = if keyed { expression(mut p, 0)? } else { Expr.Literal(.Null) }
+    if keyed {
+        expect(mut p, "]")?
+        if fallback || !params.is_empty() { fail invalid(line(p), "Invalid object rule") }
+    }
+    let partial = keyword(mut p, "contains")
+    if partial && keyed { fail invalid(line(p), "Nested set rules are unsupported") }
+    if partial && !params.is_empty() { fail invalid(line(p), "Partial function") }
+    let alternative = false
+    loop {
+        let line = line(p)
+        let explicit = partial || take(mut p, ":=") || take(mut p, "=")
+        let head = if explicit { expression(mut p, 0)? } else { Expr.Literal(boolean(true)) }
+        if keyed { head = .Array([key.clone(), head]) }
+        let steps: Vec<Step> = []
+        if !fallback && keyword(mut p, "if") {
+            if take(mut p, "{") { steps = body(mut p, "}", 0)? }
+            else { steps.push(statement(mut p, 0)?) }
+        } else if (!explicit && !alternative) || (fallback && partial) {
+            fail invalid(line, "Expected a rule value or an 'if' body")
+        }
+        rules.push(Rule { name: name.clone(), line, fallback, partial, keyed, alternative, head, body: steps, params: params.clone() })
+        if fallback || partial || keyed || !keyword(mut p, "else") { break }
+        alternative = true
     }
     separator(mut p)?
-    Rule { name, line, fallback, partial, head, body }
 }
 
 /// Parse and validate a single Rego v1 module once for repeated evaluations.
@@ -209,15 +308,53 @@ pub fn compile(source: str) -> Policy fails { Error } {
     while take(mut p, ".") { package_name.push(".${identifier(mut p)?}") }
     p.package_path = package_name.split(".")
     separator(mut p)?
-    if take(mut p, "import") {
-        expect(mut p, "rego")?
-        expect(mut p, ".")?
-        expect(mut p, "v1")?
+    while keyword(mut p, "import") {
+        if take(mut p, "rego") {
+            expect(mut p, ".")?
+            if take(mut p, "v2") {
+                for word in ["and", "or", "not"] { let _ = p.keywords.insert(word.clone()) }
+            } else { expect(mut p, "v1")? }
+        } else {
+            expect(mut p, "future")?
+            expect(mut p, ".")?
+            expect(mut p, "keywords")?
+            expect(mut p, ".")?
+            let word = peek(p)
+            match word {
+                "and" | "or" | "not" => { let _ = p.keywords.insert(word.clone()) },
+                "in" | "if" | "contains" | "every" => (),
+                _ => fail invalid(line(p), "Unknown future keyword"),
+            }
+            p.pos += 1
+        }
         separator(mut p)?
     }
     let rules: Vec<Rule> = []
-    while !peek(p).is_empty() { rules.push(rule(mut p)?) }
+    while !peek(p).is_empty() { rule(mut p, mut rules)? }
+    add_parents(mut rules)
     let policy = Policy { package_name, rules }
     validate(mut policy)?
     policy
+}
+
+/// A dotted rule also contributes a field to each enclosing document.
+/// Lower each edge once so repeated clauses still query a single child.
+priv fn add_parents(mut rules: Vec<Rule>) {
+    let seen: Set<str> = Set.new()
+    let parents: Vec<Rule> = []
+    for rule in rules {
+        if !rule.params.is_empty() || !rule.name.contains(".") { continue }
+        let parts = rule.name.split(".")
+        let parent = parts[0].clone()
+        for i in 1..parts.len() {
+            let field = parts[i].clone()
+            let name = "$parent.$field"
+            if seen.insert(name.clone()) {
+                let head = Expr.Apply("#entry", [.Literal(string(field)), .Qualified(name.clone())])
+                parents.push(Rule { name: parent.clone(), head, line: rule.line, keyed: true, partial: false, fallback: false, body: [] })
+            }
+            parent = name
+        }
+    }
+    for rule in parents { rules.push(rule.clone()) }
 }

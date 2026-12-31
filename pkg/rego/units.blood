@@ -1,0 +1,70 @@
+namespace rego
+
+/// Keep the decimal exponent separate so fractional amounts like 1.1KB
+/// convert exactly. Only parse_bytes may truncate the resulting quantity.
+priv fn quantity(value: std.json.Value, bytes: bool) -> Option<std.json.Value> fails { Error } {
+    let .Some(raw) = value.as_str() else { return .None }
+    let s = raw.replace("\"", "")
+    let negative = s.starts_with("-")
+    let pos = if negative || s.starts_with("+") { 1u64 } else { 0u64 }
+    let amount = 0i64
+    let power = 0i64
+    let decimal = false
+    let digits = false
+    while pos < s.len() {
+        let c = s.byte(pos)
+        if c == '.' && !decimal { decimal = true }
+        else if std.text.is_ascii_digit(c) {
+            digits = true
+            let digit = c.to_i64() - 48
+            amount = calculate("+", calculate("*", amount, 10)?, if negative { -digit } else { digit })?
+            if decimal { power -= 1 }
+        } else { break }
+        pos += 1
+    }
+    if !digits { return .None }
+
+    // A bare E is the exa suffix. An exponent requires digits.
+    if pos + 1 < s.len() && (s.byte(pos) == 'e' || s.byte(pos) == 'E') {
+        let start = pos + 1
+        let minus = s.byte(start) == '-'
+        if minus || s.byte(start) == '+' { start += 1 }
+        let end = start
+        let exponent = 0i64
+        while end < s.len() && std.text.is_ascii_digit(s.byte(end)) {
+            if end - start >= 6 { return .None }
+            exponent = exponent * 10 + (s.byte(end).to_i64() - 48)
+            end += 1
+        }
+        if end > start {
+            power += if minus { -exponent } else { exponent }
+            pos = end
+        }
+    }
+    let suffix = s[pos..]
+    let unit = std.text.lower(suffix)
+    if bytes && unit.ends_with("b") {
+        if unit.len() == 1 { return .None }
+        unit = unit[0..unit.len() - 1].clone()
+    }
+    let order: i64 = match unit {
+        "" => 0, "k" | "ki" => 1, "m" | "mi" => 2, "g" | "gi" => 3,
+        "t" | "ti" => 4, "p" | "pi" => 5, "e" | "ei" => 6,
+        _ => return .None,
+    }
+    if unit.ends_with("i") {
+        for _ in 0..order { amount = calculate("*", amount, 1024)? }
+    } else if !bytes && suffix == "m" { power -= 3 }
+    else { power += order * 3 }
+    // These loops end on overflow or zero even for extreme exponents.
+    while power > 0 && amount != 0 {
+        amount = calculate("*", amount, 10)?
+        power -= 1
+    }
+    while power < 0 && amount != 0 {
+        if !bytes && amount % 10 != 0 { fail .UnsupportedNumber(raw.clone()) }
+        amount = amount / 10
+        power += 1
+    }
+    .Some(std.json.Value.from_i64(amount))
+}

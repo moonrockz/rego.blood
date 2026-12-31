@@ -10,7 +10,7 @@ priv fn builtin_arity(name: str) -> Option<u64> {
         "count" | "is_string" | "is_number" | "is_boolean" | "is_array" | "is_object" |
         "is_null" | "is_set" | "type_name" | "array.reverse" | "array.flatten" |
         "sort" | "sum" | "product" | "min" | "max" | "abs" | "upper" | "lower" |
-        "trim_space" | "strings.reverse" => .Some(1),
+        "trim_space" | "strings.reverse" | "units.parse" | "units.parse_bytes" => .Some(1),
         _ => .None,
     }
 }
@@ -42,13 +42,31 @@ priv fn format_message(pattern: str, args: std.json.Value) -> Option<std.json.Va
 }
 
 priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    if op == "#entry" { return .Some(array(args.clone())) }
+    if op == "set" { return .Some(unique(args, mut remaining)?) }
     let a = args[0]
     match op {
+        "units.parse" | "units.parse_bytes" => return quantity(a, op == "units.parse_bytes")?,
         "numbers.range" | "numbers.range_step" => return number_range(args, mut remaining)?,
         "strings.any_prefix_match" | "strings.any_suffix_match" => return any_match(op, a, args[1]),
         "strings.count" | "strings.split_n" | "lower" | "upper" | "trim_space" | "trim" | "trim_left" | "trim_right" |
         "trim_prefix" | "trim_suffix" | "strings.reverse" | "indexof" | "split" |
         "substring" | "replace" => return text_op(op, args),
+        "set-keys" => return .Some(a.clone()),
+        "set-type" => return .Some(string("set")),
+        "set-test" | "mixed!=" => return .Some(boolean(true)),
+        "set-array" | "mixed==" => return .Some(boolean(false)),
+        "sets==" | "sets!=" => {
+            let left = array_op("sort", [a.clone()]) ?? fail .Format
+            let right = array_op("sort", [args[1].clone()]) ?? fail .Format
+            return .Some(boolean((compare(left, right) == .Equal) == (op == "sets==")))
+        },
+        "set-index" => {
+            for item in members(a) {
+                if compare(item, args[1]) == .Equal { return .Some(item.clone()) }
+            }
+            return .None
+        },
         "keys" => return .Some(keys(a)),
         "type_name" => return .Some(string(type_name(a))),
         "is_set" => return .Some(boolean(false)),

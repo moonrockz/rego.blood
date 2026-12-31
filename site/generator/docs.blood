@@ -26,7 +26,7 @@ priv fn start(mut v: web.View<()>) {
             v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
             v.text(" and Git. Create a library package or skip the first two lines in an existing project. The revision below includes the Rego features in the reference.")
         }
-        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev b88a8b248463dca62b9032e72d928cd14e6fd393 --path pkg/rego")
+        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev 70943c73aca6de5529e236e32355bece51af8e32 --path pkg/rego")
         v.p { v => v.text("Commit package.blood and package.lock together. The evaluator needs no host capabilities. Your app decides where the policy and JSON come from.") }
         v.h2 { v => v.text("2. Test a decision") }
         v.p { v => v.text("Save this test beside package.blood. Change the namespace if your package has a different name.") }
@@ -59,6 +59,8 @@ priv fn reference(mut v: web.View<()>) {
         v.h2 { v => v.text("Compile a module") }
         snippet(mut v, "Blood", "let policy = rego.compile(source)?")
         v.p { v => v.text("Pass one source string. Keep the returned rego.Policy for repeated queries. Compilation validates names, detects dependency cycles and rejects duplicate defaults. Syntax diagnostics use one-based lines.") }
+        snippet(mut v, "Blood", "let policy = rego.compile_modules([gate, checks])?")
+        v.p { v => v.text("Pass a list of source strings to link several modules. Rules in the same package are visible across files. Import aliases apply to the file that declares them. You can query any linked package by its full data path.") }
         v.h2 { v => v.text("Query a rule") }
         snippet(mut v, "Blood", "let decision = rego.query(policy, \"data.access.allow\", input)?")
         v.p { v => v.text("A path starts with data, followed by the package and a declared rule. The input is a std.json.Value. A query uses empty base data and a fresh budget of 100,000 steps.") }
@@ -97,15 +99,29 @@ oversize := [name |
 ]"#)
         v.p { v => v.text("Choose Size limits in the playground. Change the worker size from 3MiB to 2MiB and run it again. The array becomes empty because no artifact exceeds the limit.") }
         v.p { v => v.text("Import future.keywords.and or future.keywords.or to use logical conditions. An and expression binds more tightly than or. Variables declared inside a condition block stay local to that block.") }
+        v.h3 { v => v.text("Preview a different decision") }
+        snippet(mut v, "preview.rego", r#"package preview
+
+allowed := glob.match("docs/**", ["/"], input.path)
+result := [before, proposed, after] if {
+  before := allowed
+  proposed := allowed with input.path as "private/plan.md"
+  after := allowed
+}"#)
+        v.p { v =>
+            v.text("Use a path of docs/guide.md and query data.preview.result. The result is [true, false, true]. The middle check uses a temporary input. You can also override a base data field or a leaf rule. See the ")
+            v.link("$REPO/tree/main/examples/publish") { v => v.text("two-module publish gate") }
+            v.text(" for a version check that imports shared rules.")
+        }
         v.h3 { v => v.text("Data and built-ins") }
         v.p { v => v.text("Use JSON strings, null, booleans, signed 64-bit integers, arrays and objects with quoted string keys. References can access input, external data and sibling rules. Partial sets support count, in and some.") }
         v.p { v => v.text("Arithmetic supports addition, subtraction, multiplication, exact integer division and remainder. Division by zero yields undefined. A fractional quotient or overflow raises UnsupportedNumber. The units.parse and units.parse_bytes functions accept decimal and binary prefixes. Only units.parse_bytes truncates a fractional result.") }
-        v.p { v => v.text("Use object.get with a single key or an array of path segments. Collection operations include sort, min, max, sum, product, array.concat, array.reverse, array.slice, array.flatten and numbers.range.") }
-        v.p { v => v.text("String functions include startswith, endswith, contains, concat, lower, upper, split, substring, replace and sprintf. Formatting accepts %s for strings, %d for integers, %v for scalars and %% for a literal percent.") }
+        v.p { v => v.text("Use object.get with a single key or an array of path segments. Merge nested objects with object.union, select keys with object.filter and test containment with object.subset. Collection operations include sort, min, max, sum, product, array.concat, array.reverse, array.slice, array.flatten and numbers.range.") }
+        v.p { v => v.text("String operations include interpolation, raw multiline strings, indexof_n, strings.replace_n, format_int and sprintf. Other built-ins support glob patterns, semantic versions, Base64, hex and URL query encoding.") }
         v.h3 { v => v.text("Limits and compatibility") }
-        v.p { v => v.text("The engine accepts up to 64 KiB of policy source and 64 statements per body. Steps count branches, expression visits, range elements and deduplication. Bound input sizes and use trusted policies. The budget does not cap memory or elapsed time.") }
-        v.p { v => v.text("The current subset excludes fractional JSON numbers, arbitrary nested sets, general two-way unification, with overrides and multiple modules. Functions use named or wildcard parameters and JSON values. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
-        v.p { v => v.text("The current baseline matches 926 of 2,538 upstream Rego v1 cases from OPA 1.23.0. The evaluator rejects 1,084 others. The test adapter cannot yet run the remaining 528 cases.") }
+        v.p { v => v.text("The engine accepts up to 64 modules, 64 KiB per module, 1 MiB of combined source and 64 statements per body. The playground accepts one module. Steps count branches, expression visits, range elements and deduplication. Bound input sizes and use trusted policies. The budget does not cap memory or elapsed time.") }
+        v.p { v => v.text("The current subset excludes fractional JSON numbers, arbitrary nested sets, general two-way unification and function overrides. Functions use named or wildcard parameters and JSON values. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
+        v.p { v => v.text("The current baseline matches 1,232 of 2,538 upstream Rego v1 cases from OPA 1.23.0. The evaluator rejects 886 others. The test adapter cannot yet run the remaining 420 cases.") }
         v.p { v =>
             v.text("Compare your policy with OPA before adoption. See the ")
             v.link("$REPO/tree/main/conformance") { v => v.text("compatibility checks") }

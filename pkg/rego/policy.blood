@@ -86,6 +86,7 @@ priv struct Rule {
 pub struct Policy {
     pub package_name: str
     priv rules: Vec<Rule>
+    priv host_ids: Map<str, u64> = Map.new()
     priv types: TypeChecker = TypeChecker {}
     priv keyed: Set<str> = Set.new()
     priv sets: Set<str> = Set.new()

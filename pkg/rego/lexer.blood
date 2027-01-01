@@ -134,6 +134,8 @@ priv struct Parser {
     notes: Vec<MetadataBlock> = []
     metadata_calls: u64 = 0
     preserve_syntax: bool = false
+    host_arities: Map<str, u64> = Map.new()
+    host_calls: Set<str> = Set.new()
     query: bool = false
     query_spans: Map<u64, SourceSpan> = Map.new()
     wildcard: u64 = 0

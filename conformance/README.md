@@ -4,6 +4,12 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs six checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
+The separate [Wasm suite](../wasm/test.sh) builds the same two-module
+policy with Blood and `opa build -t wasm`. It compares the ABI and evaluates
+both artifacts in the npm and Java SDKs. The [ABI tests](../wasm/tests/abi.test.mjs)
+also exercise host callbacks, heap resets and typed values directly. These
+checks are separate from the native case totals below.
+
 - [compare.py](compare.py) runs 1,440 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)

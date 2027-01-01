@@ -19,14 +19,14 @@ priv fn tick(mut state: Evaluation, depth: u64) fails { Error } {
     state.remaining -= 1
 }
 
-priv fn evaluate_expr(policy: Policy, mut state: Evaluation, locals: Bindings, expr: Expr, depth: u64) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+priv fn evaluate_expr(policy: Policy, mut state: Evaluation, locals: Bindings, expr: Expr, depth: u64) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
     let ignored: Option<Ground> = .None
     evaluate_inner(policy, mut state, locals, expr, depth, mut ignored)?
 }
 
 // Pass collection metadata back with the value. The caller owns the slot,
 // so a nested call or a short circuit can never leave stale type information.
-priv fn evaluate_term(policy: Policy, mut state: Evaluation, locals: Bindings, expr: Expr, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+priv fn evaluate_term(policy: Policy, mut state: Evaluation, locals: Bindings, expr: Expr, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
     let value = evaluate_inner(policy, mut state, locals, expr, depth, mut output)? ?? return .None
     if output.is_none() && (value.is_object() || value.is_array()) {
         output = match expr {
@@ -54,7 +54,7 @@ priv fn evaluate_term(policy: Policy, mut state: Evaluation, locals: Bindings, e
     .Some(value)
 }
 
-priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, expr: Expr, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, expr: Expr, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
     tick(mut state, depth)?
     match expr {
         .Literal(value) => .Some(value.clone()),
@@ -171,6 +171,10 @@ priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, 
                         return mocked(policy, mut state, target, values, types, depth + 1, mut output)?
                     }
                 }
+                if policy.host_ids.lookup(op) is .Some(id) {
+                    let term = BuiltinHost.call(id, values, types)? ?? return .None
+                    return emit_term(term, mut output)
+                }
                 if op.starts_with("call:") { return invoke(policy, mut state, op[5..].clone(), values, types, depth + 1, mut output)? }
                 let method = if op == "#pattern-index" { "index" } else { op.clone() }
                 return apply_values(method, values, types, mut state, mut output)?
@@ -183,7 +187,7 @@ priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, 
 
 // Attach the innermost known source position as the failure unwinds.
 // Metadata does not consume steps or alter the behavior of non-strict queries.
-priv fn evaluate_at(policy: Policy, mut state: Evaluation, locals: Bindings, expr: Expr, depth: u64, rule: Rule, source_line: u64, mut term: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+priv fn evaluate_at(policy: Policy, mut state: Evaluation, locals: Bindings, expr: Expr, depth: u64, rule: Rule, source_line: u64, mut term: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
     evaluate_term(policy, mut state, locals, expr, depth, mut term) catch {
         Error.Evaluation { code, message, module_index, line } => {
             if line > 0 || source_line == 0 { fail .Evaluation { code, message, module_index, line } }
@@ -209,7 +213,7 @@ priv struct Answers {
 
 /// Each iteration has its own bindings. Successful branches contribute one
 /// head value, even when that value is false or null.
-priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, move locals: Bindings, mut answers: Answers, depth: u64) needs { RsaSigner } fails { Error } {
+priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, move locals: Bindings, mut answers: Answers, depth: u64) needs { RsaSigner, BuiltinHost } fails { Error } {
     tick(mut state, depth)?
     let source_line = rule.line
     for i in start..rule.body.len() {
@@ -296,7 +300,7 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
     answers.values.push(value.clone())
 }
 
-priv fn document(policy: Policy, mut state: Evaluation, name: str, depth: u64) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+priv fn document(policy: Policy, mut state: Evaluation, name: str, depth: u64) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
     if state.overrides.lookup(name) is .Some(value) { return value.clone() }
     let result = cached_result(policy, mut state, name, depth)?
     if policy.keyed.contains(name) && !policy.trees.contains(name) && result is .Some(rows) {
@@ -309,7 +313,7 @@ priv fn document(policy: Policy, mut state: Evaluation, name: str, depth: u64) -
     result
 }
 
-priv fn cached_result(policy: Policy, mut state: Evaluation, name: str, depth: u64) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+priv fn cached_result(policy: Policy, mut state: Evaluation, name: str, depth: u64) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
     if state.cache.lookup(name) is .Some(cached) { return cached.clone() }
     let term: Option<Ground> = .None
     let result = invoke(policy, mut state, name, [], Map.new(), depth, mut term)?
@@ -346,7 +350,7 @@ priv fn cached_result(policy: Policy, mut state: Evaluation, name: str, depth: u
 }
 
 /// Function results depend on the operands, so only documents use the cache.
-priv fn invoke(policy: Policy, mut state: Evaluation, name: str, args: Vec<std.json.Value>, types: Map<u64, Ground>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+priv fn invoke(policy: Policy, mut state: Evaluation, name: str, args: Vec<std.json.Value>, types: Map<u64, Ground>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
     let answers = Answers { name: name.clone(), partial: false }
     let fallback: Option<u64> = .None
     let found = false
@@ -394,7 +398,7 @@ priv fn invoke(policy: Policy, mut state: Evaluation, name: str, args: Vec<std.j
 
 // Strip the internal prefix from linked roots and export the policy’s
 // top-level documents once, omitting functions and undefined values.
-priv fn package_document(policy: Policy, mut state: Evaluation) -> std.json.Value needs { RsaSigner } fails { Error } {
+priv fn package_document(policy: Policy, mut state: Evaluation) -> std.json.Value needs { RsaSigner, BuiltinHost } fails { Error } {
     let fields: Vec<str> = []
     let values: Vec<std.json.Value> = []
     let seen: Set<str> = Set.new()
@@ -430,13 +434,13 @@ pub fn evaluate_with_signer(policy: Policy, query: str, input: Option<std.json.V
 }
 
 priv fn run_query(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options, move input_term: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
-    let result = query_value(policy, query, input, data, options, input_term)?
+    let result = provide { NoBuiltins } { query_value(policy, query, input, data, options, input_term)? }
     // JSON cannot represent two distinct Rego keys with the same spelling.
     if result is .Some(value) { check_document(value, 0)? }
     result
 }
 
-priv fn query_value(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options, move input_term: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+priv fn query_value(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options, move input_term: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
     if query.len() > 65536 { fail .Limit }
     if !data.is_object() { fail .InvalidData }
     if !options.merge_base_data {

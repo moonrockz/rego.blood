@@ -216,12 +216,18 @@ allow if {
         v.link("$ROOT/reference/builtins/") { v => v.text("built-in reference") }
         v.text(" for argument order, return values and examples by category.")
     }
+    v.h2(id: "wasm") { v => v.text("OPA Wasm policies") }
+    v.p { v =>
+        v.text("Run wasm/build.sh once, then use node wasm/bundle.mjs -e workload/allow -o policy.wasm examples/workload.rego. Load the resulting module in an OPA Wasm SDK. The module includes the source and runs the Blood evaluator. See the ")
+        v.link("$REPO/tree/main/wasm") { v => v.text("Wasm guide") }
+        v.text(" for multiple entrypoints, SDK examples, host callbacks and ABI 1.3 limits.")
+    }
     v.h2(id: "limits") { v => v.text("Limits and compatibility") }
     v.p { v => v.text("Arithmetic uses exact decimals for +, − and *, with integer remainder for %. Division by zero is undefined. Division preserves exact results through 128 extra decimal places. Longer or repeating quotients use 64 significant binary bits. Very precise terminating results and chained operations can differ from OPA.") }
     v.p { v => v.text("Input and base data support up to 64 levels of JSON nesting. Evaluation depth is limited to 128. CIDR expansion stops at 65,536 addresses or the remaining budget, whichever comes first.") }
     v.p { v => v.text("The engine accepts up to 64 modules, 64 KiB per module or query, 1 MiB of combined module source and 64 statements per body. The playground accepts one module. Steps count branches, expression visits, range elements and deduplication. Bound input sizes and use trusted policies and queries. The budget does not cap memory or elapsed time.") }
     v.p { v => v.text("Numbers support up to 4,096 significant digits and normalized exponents from −32,768 to 32,768. Aligning operands can add up to 4,096 zeros. Regex patterns support up to 4,096 bytes and 32 captures. Named groups, Unicode properties and POSIX classes are unsupported.") }
-    v.p { v => v.text("Nested sets follow the usual evaluation limits. If two Rego keys would export as the same JSON field, select their values separately to avoid an export conflict. Functions accept JSON values and sets and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
+    v.p { v => v.text("Nested sets follow the usual evaluation limits. If two Rego keys would export as the same JSON field, select their values separately to avoid an export conflict. Functions accept JSON values and sets and support named, wildcard, literal and structural parameters. The browser playground uses its own WebAssembly interface.") }
     v.p { v => v.text("GraphQL parsing charges one step per source byte and allows 24 levels of nesting below a root selection, value or type. Validation costs additional steps. Pass query text when using fragments. Introspection beyond __typename, some field merging rules and diagnostic messages remain incomplete.") }
     v.p { v => v.text("The native CLI matches all 2,538 pinned Rego v1 cases from OPA 1.23.0, including 2,270 decisions and 268 expected errors. Two cases use the native OpenSSL signer. Compiler checks cover 64 rejected policies and 31 accepted decisions. The unification and parser suite checks 145 cases, including complete syntax trees. The nested collection suite compares 159 decisions, 10 strict diagnostics and 15 rejected policies. Another 105 comparisons check typed keys, nested collections and access decisions after merges. These checks cover a subset of Rego behavior.") }
     v.p { v =>

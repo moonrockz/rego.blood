@@ -250,7 +250,12 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
     let args = arguments(mut p, ")", depth)?
     if name == "set" && args.is_empty() { return .Apply("set", []) }
     if name == "rego.metadata.rule" || name == "rego.metadata.chain" { p.metadata_calls += 1 }
-    let .Some(arity) = builtin_arity(name) else { return .Apply("call:$name", args) }
+    let known = builtin_arity(name)
+    if p.host_arities.lookup(name) is .Some(n) {
+        let _ = p.host_calls.insert(name.clone())
+        known = .Some(n)
+    }
+    let .Some(arity) = known else { return .Apply("call:$name", args) }
     if args.len() == arity + 1 {
         // Only a standalone body call may have an output operand.
         return .Apply("output", [.Apply(name, args.slice(0, arity)), args[arity].clone()])
@@ -452,7 +457,7 @@ priv fn override_target(mut p: Parser) -> Expr fails { Error } {
         path = "@${path[prefix.len()..]}"
     } else if p.symbols.lookup(root) is .Some(target) {
         path = "@$target${path[root.len()..]}"
-    } else if builtin_arity(path).is_none() { path = "@$path" }
+    } else if builtin_arity(path).is_none() && !p.host_arities.contains(path) { path = "@$path" }
     .Literal(string(path))
 }
 
@@ -461,7 +466,11 @@ priv fn modifiers(mut p: Parser, depth: u64) -> Vec<Expr> fails { Error } {
     while keyword(mut p, "with") {
         changes.push(override_target(mut p)?)
         expect(mut p, "as")?
-        changes.push(expression(mut p, depth + 1)?)
+        let replacement = expression(mut p, depth + 1)?
+        if replacement is .Name(name) && p.host_arities.contains(name) {
+            let _ = p.host_calls.insert(name.clone())
+        }
+        changes.push(replacement)
     }
     changes
 }
@@ -698,6 +707,10 @@ pub fn compile(source: str) -> Policy fails { Error } {
 /// Link package-local names and module-local imports before dependency checking.
 /// Internal document paths start with @ so they cannot capture a local variable.
 pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
+    link_modules(sources, Map.new())?
+}
+
+priv fn link_modules(sources: Vec<str>, host_arities: Map<str, u64>) -> Policy fails { Error } {
     if sources.is_empty() || sources.len() > 64 { fail .Limit }
     let metadata = MetadataIndex {}
     let modules: Vec<Parser> = []
@@ -709,11 +722,13 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
         size += source.len()
         if source.len() > 65536 || size > 1048576 { fail .Limit }
         let p = module_parser(source)?
+        p.host_arities = host_arities.clone()
         packages.push(header(mut p)?)
         let _ = roots.insert(p.package_path[0].clone())
         modules.push(p)
     }
     // Collect declarations first so forward references work across files.
+    let host_ids: Map<str, u64> = Map.new()
     let declared: Map<str, Vec<str>> = Map.new()
     for i in 0..modules.len() {
         let p = modules[i].clone()
@@ -743,6 +758,14 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
         // An empty package still contributes an empty object.
         if !declared.contains(packages[i]) { rules.push(empty_object(prefix.clone(), 1)) }
         let local = module_rules(mut p, mut metadata)?
+        // The SDK discovers ids at link time. Every later evaluation must
+        // reproduce them independently of set iteration order.
+        let calls: Vec<str> = []
+        for name in p.host_calls.items_view() { calls.push(name.clone()) }
+        calls.sort()
+        for name in calls {
+            if !host_ids.contains(name) { host_ids.insert(name.clone(), host_ids.len()) }
+        }
         for item in local {
             let linked = item.clone()
             linked.module_index = i
@@ -752,8 +775,8 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
     }
     lower_paths(mut rules)?
     add_parents(mut rules)
-    let policy = Policy { package_name: packages[0].clone(), rules, roots }
-    validate(mut policy, metadata, imports)?
+    let policy = Policy { package_name: packages[0].clone(), rules, roots, host_ids }
+    validate(mut policy, metadata, imports, host_arities)?
     policy
 }
 

@@ -7,13 +7,13 @@ priv enum Mock {
 
 priv fn callable(name: str, scope: Scope) -> Option<str> {
     if scope.functions.contains(name) { return .Some("call:$name") }
-    if builtin_arity(name).is_some() { return .Some(name.clone()) }
+    if scope.host_arities.contains(name) || builtin_arity(name).is_some() { return .Some(name.clone()) }
     .None
 }
 
 priv fn arity(op: str, scope: Scope) -> u64 fails { Error } {
     if op.starts_with("call:") { return scope.functions.get(op[5..]) ?? fail .Format }
-    builtin_arity(op) ?? fail .Format
+    scope.host_arities.get(op) ?? builtin_arity(op) ?? fail .Format
 }
 
 priv fn resolve_changes(changes: Vec<Expr>, mut scope: Scope, kinds: Map<str, bool>) -> Vec<Expr> fails { Error } {
@@ -135,7 +135,7 @@ priv fn shadow_documents(policy: Policy, mut nested: Evaluation, parts: Vec<str>
     }
 }
 
-priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args: Vec<Expr>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args: Vec<Expr>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
     // Memoized documents depend on input and data. Use a fresh cache while
     // retaining outer overrides, then charge the parent for all nested work.
     let nested = Evaluation {
@@ -196,10 +196,14 @@ priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args
 
 // Replacement functions see the original functions, including other
 // mocked built-ins. Preserve document overrides and isolate their caches.
-priv fn mocked(policy: Policy, mut state: Evaluation, op: str, args: Vec<std.json.Value>, types: Map<u64, Ground>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+priv fn mocked(policy: Policy, mut state: Evaluation, op: str, args: Vec<std.json.Value>, types: Map<u64, Ground>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
     let mock = state.mocks.get(op) ?? fail .Format
     if mock is .Constant(value) { return .Some(value.clone()) }
     let .Function(other) = mock else { fail .Format }
+    if policy.host_ids.lookup(other) is .Some(id) {
+        let term = BuiltinHost.call(id, args, types)? ?? return .None
+        return emit_term(term, mut output)
+    }
     if !other.starts_with("call:") { return apply_values(other, args, types, mut state, mut output)? }
     let nested = Evaluation {
         input: state.input.clone(), input_term: state.input_term.clone(), data: state.data.clone(), data_term: state.data_term.clone(), options: state.options, overrides: state.overrides.clone(),

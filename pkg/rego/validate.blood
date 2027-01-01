@@ -1,6 +1,7 @@
 namespace rego
 
 priv struct Scope {
+    host_arities: Map<str, u64> = Map.new()
     query_prefix: str = ""
     query_order: Vec<u64> = []
     annotation: std.json.Value = .Null
@@ -141,7 +142,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
         .Query(kind, args, steps, names) => {
             // A closed comprehension is legal in a default. Its local scope
             // can read input and base data when the fallback is evaluated.
-            let nested = Scope { query_prefix: scope.query_prefix.clone(), imports: scope.imports.clone(), retries: scope.retries, annotation: scope.annotation.clone(), chain: scope.chain.clone(), line: scope.line, fallback: false, functions: scope.functions.clone(), branches: scope.branches.clone(), constants: scope.constants.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
+            let nested = Scope { host_arities: scope.host_arities.clone(), query_prefix: scope.query_prefix.clone(), imports: scope.imports.clone(), retries: scope.retries, annotation: scope.annotation.clone(), chain: scope.chain.clone(), line: scope.line, fallback: false, functions: scope.functions.clone(), branches: scope.branches.clone(), constants: scope.constants.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
             let head = Expr.Literal(boolean(true))
             if kind == "every" {
                 head = resolve(args[0], mut scope, kinds, .Collection)?
@@ -248,7 +249,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                     "graph.reachable" | "graph.reachable_paths" | "json.filter" | "json.remove" | "concat" | "object.filter" | "object.remove" | "#entry" => i == 1,
                     _ => false,
                 }
-                let usage = if logical { Context.Predicate } else if op.starts_with("call:") || allow_set || !relation.is_empty() { Context.Collection } else { Context.Value }
+                let usage = if logical { Context.Predicate } else if op.starts_with("call:") || scope.host_arities.contains(op) || allow_set || !relation.is_empty() { Context.Collection } else { Context.Value }
                 if i == 0 && (op == "graph.reachable" || op == "graph.reachable_paths" || op == "yaml.marshal" || op == "json.marshal" || op == "json.marshal_with_options") { usage = .Json }
                 if op == "strings.render_template" && i == 1 { usage = .Json }
                 if op == "providers.aws.sign_req" { usage = .Json }
@@ -419,7 +420,7 @@ priv fn lower_statement(original: Step, mut scope: Scope, kinds: Map<str, bool>,
 
 /// Resolve after collecting all heads so forward references are legal. All
 /// clauses for one document must be acyclic, even unreachable clauses.
-priv fn validate(mut policy: Policy, metadata: MetadataIndex, imports: Vec<Map<str, Vec<str>>>) fails { Error } {
+priv fn validate(mut policy: Policy, metadata: MetadataIndex, imports: Vec<Map<str, Vec<str>>>, host_arities: Map<str, u64> = Map.new()) fails { Error } {
     let kinds: Map<str, bool> = Map.new()
     let declared: Set<str> = Set.new()
     let defaults: Set<str> = Set.new()
@@ -472,7 +473,7 @@ priv fn validate(mut policy: Policy, metadata: MetadataIndex, imports: Vec<Map<s
     // Charge the full chain for each call before folding the rule.
     let metadata_budget = 1048576u64
     for rule in mut policy.rules {
-        let scope = Scope { imports: imports[rule.module_index].clone(), line: rule.line, fallback: rule.fallback, functions: functions.clone(), branches: policy.branches.clone() }
+        let scope = Scope { host_arities: host_arities.clone(), imports: imports[rule.module_index].clone(), line: rule.line, fallback: rule.fallback, functions: functions.clone(), branches: policy.branches.clone() }
         if rule.metadata.clone() is .Some(info) {
             scope.annotation = info.local.get_cloned(0) ?? std.json.object().finish()
             scope.chain = metadata_chain(info, metadata)

@@ -1,0 +1,187 @@
+namespace rego
+
+priv extern service Abi {
+    fn publish(json: [u8], term: [u8]) -> u32 = "publish"
+    fn report(message: [u8]) -> u32 = "report"
+    fn invoke(id: u32, a: u32, b: u32, c: u32, d: u32) -> u32 = "invoke"
+    fn size_of_value(address: u32) -> u32 = "size_of_value"
+    fn read_value(address: u32, mut buf: [u8]) = "read_value"
+}
+
+priv layer WasmHost: BuiltinHost needs { Abi } {
+    fn call(id: u64, args: Vec<std.json.Value>, types: Map<u64, Ground>) -> Option<Ground> fails { Error } {
+        if args.len() > 4 { fail .Format }
+        let ids = [0u32; 4]
+        for i in 0..args.len() {
+            let text = if types.lookup(i) is .Some(term) { rego_text(term)? }
+                else { display_term(args[i], true, 0)? }
+            ids[i] = Abi.publish(args[i].encode(), text)
+        }
+        let addr = Abi.invoke(id.to_u32(), ids[0], ids[1], ids[2], ids[3])
+        if addr == 0 { return .None }
+        let n = Abi.size_of_value(addr).to_u64()
+        let buf = std.bytes.Bytes.zeroed(n)
+        Abi.read_value(addr, mut buf.slice_mut(0, n))
+        .Some(read_ground(std.text.from_utf8_lossy(buf.view_of()))?)
+    }
+}
+
+priv fn read_ground(text: str) -> Ground fails { Error } {
+    let budget = 1000000u64
+    let parsed = (try std.json.Value.parse(text)).ok()
+    if parsed is .Some(v) {
+        check_document(v, 0)?
+        return json_ground(v, mut budget, 0)?
+    }
+    if text.starts_with("`") { fail .Format }
+    let parser = Parser { tokens: lex(text)?, package_path: ["#input"] }
+    let expr = expression(mut parser, 0)?
+    if !peek(parser).is_empty() { fail .Format }
+    ground_term(expr, mut budget, 0)?
+}
+
+priv fn rego_text(term: Ground) -> str fails { Error } {
+    if !term.value.is_object() && !term.value.is_array() { return term.value.encode() }
+    if term.as_set && term.children.is_empty() { return "set()" }
+    let parts: Vec<str> = []
+    for i in 0..term.children.len() {
+        let child = rego_text(term.children[i])?
+        if term.value.is_object() {
+            parts.push("${rego_text(field_term(term, i))?}: $child")
+        } else { parts.push(child) }
+    }
+    let body = std.text.join(parts, ", ")
+    if term.as_set || term.value.is_object() { return "{${body}}" }
+    "[${body}]"
+}
+
+// Rebuild just the path being edited. Publish the replacement only on success.
+priv fn edit_document(doc: Ground, path: Vec<Ground>, pos: u64, value: Option<Ground>) -> Ground fails { Error } {
+    if !doc.value.is_object() { fail .InvalidData }
+    let pairs: Vec<Ground> = []
+    let found = false
+    for i in 0..doc.children.len() {
+        let key = field_term(doc, i)
+        let child = doc.children[i].clone()
+        if ground_order(key, path[pos]) == .Equal {
+            found = true
+            if pos + 1 < path.len() { child = edit_document(child, path, pos + 1, value)? }
+            else { child = value.clone() ?? continue }
+        }
+        pairs.push(sequence_term([key, child], false))
+    }
+    if !found && value is .Some(v) {
+        let child = v.clone()
+        let i = path.len() - 1
+        while i > pos {
+            child = object_term([sequence_term([path[i].clone(), child], false)], false)?
+            i -= 1
+        }
+        pairs.push(sequence_term([path[pos].clone(), child], false))
+    }
+    object_term(pairs, false)?
+}
+
+priv fn entry(policy: Policy, name: str) -> Expr fails { Error } {
+    let path = "@${name.replace("/", ".")}"
+    let prefix = ""
+    for rule in policy.rules {
+        if !rule.params.is_empty() { continue }
+        if rule.name == path { return .Qualified(path) }
+        if rule.name.len() > prefix.len() && path.starts_with("${rule.name}.") && !policy.branches.contains(rule.name) {
+            prefix = rule.name.clone()
+        }
+    }
+    if prefix.is_empty() { fail .UnknownRule(name.clone()) }
+    let expr = Expr.Qualified(prefix.clone())
+    for key in path[prefix.len() + 1..].clone().split(".") {
+        expr = .Apply("index", [expr, .Literal(string(key))])
+    }
+    expr
+}
+
+priv fn run_policy(config: std.json.Value, index: u32, input: str, data: str, checking: bool) -> u32 needs { Abi, RsaSigner, BuiltinHost } fails { Error } {
+    let sources: Vec<str> = []
+    for source in members(config.get("modules") ?? fail .Format) {
+        sources.push(source.as_str() ?? fail .Format)
+    }
+    let hosts = config.get("hosts") ?? fail .Format
+    let arities: Map<str, u64> = Map.new()
+    for name in sorted_keys(hosts) {
+        let n = (whole_i64(hosts.get(name) ?? fail .Format) ?? fail .Format).to_u64()
+        if n > 4 || (builtin_arity(name) is .Some(expected) && expected != n) {
+            fail invalid(1, "Invalid host arity for $name")
+        }
+        arities.insert(name.clone(), n)
+    }
+    let policy = link_modules(sources, arities)?
+    let names = members(config.get("entrypoints") ?? fail .Format)
+    if checking {
+        for name in names { let _ = entry(policy, name.as_str() ?? fail .Format)? }
+        let table = std.json.object()
+        for name in policy.host_ids.keys_view() {
+            table.push(name.clone(), std.json.Value.from_u64(policy.host_ids.get(name) ?? fail .Format))
+        }
+        return Abi.publish(table.finish().encode(), "")
+    }
+    if index.to_u64() >= names.len() { return Abi.report("internal: illegal entrypoint id") }
+    let expr = entry(policy, names[index.to_u64()].as_str() ?? fail .Format)?
+    let budget = (whole_i64(config.get("budget") ?? fail .Format) ?? fail .Format).to_u64()
+    let state = Evaluation {
+        input: .None, data: std.json.object().finish(), remaining: budget,
+        options: Options { budget, merge_base_data: true }
+    }
+    if !input.is_empty() {
+        let term = read_ground(input)?
+        state.input = .Some(term.value.clone())
+        state.input_term = .Some(term)
+    }
+    if !data.is_empty() {
+        let term = read_ground(data)?
+        state.data = term.value.clone()
+        state.data_term = .Some(term)
+    }
+    let out: Option<Ground> = .None
+    let result = evaluate_term(policy, mut state, Bindings {}, expr, 0, mut out) catch {
+        Error.Limit => return Abi.report("step budget of $budget exceeded"),
+        error => fail error,
+    }
+    let .Some(v) = result else { return Abi.publish("[]", "set()") }
+    let text = if out is .Some(term) { rego_text(term)? } else { display_term(v, true, 0)? }
+    Abi.publish("[{\"result\":${v.encode()}}]", "{{\"result\": ${text}}}")
+}
+
+// Bridge operations 0 to 5 are link, JSON parse, Rego parse, eval, add and
+// remove. Return a value address, 0 on failure, 1 for malformed UTF-8, or
+// path status 2 (wrong document type) or 3 (invalid path).
+priv fn dispatch(op: u32, index: u32, a: str, b: str, c: str) -> u32 needs { Abi, RsaSigner, BuiltinHost } fails { Error } {
+    if op == 0 || op == 3 { return run_policy(std.json.Value.parse(a) ?? fail .Format, index, b, c, op == 0)? }
+    if op == 1 {
+        let v = std.json.Value.parse(a) ?? fail .Format
+        check_document(v, 0)?
+        return Abi.publish(v.encode(), display_term(v, true, 0)?)
+    }
+    let doc = read_ground(a)?
+    if op != 2 {
+        let path = read_ground(b)?
+        if path.as_set || !path.value.is_array() || path.children.is_empty() || path.children.len() > 48 { return 3 }
+        for key in path.children { if key.value.as_str().is_none() { return 3 } }
+        let value: Option<Ground> = if op == 4 { .Some(read_ground(c)?) } else { .None }
+        doc = edit_document(doc, path.children, 0, value)?
+    }
+    Abi.publish(doc.value.encode(), rego_text(doc)?)
+}
+
+@export("bridge")
+pub fn bridge(op: u32, index: u32, a: [u8], b: [u8], c: [u8]) -> u32 needs { Abi } {
+    let x = std.text.from_utf8_slice(a) ?? return 1
+    let y = std.text.from_utf8_lossy(b)
+    let z = std.text.from_utf8_lossy(c)
+    provide { RsaSigner.Disabled, WasmHost } {
+        dispatch(op, index, x, y, z) catch {
+            Error.InvalidData => if op == 4 || op == 5 { 2 } else { Abi.report("invalid data") },
+            Error.Conflict(name) => Abi.report("evaluation conflict in $name"),
+            error => Abi.report("$error"),
+        }
+    }
+}

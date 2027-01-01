@@ -10,6 +10,31 @@ permissions:
   contents: read
 
 jobs:
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BLOOD_NO_VERDICT_CACHE: "1"
+      BLOOD_TOOLCHAIN_AUTO: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
+        with:
+          version: 2026.12.4
+          install_args: github:anomalyco/blood@0.0.28 aqua:open-policy-agent/opa@1.23.0
+      - name: Activate pinned tools
+        run: mise bin-paths github:anomalyco/blood@0.0.28 aqua:open-policy-agent/opa@1.23.0 >> "$GITHUB_PATH"
+      - name: Install the Wasm linker
+        run: |
+          if ! command -v wasm-ld; then
+            sudo apt-get update
+            sudo apt-get install -y lld
+          fi
+      - name: Compare Wasm ABI and run both OPA SDKs
+        run: wasm/test.sh
+
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

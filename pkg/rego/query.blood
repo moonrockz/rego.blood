@@ -35,7 +35,7 @@ priv fn base_reference(path: str) -> Expr {
 
 // A dynamic data root includes virtual documents and base data. Retain
 // the typed children so data[k] and data.pkg agree on nested sets and keys.
-priv fn query_data(policy: Policy, mut state: Evaluation, depth: u64) -> Ground needs { RsaSigner } fails { Error } {
+priv fn query_data(policy: Policy, mut state: Evaluation, depth: u64) -> Ground needs { RsaSigner, BuiltinHost } fails { Error } {
     let pairs: Vec<Ground> = []
     let seen: Set<str> = Set.new()
     for rule in policy.rules {
@@ -167,7 +167,7 @@ priv fn query_rule(policy: Policy, source: str, options: Options) -> Rule fails 
     Rule { name: "#query", module_index: 64, line: scope.line, partial: rows, fallback: false, head, body: compiled }
 }
 
-priv fn expression_query(policy: Policy, mut state: Evaluation, source: str) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+priv fn expression_query(policy: Policy, mut state: Evaluation, source: str) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
     let rule = query_rule(policy, source, state.options)?
     let answers = Answers { name: rule.name.clone(), partial: rule.partial, sequence: true }
     solve(policy, mut state, rule, 0, Bindings {}, mut answers, 0)?

@@ -1,0 +1,13 @@
+namespace rego
+
+// Only the Wasm linker registers host calls. Keep ordinary policies and the
+// browser playground capability-free, even for names such as http.send.
+priv service BuiltinHost {
+    fn call(id: u64, args: Vec<std.json.Value>, types: Map<u64, Ground>) -> Option<Ground> fails { Error };
+}
+
+priv layer NoBuiltins: BuiltinHost {
+    fn call(_id: u64, _args: Vec<std.json.Value>, _types: Map<u64, Ground>) -> Option<Ground> fails { Error } {
+        fail .Format
+    }
+}

@@ -180,6 +180,21 @@ even if a later binding must run first. The text spans the first through
 last token, preserving internal whitespace and comments. Empty `bindings`
 are omitted in this mode. The default formats stay unchanged.
 
+## Build an OPA Wasm policy
+
+Use Blood 0.0.28, Clang, `wasm-ld` and Node.js 22 or newer. Run the build
+once, then bundle one or more policy modules from the repository root.
+
+```sh
+wasm/build.sh
+node wasm/bundle.mjs -e workload/allow -e workload/missing -o policy.wasm examples/workload.rego
+```
+
+Load `policy.wasm` in an OPA Wasm SDK. The module runs the Blood evaluator
+and includes the Rego source. No OPA installation is needed to build or run it.
+See the [Wasm guide](wasm/) for SDK examples, host built-ins, memory limits
+and the ABI 1.3 compatibility tests.
+
 ## Use from another Blood package
 
 Run these commands in a Blood 0.0.28 package. Review and pin the revision you
@@ -724,7 +739,6 @@ it reports `UnmockedBuiltin`. Hosts opting into this test protocol use
 Callers exhaustively matching `rego.Error` must include this new variant.
 
 Queries use the supported Rego subset and accept up to 64 KiB of source.
-The engine does not yet support the OPA Wasm ABI.
 Quantity strings can contain a decimal or exponent. Only `units.parse_bytes` truncates fractional results. The parser
 and built-in diagnostics can differ from OPA.
 A policy can have up to 64 modules of 64 KiB each, 1 MiB of combined source

@@ -1,0 +1,81 @@
+namespace rego
+
+test "a host seed replays random decisions across scopes and independent queries" {
+    let policy = compile(r#"package demo
+        draw := rand.intn("slot", 1000)
+        id := uuid.rfc4122("request")
+        result := [draw, id, uuid.parse(id)] if {
+            rand.intn("slot", -1000, n)
+            n == draw
+            uuid.rfc4122("request", u)
+            u == id
+            a := rand.intn("slot", 1000) with input.flag as true
+            a == draw
+            b := uuid.rfc4122("request") with input.flag as true
+            b == id
+        }
+    "#)?
+    let data = std.json.object().finish()
+    let options = Options { random_seed: .Some([7u8; 16]) }
+    let one = evaluate_with_options(policy, "data.demo.result", .None, data, options)? ?? .Null
+    let two = evaluate_with_options(policy, "data.demo.result", .None, data, options)? ?? .Null
+    assert one == two && one.len() == 3
+    let parsed = one.at(2)?
+    assert parsed.get("version")?.as_i64() == .Some(4)
+    assert parsed.get("variant")?.as_str() == .Some("RFC4122")
+    let other = Options { random_seed: .Some([8u8; 16]) }
+    let three = evaluate_with_options(policy, "data.demo.result", .None, data, other)? ?? .Null
+    assert one.at(1)? != three.at(1)?
+}
+
+test "random calls require a seed except for zero bounds or scoped replacements" {
+    let policy = compile(r#"package demo
+        n := rand.intn("roll", input)
+        id := uuid.rfc4122("key")
+        fixed := [x, u] if {
+            u := id with uuid.rfc4122 as "test"
+            x := rand.intn("roll", 5) with rand.intn as 3
+        }
+    "#)?
+    assert (try query(policy, "data.demo.id", .Null)) is .Err(.UnmockedBuiltin("uuid.rfc4122"))
+    assert (try query(policy, "data.demo.n", std.json.Value.from_i64(2))) is .Err(.UnmockedBuiltin("rand.intn"))
+    assert (query(policy, "data.demo.n", std.json.Value.from_i64(0))? ?? .Null).encode() == "0"
+    assert query(policy, "data.demo.n", std.json.Value.parse("1.25")?)?.is_none()
+    assert (query(policy, "data.demo.fixed", .Null)? ?? .Null).encode() == r#"[3,"test"]"#
+}
+
+test "seeded UUIDs respect equal dynamic keys and distinct names" {
+    let policy = compile(r#"package p
+        ids := [uuid.rfc4122(x) | some x in input]
+    "#)?
+    let options = Options { random_seed: .Some([0u8; 16]) }
+    let input = std.json.Value.parse(r#"[{"a": 1, "b": [null]}, {"b": [null], "a": 1.0}, "one", "two"]"#)?
+    let data = std.json.object().finish()
+    let ids = evaluate_with_options(policy, "data.p.ids", .Some(input), data, options)? ?? .Null
+    assert ids.at(0)? == ids.at(1)?
+    assert ids.at(2)? != ids.at(3)?
+}
+
+test "test sleep requests are opt-in and share the query clock and replay count" {
+    let policy = compile(r#"package p
+        changed := test.sleep("2ms")
+        result := [t0, t1, t2] if {
+            time.now_ns(t0)
+            test.sleep("1ms")
+            time.now_ns(t1)
+            changed with input as {}
+            test.sleep("3ms")
+            time.now_ns(t2)
+        }
+    "#)?
+    let data = std.json.object().finish()
+    let options = Options { now_ns: .Some(42) }
+    assert (try evaluate_with_options(policy, "data.p.result", .None, data, options)) is .Err(.UnmockedBuiltin("test.sleep"))
+    for i in 0..3 {
+        options.completed_test_sleeps = .Some(i)
+        let result = try evaluate_with_options(policy, "data.p.result", .None, data, options)
+        assert result is .Err(.TestSleep(ns)) && ns == (i + 1) * 1000000
+    }
+    options.completed_test_sleeps = .Some(3)
+    assert (evaluate_with_options(policy, "data.p.result", .None, data, options)? ?? .Null).encode() == "[42,42,42]"
+}

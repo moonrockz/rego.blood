@@ -1575,6 +1575,7 @@ providers-aws/aws-sign_req.yaml#6
 providers-aws/aws-sign_req.yaml#7
 providers-aws/aws-sign_req.yaml#8
 providers-aws/aws-sign_req.yaml#9
+rand/test-rand.intn.yaml#1
 reachable/test-reachable-0322.yaml#1
 reachable/test-reachable-0323.yaml#1
 reachable/test-reachable-0324.yaml#1
@@ -2012,6 +2013,7 @@ subset/test-subset.yaml#6
 subset/test-subset.yaml#7
 subset/test-subset.yaml#8
 subset/test-subset.yaml#9
+time/test-time-0947.yaml#1
 time/test-time-0948.yaml#1
 time/test-time-0948.yaml#2
 time/test-time-0948.yaml#3
@@ -2321,6 +2323,7 @@ uuid/test-uuid-parse.yaml#1
 uuid/test-uuid-parse.yaml#2
 uuid/test-uuid-parse.yaml#3
 uuid/test-uuid-parse.yaml#4
+uuid/test-uuid-rfc4122.yaml#1
 varreferences/test-varreferences-0726.yaml#1
 varreferences/test-varreferences-0727.yaml#1
 varreferences/test-varreferences-0728.yaml#1

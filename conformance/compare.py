@@ -7,6 +7,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import time
 
 from decisions import UNDEFINED, canonical, decode
 
@@ -100,6 +101,79 @@ def key_cases(binary, policy, path):
     return count
 
 
+def host_cases(binary, policy, path):
+    # OPA and the Blood CLI use independent entropy. Compare the observable
+    # contract, including consistency across comprehensions and overrides.
+    policy.write_text("""package hostvalues
+        draws := [rand.intn(input.key, input.n) | numbers.range(1, 12)[_]]
+        checks := [count(draws), count({x | some x in draws}),
+                   min(draws) >= 0, max(draws) < max([1, abs(input.n)]),
+                   first == opposite, first == nested] if {
+            rand.intn(input.key, input.n, first)
+            opposite := rand.intn(input.key, input.n * -1)
+            nested := rand.intn(input.key, input.n) with input.flag as true
+        }
+        ids := [uuid.rfc4122(input.key) | numbers.range(1, 12)[_]]
+        identity := [count(ids), count({x | some x in ids}), id == nested,
+                     uuid.parse(id), count(id)] if {
+            uuid.rfc4122(input.key, id)
+            nested := uuid.rfc4122(input.key) with input.flag as true
+        }
+        fixed := [n, id] if {
+            n := rand.intn("slot", 99) with rand.intn as 7
+            id := uuid.rfc4122("id") with uuid.rfc4122 as "test"
+        }
+        unset := rand.intn("slot", input)
+        fresh := uuid.rfc4122("request")
+    """)
+    count = 0
+    for key in ("", "slot", "héllo 世界", "a:b-1", "line\nbreak", "k" * 1024):
+        for n in (0, 1, -1, 3, -17, 128, 65537, 2**53 + 1, 2**63 - 1):
+            path.write_text(json.dumps(dict(key=key, n=n)))
+            compare(binary, policy, "data.hostvalues.checks", path)
+            count += 1
+    for key in ("", "worker", "⚙", "a:b", None, True, 0, {"a": [2, 1]}, ["test", 1]):
+        path.write_text(json.dumps(dict(key=key)))
+        compare(binary, policy, "data.hostvalues.identity", path)
+        count += 1
+    compare(binary, policy, "data.hostvalues.fixed", path)
+    count += 1
+    for n in ("0.00", "1.0", "1e3", "1.5", "9223372036854775808"):
+        path.write_text(n)
+        compare(binary, policy, "data.hostvalues.unset", path)
+        count += 1
+
+    # Host checks are separate from the decision count. test.sleep exists
+    # in the pinned Go test runner only, not in the OPA command line.
+    fresh = [run(binary, policy, "data.hostvalues.fresh", path) for _ in range(3)]
+    if len(set(fresh)) != len(fresh):
+        raise AssertionError("Separate CLI queries reused a UUID")
+    policy.write_text("""package clocked
+        elapsed if {
+            time.now_ns(before)
+            test.sleep("10ms")
+            test.sleep("5ms")
+            time.now_ns(after)
+            before == after
+        }
+        excessive := test.sleep("2s")
+        repeated := [test.sleep("1ms") | numbers.range(1, 17)[_]]
+    """)
+    start = time.monotonic()
+    answer = run(binary, "--test-sleep", policy, "data.clocked.elapsed", path)
+    if answer != "true" or time.monotonic() - start < 0.015:
+        raise AssertionError("Expected a stable clock across both real delays")
+    for flags, rule, error in [([], "elapsed", "Error.UnmockedBuiltin"),
+                               (["--test-sleep"], "excessive", "Error.Limit"),
+                               (["--test-sleep"], "repeated", "Error.Limit")]:
+        result = subprocess.run([binary, *flags, policy, f"data.clocked.{rule}", path],
+                                timeout=2, text=True, capture_output=True)
+        if result.returncode != 1 or not result.stderr.startswith(error):
+            raise AssertionError((rule, result.returncode, result.stderr))
+    return count
+
+
+
 def glob_pattern(rng):
     atoms = ["a", "b", ".", r"\.", "[a-z]", "[a-c]", "[é-ê]", "é", "[ab]", "a", "b"]
     return "".join(rng.choice(atoms) + rng.choice(["*", "+", "", "", ""])
@@ -109,6 +183,7 @@ def glob_pattern(rng):
 def main(binary, root):
     path = root / "input.json"
     count = key_cases(binary, root / "keys.rego", path)
+    count += host_cases(binary, root / "host.rego", path)
     for command in ("show", "compare", "delete", None):
         for roles in ([], ["reader"], ["unknown", "analyst"]):
             for disabled in (True, False):
@@ -852,6 +927,10 @@ nested.item := [rego.metadata.rule() | some x in [1, 2]; x == 2]
               ("yaml.unmarshal(input)", "[1,2,3"),
               ("yaml.unmarshal(input)", "a: 1\n---\n\tb: 2\n"),
               ("yaml.unmarshal(input)", 12),
+              ('rand.intn(input, 4)', False),
+              ('rand.intn("k", input)', "two"),
+              ('rand.intn("k", input)', 1.25),
+              ('rand.intn("k", input)', 2**63),
               ("yaml.unmarshal(input)", r'"\uD800"'),
               ("yaml.unmarshal(input)", r'"\xzz"'),
               ('json.match_schema({}, input)', {"type": "unknown"}),

@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 1,264 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 1,337 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -16,7 +16,7 @@ neither OPA nor Python.
   limits, URIs and label sets. The suite also compares mixed-family CIDR
   merging and 28 regex patterns applied to 11 texts each, checking captures,
   splitting and replacement. It checks UUID parsing, glob escaping, virtual
-  documents, nested reference heads, merged package data and 61 invalid operations
+  documents, nested reference heads, merged package data and 65 invalid operations
   in both default and strict modes. The suite compares 1,800 quotients
   in 45 batches, including signed fractions and scaled operands. YAML
   checks cover document streams, ambiguous scalars and round trips.
@@ -73,9 +73,9 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,529 | 2,262 decisions and 267 expected errors matched. |
+| Pass | 2,532 | 2,265 decisions and 267 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 9 | 8 decision cases and 1 error case stopped at an unsupported operation or other rejection. |
+| Rejected | 6 | 5 decision cases and 1 error case stopped at an unsupported operation or other rejection. |
 | Outside the adapter | 0 | CI fails if any case is skipped. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 
@@ -91,7 +91,18 @@ For base data, a missing or null map selects an empty store, matching
 [OPA’s test runner](https://github.com/open-policy-agent/opa/blob/7c0ba9de299900febb624e46c8255fdf97847b12/v1/topdown/exported_test.go#L160-L164).
 When a case supplies a nonempty data map, the adapter enables
 `--merge-base-data` so package and base documents can share roots.
-The example CLI supplies one wall-clock timestamp per evaluation.
+The example CLI supplies one wall-clock timestamp and a fresh random seed
+per evaluation. Randomized comparisons check integer ranges, UUID structure
+and the consistency of repeated calls in comprehensions and overrides.
+Separate CLI processes also check that a new query gets a fresh UUID.
+
+The adapter passes `--test-sleep` for the same test helper registered in
+[OPA's topdown test runner](https://github.com/open-policy-agent/opa/blob/7c0ba9de299900febb624e46c8255fdf97847b12/v1/topdown/topdown_test.go#L35-L50).
+The Blood CLI waits for the requested duration, then replays the pure query
+with its original timestamp, random seed and inputs. It allows at most 16
+positive waits totaling at most 100 ms per query. The CLI checks for actual
+elapsed time, default refusal and both bounds run separately from the
+OPA decision count.
 
 Single assignments and calls with a final output variable run in a rule
 that projects the requested binding. For a query without modules the

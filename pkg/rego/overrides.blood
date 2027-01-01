@@ -143,8 +143,10 @@ priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args
         }
         i += 2
     }
+    nested.options.completed_test_sleeps = state.options.completed_test_sleeps
     nested.remaining = state.remaining
     let result = evaluate_term(policy, mut nested, locals, args[i], depth, mut output)?
+    state.options.completed_test_sleeps = nested.options.completed_test_sleeps
     state.remaining = nested.remaining
     result
 }
@@ -162,6 +164,7 @@ priv fn mocked(policy: Policy, mut state: Evaluation, op: str, args: Vec<std.jso
     }
     copy_override_terms(state, mut nested)
     let result = invoke(policy, mut nested, other[5..].clone(), args, types, depth, mut output)?
+    state.options.completed_test_sleeps = nested.options.completed_test_sleeps
     state.remaining = nested.remaining
     result
 }

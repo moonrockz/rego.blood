@@ -151,7 +151,9 @@ def evaluate(binary, root, case):
         expected = rows[0][binding] if rows else UNDEFINED
     policy = root / "test-0.rego"
     policy.write_text(module)
-    args = [binary]
+    # Mirror OPA's topdown test runner, which registers test.sleep for
+    # all tests. The CLI bounds the wait and reuses one timestamp.
+    args = [binary, "--test-sleep"]
     if term:
         args.append("--input-term")
     if case.get("data"):

@@ -17,6 +17,7 @@ pub enum Error {
     UnsupportedJwt(str)
     UnsupportedX509(str)
     UnmockedBuiltin(str)
+    TestSleep(u64)
     UnsupportedTimeZone(str)
     UnsupportedTimeLayout(str)
     InvalidData
@@ -29,6 +30,10 @@ pub struct Options {
     pub budget: u64 = 100000
     // One host-provided Unix timestamp shared by all calls and nested scopes.
     pub now_ns: Option<i64> = .None
+    // Fresh bytes per query, or a fixed seed for reproducible tests.
+    pub random_seed: Option<[u8; 16]> = .None
+    // Only for hosts implementing the OPA test runner's test.sleep.
+    pub completed_test_sleeps: Option<u64> = .None
     pub strict_builtin_errors: bool = false
     pub detailed_conflicts: bool = false
     pub merge_base_data: bool = false

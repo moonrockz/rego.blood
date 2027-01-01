@@ -1,0 +1,72 @@
+namespace rego
+
+// A query has one host-supplied seed. Deriving each value by name and
+// arguments keeps results stable in comprehensions, mocks and nested
+// evaluations without sharing mutable state or depending on visit order.
+priv fn random_block(seed: [u8; 16], label: str, mut remaining: u64) -> [u8; 32] fails { Error } {
+    charge_bytes(label.len(), mut remaining)?
+    std.crypto.hmac_sha256(seed, std.bytes.of_str(label).view_of())
+}
+
+priv fn random_int(op: str, args: Vec<std.json.Value>, mut state: Evaluation) -> std.json.Value fails { Error } {
+    require_type(op, args, 0, "string")?
+    require_type(op, args, 1, "number")?
+    let text = args[1].encode()
+    let size = if text.starts_with("-") { text.len() - 1 } else { text.len() }
+    // OPA's IntOperand accepts decimal trailing zeroes but no exponent.
+    let bound = whole_i64(args[1])
+    if size > 19 || text.contains("e") || text.contains("E") || bound.is_none() {
+        fail type_error(op, "operand 2 must be integer number but got floating-point number")
+    }
+    let n = (bound ?? fail .Format).unsigned_abs()
+    if n == 0 { return std.json.Value.from_u64(0) }
+    let seed = state.options.random_seed ?? fail .UnmockedBuiltin(op.clone())
+    let key = args[0].as_str() ?? fail .Format
+    // Discard the short interval at the bottom of the u64 range so
+    // every residue occurs the same number of times.
+    let threshold = std.u64.wrapping_sub(0, n) % n
+    let counter = 0u64
+    loop {
+        let bytes = random_block(seed, "rand.intn:$n:$counter:$key", mut state.remaining)?
+        let sample = std.bytes.load_u64_be(bytes, 0)
+        if sample >= threshold { return std.json.Value.from_u64(sample % n) }
+        counter += 1
+    }
+}
+
+// The declared argument is a string, but OPA also accepts dynamically
+// typed input. Canonicalize numeric spellings and collection order so
+// equal input values select the same UUID.
+priv fn uuid_key(mut out: str, term: Ground, depth: u64, mut remaining: u64) fails { Error } {
+    if depth > 64 || out.len() > 1048576 { fail .Limit }
+    spend(mut remaining)?
+    if term.value.is_number() {
+        let number = decimal_value(term.value)
+        if number.negative { out.push("-") }
+        out.push("${number.digits}e${number.power}")
+    } else if term.value.is_array() || term.value.is_object() {
+        let map = term.value.is_object()
+        out.push(if map { "{" } else if term.as_set { "set[" } else { "[" })
+        for i in 0..term.children.len() {
+            if i != 0 { out.push(",") }
+            if map {
+                uuid_key(mut out, json_ground(field_key(term, i), mut remaining, 0)?, depth + 1, mut remaining)?
+                out.push(":")
+            }
+            uuid_key(mut out, term.children[i], depth + 1, mut remaining)?
+        }
+        out.push(if map { "}" } else { "]" })
+    } else { out.push(term.value.encode()) }
+}
+
+priv fn random_uuid(value: std.json.Value, types: Map<u64, Ground>, mut state: Evaluation) -> std.json.Value fails { Error } {
+    let seed = state.options.random_seed ?? fail .UnmockedBuiltin("uuid.rfc4122")
+    let term = types.get(0) ?? json_ground(value, mut state.remaining, 0)?
+    let label = "uuid.rfc4122:"
+    uuid_key(mut label, term, 0, mut state.remaining)?
+    let bytes = random_block(seed, label, mut state.remaining)?
+    bytes[6] = (bytes[6] & 15) | 64
+    bytes[8] = (bytes[8] & 63) | 128
+    let hex = std.enc.hex_str(bytes)
+    string("${hex[..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}")
+}

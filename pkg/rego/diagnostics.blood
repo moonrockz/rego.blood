@@ -14,6 +14,22 @@ priv fn apply_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation)
 }
 
 priv fn dispatch_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation) -> Option<std.json.Value> fails { Error } {
+    if op == "test.sleep" {
+        require_type(op, args, 0, "string")?
+        let completed = state.options.completed_test_sleeps ?? fail .UnmockedBuiltin(op.clone())
+        let duration = args[0].as_str() ?? fail .Format
+        charge_bytes(duration.len(), mut state.remaining)?
+        // OPA's test runner uses Go time.ParseDuration and ignores
+        // invalid or nonpositive delays. No wall clock is read here.
+        let ns = if duration.contains("d") || duration.contains("w") || duration.contains("y") { 0i64 }
+            else { duration_ns(duration) ?? 0 }
+        if ns > 0 {
+            if completed == 0 { fail .TestSleep(ns.to_u64()) }
+            state.options.completed_test_sleeps = .Some(completed - 1)
+        }
+        return .Some(.Null)
+    }
+    if op == "rand.intn" { return .Some(random_int(op, args, mut state)?) }
     let strict = state.options.strict_builtin_errors
     if op == "http.send" && strict { check_http_request(args)? }
     if op == "time.now_ns" && state.options.now_ns is .Some(now) {

@@ -21,7 +21,7 @@
 Evaluate a [subset of OPA Rego v1](#supported-rego-subset) in Blood. Compile a
 module once and query its rules with JSON or literal Rego inputs. The [library](pkg/rego)
 has no package dependencies or host capabilities. It never starts OPA or reads
-files. The [example CLI](examples/eval) reads files and samples the clock once per evaluation.
+files. The [example CLI](examples/eval) reads files, samples the clock and requests a fresh random seed once per evaluation.
 
 This is an early implementation. Check a policy against OPA before relying on
 it. The examples target [Moon-Lander](https://github.com/moonrockz/moon-lander-blood)
@@ -166,7 +166,8 @@ test "only reviewers may approve" {
 - `rego.evaluate_with_options(policy, path, input, data, options)` takes the same
   optional input as `evaluate_optional`. The default `rego.Options {}` uses
   100,000 steps. Supply `now_ns: .Some(instant)` for a fixed Unix timestamp
-  in nanoseconds. Set `strict_builtin_errors: true` to surface supported built-in
+  in nanoseconds. Pass `random_seed: .Some(seed)` with a 16-byte array for
+  random built-ins. Set `strict_builtin_errors: true` to surface supported built-in
   failures as `rego.Error.Evaluation` instead of treating them as undefined.
   Set `detailed_conflicts: true` for OPA-style conflict diagnostics. Both flags
   default to false. Existing entry points retain `Conflict(name)`.
@@ -233,6 +234,7 @@ unsupported calls still return undefined or a library-specific error.
 | Digests | `crypto.md5`, `crypto.sha1`, `crypto.sha256`, `crypto.hmac.md5`, `crypto.hmac.sha1`, `crypto.hmac.sha256`, `crypto.hmac.sha512`, `crypto.hmac.equal` |
 | Time | `time.now_ns`, `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns`, `time.parse_ns` and `time.format` |
 | Regular expressions | `regex.globs_match`, `regex.match`, `regex.is_valid`, `regex.find_n`, `regex.find_all_string_submatch_n`, `regex.split`, `regex.replace`, `regex.template_match` |
+| Random values | `rand.intn(key, n)` and `uuid.rfc4122(key)` with a host-provided seed |
 | Identifiers | `uuid.parse` for canonical, compact, wrapped and URN input. Versions 1 and 2 expose time, node and clock details |
 | URIs | `uri.parse` and `uri.is_valid` for absolute and relative references |
 | Matching | `glob.quote_meta`, `glob.match` with delimiters, wildcards, alternatives and character classes, `semver.is_valid`, `semver.compare` |
@@ -461,6 +463,17 @@ using the pinned `posix_only` input and `zic`. Cross-check all names with
 `python3 tools/check_zones.py /path/to/eval /path/to/tzdata.zi`. Timezone histories and future
 rules can differ from OPA builds using another tzdata release.
 
+Random values are stable for the same arguments within one query, including
+comprehensions and `with` overrides. `rand.intn(key, n)` uses the absolute
+value of a signed 64-bit bound, excludes the upper endpoint and returns
+zero for a zero bound. `uuid.rfc4122(key)` returns a version 4 UUID.
+The CLI supplies fresh entropy. Embedded callers can pass a fresh
+`Options.random_seed` or repeat a seed to replay a decision. The playground
+uses a fixed all-zero seed for reproducible examples. Without a seed,
+calls that need randomness raise `UnmockedBuiltin` unless replaced with
+`with`. Matching OPA means the same range, format and consistency rules.
+Individual draws can differ between engines.
+
 The library reads `time.now_ns()` from
 `Options.now_ns` unless a scoped `with` replaces the call. JWT validation
 uses the explicit `time` constraint or the same host timestamp for `exp`
@@ -471,6 +484,14 @@ HTTP requests raise `UnmockedBuiltin`. Strict mode checks for missing or
 unknown request keys before reporting unavailable HTTP access. The example CLI provides the current timestamp.
 Unsupported zones and layouts raise `UnsupportedTimeZone` and `UnsupportedTimeLayout`. Network
 expansion is limited to 65,536 addresses and the remaining evaluation budget.
+
+The CLI's opt-in `--test-sleep` flag enables the OPA test runner's
+`test.sleep(duration)` helper. The host waits and replays the query with
+the same inputs, seed and timestamp. The CLI limits a query to 16 waits
+and 100 ms total requested delay. The library never sleeps. By default
+it reports `UnmockedBuiltin`. Hosts opting into this test protocol use
+`Options.completed_test_sleeps` and handle `Error.TestSleep(u64)`.
+Callers exhaustively matching `rego.Error` must include this new variant.
 
 The engine does not yet support arbitrary query expressions,
 statement reordering, general two-way unification, arbitrary nested
@@ -501,8 +522,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,529 of 2,538 cases in OPA 1.23.0, including 2,262 decision cases and
-267 expected errors. The evaluator rejects the other 9 cases. The runner skips none.
+2,532 of 2,538 cases in OPA 1.23.0, including 2,265 decision cases and
+267 expected errors. The evaluator rejects the other 6 cases. The runner skips none.
 
 ## Website
 

@@ -99,6 +99,7 @@ priv fn ground_path(term: Ground, path: Vec<std.json.Value>, start: u64, fallbac
 }
 
 priv fn apply_values(op: str, values: Vec<std.json.Value>, types: Map<u64, Ground>, mut state: Evaluation, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
+    if op == "uuid.rfc4122" { return .Some(random_uuid(values[0], types, mut state)?) }
     if op == "json.patch" {
         let patched = json_patch(values, types, mut state) catch {
             Error.Evaluation { code, message, module_index, line } => {

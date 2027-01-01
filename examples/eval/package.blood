@@ -2,6 +2,6 @@ Package {
     name: "eval"
     version: "0.1.0"
     entry: "eval.main"
-    caps: [.Env, .Fs, .Stdio, .Clock]
+    caps: [.Env, .Fs, .Stdio, .Clock, .Random]
     deps: [Dep { name: "rego", source: .Path { path: "../../pkg/rego" } }]
 }

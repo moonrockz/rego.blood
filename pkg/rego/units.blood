@@ -1,9 +1,20 @@
 namespace rego
 
+priv fn quantity_failure(op: str, strict: bool, reason: str) -> Option<std.json.Value> fails { Error } {
+    if strict { fail bad_call(op, reason) }
+    .None
+}
+
 /// Keep the decimal exponent separate so fractional amounts like 1.1KB
 /// convert exactly. Only parse_bytes may truncate the resulting quantity.
-priv fn quantity(value: std.json.Value, bytes: bool) -> Option<std.json.Value> fails { Error } {
-    let .Some(raw) = value.as_str() else { return .None }
+priv fn quantity(value: std.json.Value, op: str, strict: bool) -> Option<std.json.Value> fails { Error } {
+    let bytes = op == "units.parse_bytes"
+    let label = if bytes { "byte amount" } else { "amount" }
+    let .Some(raw) = value.as_str() else {
+        if strict { fail type_error(op, "operand 1 must be string but got ${type_name(value)}") }
+        return .None
+    }
+    if raw.contains(" ") { return quantity_failure(op, strict, "spaces not allowed in resource strings")? }
     let s = raw.replace("\"", "")
     let negative = s.starts_with("-")
     let pos = if negative || s.starts_with("+") { 1u64 } else { 0u64 }
@@ -21,7 +32,10 @@ priv fn quantity(value: std.json.Value, bytes: bool) -> Option<std.json.Value> f
         } else { break }
         pos += 1
     }
-    if !digits { return .None }
+    if !digits { return quantity_failure(op, strict, "no $label provided")? }
+    if pos < s.len() && s.byte(pos) == '.' {
+        return quantity_failure(op, strict, "could not parse $label to a number")?
+    }
 
     // A bare E is the exa suffix. An exponent requires digits.
     if pos + 1 < s.len() && (s.byte(pos) == 'e' || s.byte(pos) == 'E') {
@@ -31,7 +45,7 @@ priv fn quantity(value: std.json.Value, bytes: bool) -> Option<std.json.Value> f
         let end = start
         let exponent = 0i64
         while end < s.len() && std.text.is_ascii_digit(s.byte(end)) {
-            if end - start >= 6 { return .None }
+            if exponent > 100000 { return quantity_failure(op, strict, "exponent too large")? }
             exponent = exponent * 10 + (s.byte(end).to_i64() - 48)
             end += 1
         }
@@ -43,16 +57,16 @@ priv fn quantity(value: std.json.Value, bytes: bool) -> Option<std.json.Value> f
     let suffix = s[pos..]
     let unit = std.text.lower(suffix)
     if bytes && unit.ends_with("b") {
-        if unit.len() == 1 { return .None }
+        if unit.len() == 1 { return quantity_failure(op, strict, "unit $suffix not recognized")? }
         unit = unit[0..unit.len() - 1].clone()
     }
     let order: i64 = match unit {
         "" => 0, "k" | "ki" => 1, "m" | "mi" => 2, "g" | "gi" => 3,
         "t" | "ti" => 4, "p" | "pi" => 5, "e" | "ei" => 6,
-        _ => return .None,
+        _ => return quantity_failure(op, strict, "unit $suffix not recognized")?,
     }
     let n = normalized(amount, power, negative)
-    if !supported(n) { return .None }
+    if !supported(n) { return quantity_failure(op, strict, "exponent too large")? }
     if unit.ends_with("i") {
         let multiplier = std.bigint.BigInt.from_i64(1024)
         let mantissa = coefficient(n, n.power)?

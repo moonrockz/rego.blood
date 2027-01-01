@@ -166,7 +166,52 @@ def main(binary, root):
         path.write_text(json.dumps(dict(pattern=pattern, texts=texts)))
         compare(binary, policy, "data.patterns.results", path)
         count += 1
-    print(f"{count} decisions matched OPA")
+    policy.write_text("""package lookup
+        by_id[n] := item if { some n, item in input }
+        first := by_id[0]
+        missing := by_id[99]
+        indices := sort(object.keys(by_id))
+        labels := {item: n | some n, item in input}
+    """)
+    for doc in ([], ["red"], ["blue", "green", "orange"]):
+        path.write_text(json.dumps(doc))
+        for rule in ("by_id", "first", "missing", "indices", "labels"):
+            compare(binary, policy, f"data.lookup.{rule}", path)
+            count += 1
+
+    policy.write_text("""package metadata
+        id := uuid.parse(input)
+        escaped := glob.quote_meta(input)
+    """)
+    for text in ("00000000-0000-1000-8000-000000000000", "00112233-4455-1677-8899-aabbccddeeff",
+                 "urn:uuid:000003e8-48b9-21ee-b200-325096b39f47", "6bea8ef2d3d33cd184e09bab06a52ece",
+                 "01955e02-e236-7000-8000-000000000000", "bad", "a?[b]{c,d}*\\\\é"):
+        path.write_text(json.dumps(text))
+        for rule in ("id", "escaped"):
+            compare(binary, policy, f"data.metadata.{rule}", path)
+            count += 1
+
+
+    # Each of these is undefined in default mode. Strict mode must identify
+    # the same failure at the same source line in both evaluators.
+    errors = (("count(input)", 12), ("array.reverse(input)", {}),
+              ("object.keys(input)", "bad"), ("1 / input", 0),
+              ("substring(input, -1, 1)", "é"), ("numbers.range(input, 5)", 1.2))
+    for expression, value in errors:
+        path.write_text(json.dumps(value))
+        policy.write_text(f"package strictdemo\nanswer := {expression}\n")
+        query = "data.strictdemo.answer"
+        compare(binary, policy, query, path)
+        blood = subprocess.run([binary, "--strict-builtin-errors", policy, query, path],
+                               capture_output=True, text=True, timeout=5)
+        opa = subprocess.run(["opa", "eval", "--strict-builtin-errors", "-d", policy, "-i", path, query],
+                             capture_output=True, text=True, timeout=5)
+        error, = json.loads(opa.stdout)["errors"]
+        wanted = f"{policy}:{error['location']['row']}: {error['code']}: {error['message']}"
+        if blood.returncode != 1 or not opa.returncode or blood.stderr.strip() != wanted:
+            raise AssertionError((expression, blood.stderr, wanted))
+    print(f"{count + len(errors)} decisions matched OPA")
+    print(f"{len(errors)} strict diagnostics matched OPA")
 
 
 if __name__ == "__main__":

@@ -96,7 +96,7 @@ priv fn overridden(policy: Policy, mut state: Evaluation, locals: Map<str, std.j
     // Memoized documents depend on input and data. Use a fresh cache while
     // retaining outer overrides, then charge the parent for all nested work.
     let nested = Evaluation {
-        input: state.input.clone(), data: state.data.clone(),
+        input: state.input.clone(), data: state.data.clone(), options: state.options,
         mocks: state.mocks.clone(), overrides: state.overrides.clone(), remaining: 0
     }
     let i = 0u64
@@ -126,9 +126,9 @@ priv fn mocked(policy: Policy, mut state: Evaluation, op: str, args: Vec<std.jso
     let mock = state.mocks.get(op) ?? fail .Format
     if mock is .Constant(value) { return .Some(value.clone()) }
     let .Function(other) = mock else { fail .Format }
-    if !other.starts_with("call:") { return builtin(other, args, mut state.remaining)? }
+    if !other.starts_with("call:") { return apply_builtin(other, args, mut state)? }
     let nested = Evaluation {
-        input: state.input.clone(), data: state.data.clone(), overrides: state.overrides.clone(),
+        input: state.input.clone(), data: state.data.clone(), options: state.options, overrides: state.overrides.clone(),
         mocks: state.mocks.clone(), remaining: state.remaining
     }
     let _ = nested.mocks.remove(op)

@@ -1,0 +1,231 @@
+namespace rego
+
+// Only diagnose calls that actually ran, with all arguments defined. Missing
+// references, logical short circuits and missing user-function results never
+// reach this boundary. Internal operations can also legitimately be undefined.
+priv fn apply_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation) -> Option<std.json.Value> fails { Error } {
+    let strict = state.options.strict_builtin_errors
+    if op == "units.parse" || op == "units.parse_bytes" { return quantity(args[0], op, strict)? }
+    if op == "uri.is_valid" || op == "uri.parse" { return uri_op(op, args[0], strict)? }
+    if op == "set-minus-number" || op == "number-minus-set" {
+        if !strict { return .None }
+        if op == "set-minus-number" { fail type_error("minus", "operand 2 must be set but got ${type_name(args[1])}") }
+        fail type_error("minus", "operand 2 must be number but got set")
+    }
+    let result = builtin(op, args, mut state.remaining)?
+    if strict && result.is_none() {
+        diagnose(op, args, mut state.remaining)?
+    }
+    result
+}
+
+priv fn type_error(op: str, message: str) -> Error {
+    .Evaluation { module_index: 0, line: 0, code: "eval_type_error", message: "$op: $message" }
+}
+
+priv fn bad_call(op: str, message: str) -> Error {
+    .Evaluation { module_index: 0, line: 0, code: "eval_builtin_error", message: "$op: $message" }
+}
+
+priv fn require_type(op: str, args: Vec<std.json.Value>, i: u64, expected: str) fails { Error } {
+    let actual = type_name(args[i])
+    if actual == expected { return }
+    if expected.starts_with("one of {") {
+        let allowed = expected[8..expected.len() - 1].clone().split(", ")
+        if allowed.contains(actual) { return }
+    }
+    fail type_error(op, "operand ${i + 1} must be $expected but got $actual")
+}
+
+priv fn integer_operand(op: str, args: Vec<std.json.Value>, i: u64) fails { Error } {
+    require_type(op, args, i, "number")?
+    if decimal_value(args[i]).power < 0 {
+        fail type_error(op, "operand ${i + 1} must be integer number but got floating-point number")
+    }
+}
+
+priv fn diagnose_network(op: str, args: Vec<std.json.Value>, mut remaining: u64) fails { Error } {
+    let name = op.split("#")[0].clone()
+    let pairs = name == "net.cidr_contains_matches"
+    let merge = name == "net.cidr_merge"
+    for i in 0..args.len() {
+        let mode = if merge { IpMode.Merge } else if i == 0 || name == "net.cidr_intersects" { IpMode.Network } else { IpMode.AddressOrNetwork }
+        let entries: Vec<std.json.Value> = if (pairs || merge) && !args[i].is_str() { members(args[i]) } else { [args[i].clone()] }
+        for entry in entries {
+            spend(mut remaining)?
+            let item = if pairs && entry.is_array() { entry.at(0) ?? .Null } else { entry.clone() }
+            let .Some(s) = item.as_str() else {
+                if pairs { fail bad_call(name, "operand ${i + 1}: element must be string or non-empty array") }
+                fail type_error(name, "operand ${i + 1} must be a string")
+            }
+            if network(s, mode).is_none() {
+                if merge && !s.contains("/") && s.contains(":") && ip_bits(s).is_some() {
+                    fail bad_call(name, "IPv6 invalid: needs prefix length")
+                }
+                fail bad_call(name, "invalid CIDR address: $s")
+            }
+        }
+    }
+    fail type_error(name, "invalid network collection")
+}
+
+priv fn diagnose(op: str, args: Vec<std.json.Value>, mut remaining: u64) fails { Error } {
+    if op.starts_with("net.cidr_") { diagnose_network(op, args, mut remaining)? }
+    if op.starts_with("bits.") || op.starts_with("numbers.range") {
+        for i in 0..args.len() { integer_operand(op, args, i)? }
+        if op == "bits.lsh" || op == "bits.rsh" {
+            fail type_error(op, "operand 2 must be an unsigned integer number but got a negative integer")
+        }
+        if op == "numbers.range_step" { fail bad_call(op, "step must be a positive integer") }
+    }
+    match op {
+        "+" | "-" | "*" | "/" | "%" => {
+            let name = match op { "/" => "div", "%" => "rem", "+" => "plus", "-" => "minus", _ => "mul" }
+            require_type(name, args, 0, "number")?
+            require_type(name, args, 1, "number")?
+            if op == "/" { fail bad_call(name, "divide by zero") }
+            if op == "%" {
+                if decimal_value(args[1]).digits == "0" { fail bad_call(name, "modulo by zero") }
+                fail bad_call(name, "modulo on floating-point number")
+            }
+        },
+        "abs" | "round" | "floor" | "ceil" => require_type(op, args, 0, "number")?,
+        "to_number" => {
+            require_type(op, args, 0, "string")?
+            let text = std.text.lower(args[0].as_str() ?? "")
+            match text {
+                "nan" | "-nan" | "+nan" | "inf" | "-inf" | "+inf" | "infinity" | "-infinity" | "+infinity" =>
+                    fail type_error(op, "non-finite number"),
+                _ => fail bad_call(op, "invalid syntax"),
+            }
+        },
+        "count" => require_type(op, args, 0, "one of {array, object, set, string}")?,
+        "min" | "max" | "sort" | "sum" | "product" => {
+            require_type(op, args, 0, "one of {set, array}")?
+            if op == "sum" || op == "product" { fail type_error(op, "expected a collection of numbers") }
+        },
+        "array.concat" | "array.reverse" | "array.flatten" | "array.slice" => {
+            require_type(op, args, 0, "array")?
+            if op == "array.concat" { require_type(op, args, 1, "array")? }
+            if op == "array.slice" { integer_operand(op, args, 1)?; integer_operand(op, args, 2)? }
+        },
+        "object.filter" | "object.remove" | "object.get" | "object.keys" | "object.union" => {
+            require_type(op, args, 0, "object")?
+            if op == "object.union" { require_type(op, args, 1, "object")? }
+            if op == "object.filter" || op == "object.remove" {
+                require_type(op, args, 1, "one of {object, set, array}")?
+            }
+        },
+        "object.union_n" => fail type_error(op, "operand 1 must be array of objects"),
+        "json.filter" | "json.remove" => {
+            require_type(op, args, 0, "object")?
+            require_type(op, args, 1, "one of {set, array}")?
+            for path in members(args[1]) {
+                spend(mut remaining)?
+                if !path.is_array() && !path.is_str() {
+                    fail type_error(op, "operand 2 must be one of {set, array} containing string paths or array of path segments but got ${type_name(path)}")
+                }
+            }
+        },
+        "json.marshal_with_options" => {
+            require_type(op, args, 1, "object")?
+            for field in sorted_keys(args[1]) {
+                if field != "prefix" && field != "indent" && field != "pretty" {
+                    fail type_error(op, "object contained unknown key \"${field}\"")
+                }
+            }
+            fail type_error(op, "invalid JSON formatting option")
+        },
+        "graph.reachable" | "graph.reachable_paths" => {
+            require_type(op, args, 0, "object")?
+            require_type(op, args, 1, "one of {set, array}")?
+        },
+        "strings.replace_n" => {
+            require_type(op, args, 0, "object")?
+            require_type(op, args, 1, "string")?
+            fail type_error(op, "operand 1 non-string value found in pattern object")
+        },
+        "strings.any_prefix_match" | "strings.any_suffix_match" => {
+            for i in 0..2 {
+                require_type(op, args, i, "one of {string, set, array}")?
+                for item in members(args[i]) {
+                    spend(mut remaining)?
+                    if !item.is_str() {
+                        fail type_error(op, "operand ${i + 1} must be array of strings but got array containing ${type_name(item)}")
+                    }
+                }
+            }
+        },
+        "format_int" => {
+            require_type(op, args, 0, "number")?
+            fail type_error(op, "operand 2 must be one of {2, 8, 10, 16}")
+        },
+        "semver.compare" => {
+            for i in 0..2 {
+                require_type(op, args, i, "string")?
+                if parse_version(args[i]).is_none() {
+                    fail bad_call(op, "operand ${i + 1}: string ${args[i].encode()} is not a valid SemVer")
+                }
+            }
+        },
+        "time.add_date" | "time.date" | "time.clock" | "time.weekday" | "time.diff" => {
+            if args[0].is_number() && whole_i64(args[0]).is_none() { fail bad_call(op, "timestamp too big") }
+            if op == "time.add_date" {
+                for i in 1..4 { integer_operand(op, args, i)? }
+                if time_operand(args[0])?.is_some() { fail bad_call(op, "time outside of valid range") }
+            }
+            fail type_error(op, "invalid timestamp")
+        },
+        "time.parse_ns" | "time.parse_rfc3339_ns" => {
+            for i in 0..args.len() { require_type(op, args, i, "string")? }
+            let s = args[args.len() - 1].as_str() ?? ""
+            if timestamp_overflow(s) {
+                fail bad_call(op, "time outside of valid range")
+            }
+            fail bad_call(op, "invalid timestamp")
+        },
+        "indexof" | "indexof_n" | "substring" | "strings.split_n" | "strings.count" | "strings.reverse" |
+        "startswith" | "endswith" | "contains" | "lower" | "upper" | "trim" | "trim_space" | "trim_left" |
+        "trim_right" | "trim_prefix" | "trim_suffix" | "split" | "replace" => {
+            for i in 0..args.len() {
+                if (op == "substring" && i > 0) || (op == "strings.split_n" && i == 2) {
+                    integer_operand(op, args, i)?
+                } else { require_type(op, args, i, "string")? }
+            }
+            if op == "substring" { fail bad_call(op, "negative offset") }
+            if op == "indexof" || op == "indexof_n" { fail bad_call(op, "empty search character") }
+        },
+        "hex.decode" => {
+            require_type(op, args, 0, "string")?
+            let s = args[0].as_str() ?? ""
+            for i in 0..s.len() {
+                let byte = s.byte(i)
+                if !std.text.is_ascii_digit(byte) && !(byte >= 'a' && byte <= 'f') && !(byte >= 'A' && byte <= 'F') {
+                    let hex = std.text.upper(std.bigint.BigInt.from_i64(byte.to_i64()).to_str_radix(16))
+                    let code = if byte < 16 { "000$hex" } else { "00$hex" }
+                    let glyph = if byte >= 32 && byte < 127 { " '${s[i..i + 1]}'" } else { "" }
+                    fail bad_call(op, "invalid byte: U+$code$glyph")
+                }
+            }
+            fail bad_call(op, "odd length hex string")
+        },
+        "json.unmarshal" | "base64.decode" | "base64url.decode" | "urlquery.decode" |
+        "urlquery.decode_object" | "time.parse_duration_ns" => {
+            require_type(op, args, 0, "string")?
+            fail bad_call(op, "invalid input")
+        },
+        _ => (),
+    }
+}
+
+// A date outside the signed Unix-nanosecond interval can still be a
+// perfectly valid timestamp. Check its calendar syntax in a representable
+// year with the same leap status before reporting a range failure.
+priv fn timestamp_overflow(s: str) -> bool {
+    if s.len() < 20 || s.byte(4) != '-' { return false }
+    let year = ip_number(s[0..4], 10) ?? return false
+    if year > 1677 && year < 2262 { return false }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let reference = if leap { "2000" } else { "2001" }
+    (try std.time.parse_rfc3339("$reference${s[4..]}".replace(",", "."))).ok().is_some()
+}

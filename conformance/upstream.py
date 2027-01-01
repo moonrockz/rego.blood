@@ -12,12 +12,13 @@ import tempfile
 
 import yaml
 
-from decisions import UNDEFINED, canonical, decode
+from decisions import EVAL_ERROR, UNDEFINED, canonical, decode, matches_error
 
 REVISION = "7c0ba9de299900febb624e46c8255fdf97847b12"
 BASELINE = Path(__file__).with_name("passing.txt")
 QUERY = re.compile(r"(data(?:\.\w+)+)\s*=\s*(\w+)")
 ASSIGNMENT = re.compile(r"([a-zA-Z_]\w*)\s*=\s*[^=;][^;]*")
+FUNCTION_QUERY = re.compile(r"(data(?:\.\w+)+\([^;]*\))\s*=\s*(\w+)")
 OUTPUT_CALL = re.compile(r"[\w.]+\(.*?,\s*([a-zA-Z_]\w*)\)")
 
 
@@ -49,7 +50,8 @@ def inventory(checkout):
 
 
 def evaluate(binary, root, case):
-    if "want_result" not in case or case.get("strict_error"):
+    error = "want_error" in case or "want_error_code" in case
+    if not error and "want_result" not in case:
         return "outside: error contract", ""
     if "input_term" in case:
         # Preserve the original number spelling and document bytes. Some
@@ -59,7 +61,7 @@ def evaluate(binary, root, case):
         except json.JSONDecodeError:
             return "outside: Rego input", ""
     match = QUERY.fullmatch(case["query"])
-    rows = case["want_result"]
+    rows = case.get("want_result", [])
     modules = case.get("modules") or ["package conformance\n"]
     module = modules[0]
     if match:
@@ -70,10 +72,20 @@ def evaluate(binary, root, case):
         query = case["query"]
         projection = ASSIGNMENT.fullmatch(query) or OUTPUT_CALL.fullmatch(query)
         package = re.search(r"(?m)^package\s+([\w.]+)", module)
-        if not projection or projection[1] in {"input", "data"} or not package or "__conformance_result" in module:
+        call = FUNCTION_QUERY.fullmatch(query)
+        if not package or "__conformance_result" in module:
             return "outside: query", ""
-        binding = projection[1]
-        module += f"\n__conformance_result := {binding} if {{ {query} }}\n"
+        if call:
+            binding = call[2]
+            module += f"\n__conformance_result := {call[1]}\n"
+        elif projection and projection[1] not in {"input", "data"}:
+            binding = projection[1]
+            module += f"\n__conformance_result := {binding} if {{ {query} }}\n"
+        elif error and not case.get("modules") and ";" not in query:
+            binding = "__result"
+            module += f"\n__conformance_result := {query}\n"
+        else:
+            return "outside: query", ""
         path = f"data.{package[1]}.__conformance_result"
     if binding == "input" or binding.isdecimal():
         # A ground equality produces a success row with no variable bindings.
@@ -88,9 +100,12 @@ def evaluate(binary, root, case):
         if rows and (len(rows) != 1 or set(rows[0]) != {binding}):
             return "outside: bindings", ""
         expected = rows[0][binding] if rows else UNDEFINED
-    policy = root / "policy.rego"
+    policy = root / "test-0.rego"
     policy.write_text(module)
-    args = [binary, policy, path]
+    args = [binary]
+    if case.get("strict_error"):
+        args.append("--strict-builtin-errors")
+    args.extend([policy, path])
     for key, default in (("input", None), ("data", {})):
         doc = root / f"{key}.json"
         if key == "input" and "input_term" in case:
@@ -103,13 +118,26 @@ def evaluate(binary, root, case):
         doc.write_text(canonical(case.get(key, default), source=True))
         args.append(doc)
     for index, extra in enumerate(modules[1:], 1):
-        path = root / f"module-{index}.rego"
+        path = root / f"test-{index}.rego"
         path.write_text(extra)
         args.append(path)
     result = subprocess.run(args, capture_output=True, text=True, timeout=5)
     if result.returncode == 1 and result.stderr.startswith("Error."):
         return "rejected", result.stderr.strip()
+    if result.returncode == 1:
+        diagnostic = result.stderr.strip().removeprefix(str(root) + "/")
+        if not EVAL_ERROR.match(diagnostic):
+            result.check_returncode()
+        if not error:
+            return "rejected", diagnostic
+        code = case.get("want_error_code")
+        message = case.get("want_error", "")
+        if matches_error(diagnostic, code, message):
+            return "pass", diagnostic
+        return "mismatch", f"expected {code} / {message!r}, got {diagnostic}"
     result.check_returncode()
+    if error:
+        return "mismatch", f"expected an error, got {result.stdout.strip()}"
     actual = UNDEFINED if result.stdout.strip() == "undefined" else decode(result.stdout)
     sort = case.get("sort_bindings", False)
     if canonical(actual, sort) != canonical(expected, sort):
@@ -129,13 +157,16 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         for key, case in cases.items():
             status, detail = evaluate(args.binary.resolve(), Path(directory), case)
-            records[key] = dict(note=case["note"], status=status, detail=detail)
+            expectation = "error" if "want_error_code" in case or "want_error" in case else "decision"
+            records[key] = dict(note=case["note"], expectation=expectation, status=status, detail=detail)
     if args.report:
         args.report.write_text(json.dumps(records, indent=2, sort_keys=True) + "\n")
     print(f"OPA {REVISION} · {len(cases)} cases")
     for status, count in Counter(r["status"] for r in records.values()).most_common():
         print(f"  {status}: {count}")
     passed = {key for key, record in records.items() if record["status"] == "pass"}
+    for kind in ("decision", "error"):
+        print(f"  {kind} passes: {sum(records[key]['expectation'] == kind for key in passed)}")
     required = BASELINE.read_text().splitlines()
     if not required or len(required) != len(set(required)):
         raise SystemExit("Empty or duplicate baseline")

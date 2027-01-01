@@ -86,7 +86,8 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             let _ = scope.dependencies.insert(name.clone())
         },
         .Query(kind, args, steps, names) => {
-            if scope.fallback { fail invalid(scope.line, "Expected a constant default") }
+            // A closed comprehension is legal in a default. Its local scope
+            // can read input and base data when the fallback is evaluated.
             let nested = Scope { line: scope.line, fallback: false, functions: scope.functions.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
             let mode = kind.clone()
             let head = Expr.Literal(boolean(true))
@@ -137,9 +138,14 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             let method = op.clone()
             let is_set = !args.is_empty() && set_expr(args[0], scope, kinds)
             if op == "#member" && set_expr(args[2], scope, kinds) { method = "#set-member" }
-            if op == "&" || op == "|" || (op == "-" && is_set) {
+            if op == "&" || op == "|" {
                 if !is_set || !set_expr(args[1], scope, kinds) { fail invalid(scope.line, "Expected two sets") }
-                if op == "-" { method = "set-minus" }
+            }
+            if op == "-" {
+                let right_set = set_expr(args[1], scope, kinds)
+                if is_set && right_set { method = "set-minus" }
+                else if is_set { method = "set-minus-number" }
+                else if right_set { method = "number-minus-set" }
             }
             if op == "net.cidr_contains_matches" {
                 if is_set { method.push("#left") }
@@ -176,7 +182,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                     "==" | "!=" | "keys" => true,
                     "#member" => i == 2,
                     "&" | "|" => true,
-                    "-" => is_set,
+                    "-" => true,
                     "index" => i == 0 || !is_set,
                     "graph.reachable" | "graph.reachable_paths" | "json.filter" | "json.remove" | "concat" | "object.filter" | "object.remove" | "in" | "#entry" => i == 1,
                     _ => false,
@@ -237,7 +243,7 @@ priv fn destructure(pattern: Expr, source: Expr, mut scope: Scope, kinds: Map<st
         let _ = scope.locals.insert(name.clone())
         let _ = scope.bound.insert(name.clone())
         body.push(.Bind(name.clone(), value))
-        if body.len() > 128 { fail .Limit }
+        if body.len() > 192 { fail .Limit }
         return
     }
     if pattern is .Array(items) {
@@ -265,7 +271,9 @@ priv fn destructure(pattern: Expr, source: Expr, mut scope: Scope, kinds: Map<st
 
 priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) -> Vec<Step> fails { Error } {
     let body: Vec<Step> = []
+    let markers = 0u64
     for original in steps {
+        if original is .At(_) { markers += 1; body.push(original.clone()); continue }
         if original is .Modified(inner, changes) {
             let resolved = resolve_changes(changes, mut scope, kinds)?
             // Evaluate the replacements once in the outer environment.
@@ -282,7 +290,7 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) ->
             for sub in check_body(inner, mut scope, kinds)? {
                 body.push(wrap_step(sub, overlay)?)
             }
-            if body.len() > 128 { fail .Limit }
+            if body.len() > 128 + markers { fail .Limit }
             continue
         }
         let step = original.clone()
@@ -310,7 +318,7 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) ->
             }
         }
         let lowered: Step = match step {
-            .Modified(_, _) => fail .Format,
+            .At(_) | .Modified(_, _) => fail .Format,
             .Unify(left, right) => {
                 scans(left, mut scope, kinds, mut body)?
                 scans(right, mut scope, kinds, mut body)?
@@ -348,9 +356,9 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) ->
                     body.push(.Bind(name.clone(), value))
                 }
             },
-            .Modified(_, _) | .Unify(_, _) => fail invalid(scope.line, "Unresolved unification"),
+            .At(_) | .Modified(_, _) | .Unify(_, _) => fail invalid(scope.line, "Unresolved unification"),
         }
-        if body.len() > 128 { fail .Limit }
+        if body.len() > 128 + markers { fail .Limit }
     }
     body
 }
@@ -362,14 +370,13 @@ priv fn validate(mut policy: Policy) fails { Error } {
     let set_parents: Set<str> = Set.new()
     let defaults: Set<str> = Set.new()
     let functions: Map<str, u64> = Map.new()
-    let objects: Set<str> = Set.new()
     let partials: Set<str> = Set.new()
     for rule in policy.rules {
-        if kinds.contains(rule.name) && (partials.contains(rule.name) != rule.partial || objects.contains(rule.name) != rule.keyed ||
+        if kinds.contains(rule.name) && (partials.contains(rule.name) != rule.partial || policy.keyed.contains(rule.name) != rule.keyed ||
             (functions.get(rule.name) ?? 0) != rule.params.len()) {
             fail invalid(rule.line, "Inconsistent rule definitions")
         }
-        if rule.keyed { let _ = objects.insert(rule.name.clone()) }
+        if rule.keyed { let _ = policy.keyed.insert(rule.name.clone()) }
         if rule.partial { let _ = partials.insert(rule.name.clone()) }
         if !rule.params.is_empty() {
             if builtin_arity(rule.name).is_some() { fail invalid(rule.line, "Cannot redefine built-in") }
@@ -408,6 +415,15 @@ priv fn validate(mut policy: Policy) fails { Error } {
             let _ = scope.bound.insert(name.clone())
         }
         rule.body = check_body(rule.body, mut scope, kinds)?
+        // A free index in a head contributes one result per binding, just
+        // like a body reference. Conflicting complete results still fail.
+        let original_head = rule.head.clone()
+        scans(original_head, mut scope, kinds, mut rule.body)?
+        if rule.body.len() > 128 {
+            let evaluated = 0u64
+            for step in rule.body.clone() { if !(step is .At(_)) { evaluated += 1 } }
+            if evaluated > 128 { fail .Limit }
+        }
         rule.head = resolve(rule.head, mut scope, kinds, if rule.partial { .Value } else { .Collection })?
         if !rule.partial && set_expr(rule.head, scope, kinds) != rule.set_result {
             fail invalid(rule.line, "Mixed set and value results")

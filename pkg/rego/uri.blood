@@ -19,16 +19,18 @@ priv fn uri_path(path: str) -> str {
 
 priv struct Authority { host: str, port: str }
 
-priv fn uri_authority(raw: str) -> Option<Authority> {
+priv fn uri_authority(raw: str, mut reason: str) -> Option<Authority> {
     let start = 0u64
     for i in 0..raw.len() { if raw.byte(i) == '@' { start = i + 1 } }
     if start > 0 {
+        reason = "net/url: invalid userinfo"
         let user = raw[0..start - 1]
         for c in user.chars() {
             let ch = std.text.from_scalar(c)
             if !std.text.is_ascii_alnum(ch.byte(0)) && !"-._:~!$&'()*+,;=%@".contains(ch) { return .None }
         }
         if uri_decode(user).is_none() { return .None }
+        reason = "invalid authority"
     }
     let authority = raw[start..].clone()
     let host = authority.clone()
@@ -44,7 +46,10 @@ priv fn uri_authority(raw: str) -> Option<Authority> {
         host = authority[0..colon].clone()
         port = authority[colon + 1..].clone()
     }
-    if !port.is_empty() && !decimal_id(port) { return .None }
+    if !port.is_empty() && !decimal_id(port) {
+        reason = "invalid port \":$port\" after host"
+        return .None
+    }
     for c in host.chars() {
         let ch = std.text.from_scalar(c)
         if ch.len() == 1 && !std.text.is_ascii_alnum(ch.byte(0)) && !"-._~!$&'()*+,;=:[]%".contains(ch) { return .None }
@@ -55,7 +60,10 @@ priv fn uri_authority(raw: str) -> Option<Authority> {
         if host.byte(i) == '%' {
             if i + 2 >= host.len() || host.byte(i + 1) >= 128 || host.byte(i + 2) >= 128 { return .None }
             let .Some(n) = ip_number(host[i + 1..i + 3], 16) else { return .None }
-            if n < 128 && n != 37 { return .None }
+            if n < 128 && n != 37 {
+                reason = "invalid URL escape \"${host[i..i + 3]}\""
+                return .None
+            }
             i += 3
         } else { i += 1 }
     }
@@ -63,7 +71,7 @@ priv fn uri_authority(raw: str) -> Option<Authority> {
     .Some(Authority { host: decoded.clone(), port })
 }
 
-priv fn parse_uri(s: str) -> Option<std.json.Value> {
+priv fn parse_uri(s: str, mut reason: str) -> Option<std.json.Value> {
     let hash = s.find("#") ?? s.len()
     let fragment = ""
     if hash < s.len() {
@@ -89,7 +97,7 @@ priv fn parse_uri(s: str) -> Option<std.json.Value> {
     if rest.starts_with("//") && (!scheme.is_empty() || !rest.starts_with("///")) {
         let tail = rest[2..].clone()
         let end = tail.find("/") ?? tail.len()
-        let .Some(parsed) = uri_authority(tail[0..end].clone()) else { return .None }
+        let .Some(parsed) = uri_authority(tail[0..end].clone(), mut reason) else { return .None }
         authority = parsed.clone()
         rest = tail[end..].clone()
     } else if !scheme.is_empty() && !rest.starts_with("/") {
@@ -110,11 +118,17 @@ priv fn parse_uri(s: str) -> Option<std.json.Value> {
     .Some(.Object { keys: fields.items, values: values.items })
 }
 
-priv fn uri_op(op: str, value: std.json.Value) -> Option<std.json.Value> {
+priv fn uri_op(op: str, value: std.json.Value, strict: bool) -> Option<std.json.Value> fails { Error } {
+    let reason = "invalid URI"
     if op == "uri.is_valid" {
         let s = value.as_str() ?? ""
-        return .Some(boolean(!s.is_empty() && parse_uri(s).is_some()))
+        return .Some(boolean(!s.is_empty() && parse_uri(s, mut reason).is_some()))
     }
-    let .Some(s) = value.as_str() else { return .None }
-    parse_uri(s)
+    let .Some(s) = value.as_str() else {
+        if strict { fail type_error(op, "operand 1 must be string but got ${type_name(value)}") }
+        return .None
+    }
+    let result = parse_uri(s, mut reason)
+    if strict && result.is_none() { fail bad_call(op, "parse ${value.encode()}: $reason") }
+    result
 }

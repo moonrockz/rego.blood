@@ -24,6 +24,7 @@ priv fn quoted(source: str, mut s: Scanner, interpolate: bool, depth: u64) fails
         let c = source.byte(s.pos)
         if c == delimiter || (interpolate && c == '{') {
             let chunk = source[start..s.pos].clone()
+            if raw && interpolate { chunk = chunk.replace("\\{", "{") }
             let token = if raw { string(chunk).encode() } else { "\"$chunk\"" }
             if interpolate && !raw { token = token.replace("\\{", "{") }
             s.tokens.push(Token { text: token, line })
@@ -41,7 +42,7 @@ priv fn quoted(source: str, mut s: Scanner, interpolate: bool, depth: u64) fails
                 if !raw { fail invalid(s.line, "Unexpected newline in string") }
                 s.line += 1
             }
-            if !raw && c == '\\' { s.pos += 1 }
+            if c == '\\' && (!raw || (interpolate && s.pos + 1 < source.len() && source.byte(s.pos + 1) == '{')) { s.pos += 1 }
             s.pos += 1
         }
     }

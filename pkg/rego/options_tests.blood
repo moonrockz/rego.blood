@@ -1,0 +1,101 @@
+namespace rego
+
+test "strict built-in errors are opt-in and preserve undefined and short circuits" {
+    let policy = compile(r#"package gate
+import future.keywords.and
+default allow := false
+allow if {
+    input.enabled and to_number(input.amount) > 0
+}
+absent := input.missing
+empty := min([])
+null_value := null
+broken := 1 / 0
+"#)?
+    let data = std.json.Value.parse("{}")?
+    let input = std.json.Value.parse(r#"{"enabled":true,"amount":"oops"}"#)?
+    let disabled = std.json.Value.parse(r#"{"enabled":false,"amount":"oops"}"#)?
+    let strict = Options { strict_builtin_errors: true }
+    assert query(policy, "data.gate.allow", input)? is .Some(.Bool { value: false })
+    assert evaluate_with_options(policy, "data.gate.allow", .Some(disabled), data, strict)? is .Some(.Bool { value: false })
+    assert (try evaluate_with_options(policy, "data.gate.allow", .Some(input.clone()), data, strict)) is .Err(.Evaluation {
+        code: "eval_builtin_error", message: "to_number: invalid syntax", module_index: 0, line: 5
+    })
+    assert evaluate_with_options(policy, "data.gate.absent", .None, data, strict)?.is_none()
+    assert evaluate_with_options(policy, "data.gate.empty", .None, data, strict)?.is_none()
+    assert evaluate_with_options(policy, "data.gate.null_value", .None, data, strict)? is .Some(.Null)
+    assert query(policy, "data.gate.broken", input)?.is_none()
+    assert (try evaluate_with_options(policy, "data.gate.broken", .None, data, strict)) is .Err(.Evaluation {
+        code: "eval_builtin_error", message: "div: divide by zero", ..
+    })
+    assert (try evaluate_with_options(policy, "data.gate.allow", .Some(input), data, Options { budget: 0 })) is .Err(.Limit)
+}
+
+test "overrides preserve strict mode and report the failing module" {
+    let policy = compile_modules([r#"package gate
+import data.shared
+result := x if { x := shared.value with input as 7 }
+"#, r#"package shared
+value := n if {
+    n := count(input)
+}"#])?
+    let data = std.json.Value.parse("{}")?
+    assert query(policy, "data.gate.result", .Null)?.is_none()
+    let options = Options { strict_builtin_errors: true }
+    assert (try evaluate_with_options(policy, "data.gate.result", .None, data, options)) is .Err(.Evaluation {
+        code: "eval_type_error", module_index: 1, line: 3, ..
+    })
+}
+
+test "a head index enumerates values and detects conflicts even after a successful branch" {
+    let policy = compile("package p\nanswer := input[_]")?
+    let data = std.json.Value.parse("{}")?
+    let input = std.json.Value.parse("[1, 2]")?
+    assert query(policy, "data.p.answer", std.json.Value.parse("[]")?)?.is_none()
+    assert (query(policy, "data.p.answer", std.json.Value.parse("[1,1.0]")?)? ?? .Null).encode() == "1"
+    assert (try query(policy, "data.p.answer", input)) is .Err(.Conflict("answer"))
+    let options = Options { detailed_conflicts: true }
+    assert (try evaluate_with_options(policy, "data.p.answer", .Some(input), data, options)) is .Err(.Evaluation {
+        code: "eval_conflict_error", message: "rule data.p.answer produced conflicting values", ..
+    })
+}
+
+test "virtual document keys retain their Rego types during selection and enumeration" {
+    let policy = compile(r#"package test
+        item[1] := "numeric"
+        item["1"] := "string"
+        item[true] := "boolean"
+        numeric[i] := name if { name := input[i] }
+        selected := [item[1.0], item["1"], item[true]]
+        labels := [item[k] | some k in object.keys(item)]
+        row := {input[0]: 42}
+        picked := object.get({1: "one", "1": 0}, 1, false)
+        nested := {"details": {"name": "Ada"}}
+    "#)?
+    let input = std.json.Value.parse(r#"["alpha","beta"]"#)?
+    assert (query(policy, "data.test.selected", input)? ?? .Null).encode() == r#"["numeric","string","boolean"]"#
+    assert (query(policy, "data.test.labels", input)? ?? .Null).encode() == r#"["boolean","numeric","string"]"#
+    assert (query(policy, "data.test.numeric", input)? ?? .Null).encode() == r#"{"0":"alpha","1":"beta"}"#
+    assert (query(policy, "data.test.picked", input)? ?? .Null).encode() == r#""one""#
+    assert (query(policy, "data.test.row.alpha", input)? ?? .Null).encode() == "42"
+    assert (query(policy, "data.test.nested.details.name", input)? ?? .Null).encode() == r#""Ada""#
+    assert query(policy, "data.test.nested.missing", input)?.is_none()
+    assert (try query(policy, "data.test.item", input)) is .Err(.Conflict("1"))
+}
+
+test "UUID extraction and glob escaping accept user input without interpreting wildcards" {
+    let policy = compile(r#"package id
+        parsed := uuid.parse(input)
+        valid if {
+            parsed.version == 2
+            parsed.domain == "Person"
+            parsed.time == 1693566990121469600
+            parsed.nodeid == "32-50-96-b3-9f-47"
+        }
+        literal := glob.match(glob.quote_meta("a*[b]?"), null, input)
+    "#)?
+    assert query(policy, "data.id.valid", string("urn:uuid:000003e8-48b9-21ee-b200-325096b39f47"))? is .Some(.Bool { value: true })
+    assert query(policy, "data.id.parsed", string("bad"))?.is_none()
+    assert query(policy, "data.id.literal", string("a*[b]?"))? is .Some(.Bool { value: true })
+    assert query(policy, "data.id.literal", string("abc"))? is .Some(.Bool { value: false })
+}

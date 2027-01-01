@@ -3,7 +3,7 @@ namespace rego
 priv fn builtin_arity(name: str) -> Option<u64> {
     match name {
         "lt" | "gt" | "lte" | "gte" | "equal" | "neq" => .Some(2),
-        "uri.is_valid" | "uri.parse" => .Some(1),
+        "glob.quote_meta" | "uuid.parse" | "uri.is_valid" | "uri.parse" => .Some(1),
         "walk" | "union" | "intersection" => .Some(1),
         "regex.is_valid" => .Some(1),
         "regex.match" | "regex.split" => .Some(2),
@@ -51,7 +51,6 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
     if op.starts_with("json.") && op != "json.pointer_escape" { return json_op(op, args, mut remaining)? }
     if op.starts_with("net.cidr_") { return cidr(op, args, mut remaining)? }
     let a = args[0]
-    if op == "uri.is_valid" || op == "uri.parse" { return uri_op(op, a) }
     if op == "union" || op == "intersection" { return .Some(combine_sets(op, members(a), mut remaining)?) }
     if op == "|" || op == "&" || op == "set-minus" { return .Some(combine_sets(op, args, mut remaining)?) }
     if op == "#walk" {
@@ -90,8 +89,18 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
         "format_int" => return format_integer(a, args[1]),
         "#format-set" => return .Some(string(display_set(a)?)),
         "json.pointer_escape" | "indexof_n" => return text_op(op, args),
+        "uuid.parse" => return uuid_parse(a),
+        "glob.quote_meta" => {
+            let .Some(s) = a.as_str() else { return .None }
+            let result = ""
+            for c in s.chars() {
+                let ch = std.text.from_scalar(c)
+                if "*?[]{}\\".contains(ch) { result.push("\\") }
+                result.push(ch)
+            }
+            return .Some(string(result))
+        },
         "glob.match" => return glob_match(args, mut remaining)?,
-        "units.parse" | "units.parse_bytes" => return quantity(a, op == "units.parse_bytes")?,
         "numbers.range" | "numbers.range_step" => return number_range(args, mut remaining)?,
         "strings.any_prefix_match" | "strings.any_suffix_match" => return any_match(op, a, args[1]),
         "strings.count" | "strings.split_n" | "lower" | "upper" | "trim_space" | "trim" | "trim_left" | "trim_right" |

@@ -1,0 +1,59 @@
+namespace rego
+
+// UUIDs use big-endian fields, but the low timestamp word comes first.
+priv fn uuid_word(bytes: Vec<u8>, start: u64, end: u64) -> u64 {
+    let n = 0u64
+    for i in start..end { n = n * 256 + bytes[i].to_u64() }
+    n
+}
+
+priv fn uuid_parse(value: std.json.Value) -> Option<std.json.Value> {
+    let .Some(raw) = value.as_str() else { return .None }
+    if raw.len() > 45 { return .None }
+    for i in 0..raw.len() { if raw.byte(i) >= 128 { return .None } }
+    let s = std.text.lower(raw)
+    if s.len() == 45 && s.starts_with("urn:uuid:") { s = s[9..].clone() }
+    // OPA accepts any one-byte wrapper around the canonical form.
+    if s.len() == 38 { s = s[1..37].clone() }
+    if s.len() == 36 {
+        for i in [8u64, 13, 18, 23] { if s.byte(i) != '-' { return .None } }
+        s = s.replace("-", "")
+    }
+    if s.len() != 32 { return .None }
+    let bytes = std.enc.hex_decode_vec(s) ?? return .None
+    let version = bytes[6].to_u64() / 16
+    let variant = if bytes[8] < 128 { "Reserved" } else if bytes[8] < 192 { "RFC4122" }
+        else if bytes[8] < 224 { "Microsoft" } else { "Future" }
+    let fields: Vec<str> = ["variant", "version"]
+    let values: Vec<std.json.Value> = [string(variant), std.json.Value.from_u64(version)]
+    if version == 1 || version == 2 {
+        let low = uuid_word(bytes, 0, 4)
+        let high = uuid_word(bytes, 6, 8) % 4096
+        let ticks = (high * 65536 + uuid_word(bytes, 4, 6)) * 4294967296 + low
+        // UUID time counts 100 ns intervals since 1582-10-15. OPA exports
+        // the same signed 64-bit Unix nanosecond value as Go's UnixNano.
+        let nanos = (ticks.to_i64() - 122192928000000000).wrapping_mul(100)
+        let scope = if bytes[10] & 2 == 0 { "global" } else { "local" }
+        let kind = if bytes[10] & 1 == 0 { "unicast" } else { "multicast" }
+        let node: Vec<str> = []
+        for i in 10..16 { node.push(s[i * 2..i * 2 + 2].clone()) }
+        fields.push("clocksequence")
+        values.push(std.json.Value.from_u64(uuid_word(bytes, 8, 10) % 16384))
+        fields.push("macvariables")
+        values.push(string("$scope:$kind"))
+        fields.push("nodeid")
+        values.push(string(std.text.join(node, "-")))
+        fields.push("time")
+        values.push(std.json.Value.from_i64(nanos))
+        if version == 2 {
+            let domain = match bytes[9] {
+                0 => "Person", 1 => "Group", 2 => "Org", _ => "Domain${bytes[9]}",
+            }
+            fields.push("domain")
+            values.push(string(domain))
+            fields.push("id")
+            values.push(std.json.Value.from_u64(low))
+        }
+    }
+    .Some(.Object { keys: fields.items, values: values.items })
+}

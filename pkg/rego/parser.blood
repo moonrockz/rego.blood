@@ -14,7 +14,9 @@ priv fn body(mut p: Parser, end: str, depth: u64) -> Vec<Step> fails { Error } {
     if depth > 48 { fail .Limit }
     let steps: Vec<Step> = []
     loop {
-        if steps.len() >= 64 { fail invalid(line(p), "Rule body too long") }
+        if steps.len() / 2 >= 64 { fail invalid(line(p), "Rule body too long") }
+        // Location markers are metadata, not evaluated statements.
+        steps.push(.At(line(p)))
         steps.push(statement(mut p, depth)?)
         if take(mut p, end) { break }
         separator(mut p)?
@@ -52,11 +54,13 @@ priv fn braced(mut p: Parser, depth: u64) -> Expr fails { Error } {
     let keys: Vec<str> = []
     let values: Vec<Expr> = []
     let key = first
+    let expressions: Vec<Expr> = []
     loop {
-        let .Literal(literal) = key else { fail invalid(line(p), "Expected a quoted object key") }
-        let field = literal.as_str() ?? fail invalid(line(p), "Expected a quoted object key")
-        if keys.contains(field) { fail invalid(line(p), "Duplicate key '$field'") }
-        keys.push(field.clone())
+        if key is .Literal(literal) && literal.as_str() is .Some(field) {
+            if keys.contains(field) { fail invalid(line(p), "Duplicate key '$field'") }
+            keys.push(field.clone())
+        }
+        expressions.push(key.clone())
         values.push(value)
         if take(mut p, "}") { break }
         expect(mut p, ",")?
@@ -65,7 +69,10 @@ priv fn braced(mut p: Parser, depth: u64) -> Expr fails { Error } {
         expect(mut p, ":")?
         value = expression(mut p, depth + 1)?
     }
-    .Object(keys, values)
+    if expressions.len() == keys.len() { return .Object(keys, values) }
+    let entries: Vec<Expr> = []
+    for i in 0..values.len() { entries.push(.Array([expressions[i].clone(), values[i].clone()])) }
+    .Apply("#object", entries)
 }
 
 priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
@@ -401,11 +408,26 @@ priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
     let name = path_name(mut p)?
     let params: Vec<str> = []
     let patterns: Vec<Step> = []
+    // A quoted bracket segment on a function head names a static field.
+    if peek(p) == "[" && p.tokens[p.pos + 1].text.starts_with("\"") &&
+        p.tokens[p.pos + 2].text == "]" && p.tokens[p.pos + 3].text == "(" {
+        p.pos += 1
+        let .Literal(field) = atom(mut p, 0)? else { fail invalid(line(p), "Expected a function name") }
+        let part = field.as_str() ?? fail invalid(line(p), "Expected a string")
+        if part.is_empty() || part.contains(".") { fail invalid(line(p), "Invalid function field") }
+        name.push(".$part")
+        p.pos += 1
+    }
     if take(mut p, "(") {
         loop {
             let arg = term(mut p, 0)?
             if arg is .Name(param) && !param.contains(".") {
                 params.push(param.clone())
+            } else if !fallback && arg is .Apply(op, _) && op == "#interpolate" {
+                let local = "#arg${params.len()}"
+                params.push(local.clone())
+                // Interpolation may read variables bound in the function body.
+                patterns.push(.Check(false, .Apply("==", [.Name(local), arg])))
             } else if !fallback && (arg is .Literal(_) || arg is .Array(_) || arg is .Object(_, _)) {
                 let local = "#arg${params.len()}"
                 params.push(local.clone())
@@ -434,12 +456,14 @@ priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
         let steps: Vec<Step> = []
         if !fallback && keyword(mut p, "if") {
             if take(mut p, "{") { steps = body(mut p, "}", 0)? }
-            else { steps.push(statement(mut p, 0)?) }
+            else { steps.push(.At(p.tokens[p.pos].line)); steps.push(statement(mut p, 0)?) }
         } else if (!explicit && !alternative) || (fallback && partial) {
             fail invalid(line, "Expected a rule value or an 'if' body")
         }
-        let guarded = patterns.clone()
+        let guarded: Vec<Step> = []
+        for pattern in patterns { if pattern is .Unify(_, _) { guarded.push(pattern.clone()) } }
         for step in steps { guarded.push(step.clone()) }
+        for pattern in patterns { if pattern is .Check(_, _) { guarded.push(pattern.clone()) } }
         rules.push(Rule { name: name.clone(), line, fallback, partial, keyed, alternative, head, body: guarded, params: params.clone() })
         if fallback || partial || keyed || !keyword(mut p, "else") { break }
         alternative = true
@@ -471,7 +495,11 @@ priv fn header(mut p: Parser) -> str fails { Error } {
             expect(mut p, "future")?
             expect(mut p, ".")?
             expect(mut p, "keywords")?
-            expect(mut p, ".")?
+            if !take(mut p, ".") {
+                for word in ["and", "or", "not"] { let _ = p.keywords.insert(word.clone()) }
+                separator(mut p)?
+                continue
+            }
             let word = peek(p)
             match word {
                 "and" | "or" | "not" => { let _ = p.keywords.insert(word.clone()) },
@@ -545,6 +573,7 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
         while !peek(p).is_empty() { rule(mut p, mut local)? }
         for item in local {
             let linked = item.clone()
+            linked.module_index = i
             linked.name = "$prefix.${item.name}"
             rules.push(linked)
         }

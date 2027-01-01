@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 233 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 268 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -15,7 +15,9 @@ neither OPA nor Python.
   The [workload policy](../examples/workload.rego) checks decimal resource
   limits, URIs and label sets. The suite also compares mixed-family CIDR
   merging and 28 regex patterns applied to 11 texts each, checking captures,
-  splitting and replacement.
+  splitting and replacement. It checks UUID parsing, glob escaping, virtual
+  documents and six invalid operations in both default and strict modes.
+  The strict checks compare the full error code, source line and message.
 - [upstream.py](upstream.py) checks the original modules and expected results
   from the [OPA v1.23.0 corpus](https://github.com/open-policy-agent/opa/tree/7c0ba9de299900febb624e46c8255fdf97847b12/v1/test/cases/testdata/v1).
   It verifies a digest of the paths and file contents before testing.
@@ -24,14 +26,14 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 1,763 | Blood returned the expected result. |
+| Pass | 2,019 | 1,827 decisions and 192 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 470 | Blood reported an error for a case expecting a result. |
-| Outside the adapter | 305 | The CLI or test adapter cannot express this case yet. |
+| Rejected | 495 | 422 decision cases and 73 error cases stopped at an unsupported operation or other rejection. |
+| Outside the adapter | 24 | The CLI or test adapter cannot express this case yet. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 
 These numbers measure specific test cases. They do not imply full Rego
-support. The adapter runs 2,233 cases. Each module is written to its own
+support. The adapter runs 2,514 cases. Each module is written to its own
 file and compiled with the others in the same CLI invocation. Most bind a
 single variable with `data.package.rule = x` or `data.package = x`.
 Two compare a document path against `input` or a
@@ -42,11 +44,21 @@ query and checks for success or undefined. Missing input uses the CLI's
 Single assignments and calls with a final output variable run in a rule
 that projects the requested binding. For a query without modules the
 adapter supplies an empty package. The evaluator executes the original
-query in both cases.
+query in both cases. Calls assigned to a variable on the right are projected
+through a rule head. A standalone expression can also be evaluated there
+when checking for errors.
+
+Cases marked `strict_error` run with `--strict-builtin-errors`, including
+cases that should succeed through short-circuiting. For expected errors
+the CLI must exit with status 1 and produce a structured evaluation
+diagnostic. The runner checks every supplied error code and message
+substring, including any requested filename and line. Only the temporary
+directory prefix is stripped. A generic rejection cannot pass. A successful
+decision in place of an error or a mismatched diagnostic fails the run.
 
 The adapter passes JSON-compatible `input_term` text to Blood unchanged,
-preserving the original number spelling. In order of classification it
-excludes 283 error cases, 9 non-JSON Rego input terms and 13 other queries.
+preserving the original number spelling. It excludes 11 non-JSON Rego input terms and
+13 other queries.
 
 Each eligible case runs in its own CLI process. An empty result set means
 undefined. Both runners compare JSON numbers by exact decimal value, so

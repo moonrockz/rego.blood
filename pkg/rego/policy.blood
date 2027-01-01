@@ -6,6 +6,7 @@ pub enum Error {
     Invalid { line: u64, message: str }
     UnknownRule(str)
     Conflict(str)
+    Evaluation { code: str, message: str, module_index: u64, line: u64 }
     Limit
     Format
     UnsupportedNumber(str)
@@ -14,6 +15,15 @@ pub enum Error {
     UnsupportedTimeZone(str)
     UnsupportedTimeLayout(str)
     InvalidData
+}
+
+/// Each evaluation has a fresh budget. Diagnostics are opt-in so existing
+/// callers can keep matching Conflict(name) and using undefined as a fallback.
+@derive(Copy)
+pub struct Options {
+    pub budget: u64 = 100000
+    pub strict_builtin_errors: bool = false
+    pub detailed_conflicts: bool = false
 }
 
 priv enum Expr {
@@ -28,6 +38,7 @@ priv enum Expr {
 }
 
 priv enum Step {
+    At(u64)
     Modified(Vec<Step>, Vec<Expr>)
     Unify(Expr, Expr)
     Bind(str, Expr)
@@ -38,6 +49,7 @@ priv enum Step {
 priv struct Rule {
     name: str
     line: u64
+    module_index: u64 = 0
     fallback: bool
     partial: bool
     set_result: bool = false
@@ -52,6 +64,7 @@ priv struct Rule {
 pub struct Policy {
     pub package_name: str
     priv rules: Vec<Rule>
+    priv keyed: Set<str> = Set.new()
     priv roots: Set<str> = Set.new()
 }
 

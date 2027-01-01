@@ -2,8 +2,10 @@
 
 from decimal import Decimal
 import json
+import re
 
 UNDEFINED = object()
+EVAL_ERROR = re.compile(r"(?:test-\d+\.rego:\d+: )?(eval_\w+): ")
 
 
 def decode(text):
@@ -34,3 +36,10 @@ def canonical(value, unordered=False, *, source=False):
                   for key in (value if source else sorted(value))]
         return "{" + ",".join(fields) + "}"
     return json.dumps(value, allow_nan=False)
+
+
+def matches_error(diagnostic, code, message):
+    """A failed command alone is never evidence of a conforming error."""
+    match = EVAL_ERROR.match(diagnostic)
+    return bool(match and (code or message) and (not code or match[1] == code)
+                and (not message or message in diagnostic))

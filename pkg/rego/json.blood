@@ -118,7 +118,10 @@ priv fn json_op(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
         return json_paths(args[0], args[1], op == "json.filter", mut remaining)?
     }
     if op == "json.is_valid" || op == "json.unmarshal" {
-        let .Some(s) = args[0].as_str() else { return .None }
+        let .Some(s) = args[0].as_str() else {
+            if op == "json.is_valid" { return .Some(boolean(false)) }
+            return .None
+        }
         let parsed = (try std.json.Value.parse(s)).ok()
         if op == "json.is_valid" { return .Some(boolean(parsed.is_some())) }
         if parsed is .Some(value) {

@@ -86,7 +86,8 @@ blood run eval.main -- examples/workload.rego data.workload.allow examples/workl
 The CLI accepts `POLICY.rego data.package.rule INPUT.json [DATA.json [MORE.rego ...]]`.
 A package path such as `data.access` returns its defined documents and omits functions.
 Supply a file containing `{}` for empty base data when passing extra modules.
-Pass `--no-input` in place of the input file to leave input undefined. Exit 0
+Place `--strict-builtin-errors` before the first policy path to report supported
+built-in failures. Pass `--no-input` in place of the input file to leave input undefined. Exit 0
 means evaluation succeeded, including a false decision or the unquoted word
 `undefined`. Exit 1 reports errors on stderr. Exit 2 indicates incorrect usage.
 
@@ -134,7 +135,13 @@ test "only reviewers may approve" {
 - `rego.evaluate_optional(policy, path, input, data, budget)` accepts
   `.None` for absent input or `.Some(value)` for a supplied document.
   Use `.Some(.Null)` for an explicit JSON null.
-- All three evaluators return `Option<std.json.Value>` and can fail with `rego.Error`. A
+- `rego.evaluate_with_options(policy, path, input, data, options)` takes the same
+  optional input as `evaluate_optional`. The default `rego.Options {}` uses
+  100,000 steps. Set `strict_builtin_errors: true` to surface supported built-in
+  failures as `rego.Error.Evaluation` instead of treating them as undefined.
+  Set `detailed_conflicts: true` for OPA-style conflict diagnostics. Both flags
+  default to false. Existing entry points retain `Conflict(name)`.
+- All four evaluators return `Option<std.json.Value>` and can fail with `rego.Error`. A
   declared complete rule with no matching definition or default returns
   `.None`. JSON null returns `.Some(.Null)`. A partial set yields an array of
   distinct values, including an empty array when no clause matches. Treat
@@ -142,6 +149,12 @@ test "only reviewers may approve" {
 - Unknown rules, conflicting results, unsupported numbers, invalid base data,
   formatting errors and exhausted limits are errors. For an authorization
   gate, proceed only on an explicit boolean true. Handle failures separately.
+
+The CLI requests detailed conflicts. An `Evaluation` error includes a code,
+message, zero-based module index and one-based line (0 when unavailable).
+Strict mode checks evaluated calls, including overrides. A missing operand
+remains undefined. The supported diagnostics cover a subset of OPA. Some
+unsupported calls still return undefined or a library-specific error.
 
 ## Supported Rego subset
 
@@ -152,7 +165,7 @@ test "only reviewers may approve" {
 | Bodies | Ordered `:=` bindings, `=` with name, array and object patterns, function output operands, `some` and `every` over values or key/value pairs, `not`, comparisons and `in` |
 | Logic | Import `future.keywords.and` or `future.keywords.or` for logical conditions. Blocks have local bindings. `and` binds more tightly than `or` |
 | Comprehensions | Arrays, sets and objects with string keys, including nested queries over outer variables |
-| Values | JSON null, booleans, strings, integers and decimals with optional exponents, arrays, objects with quoted string keys, set literals and `set()` |
+| Values | JSON null, booleans, strings, integers and decimals with optional exponents, arrays, objects with quoted or computed string keys, set literals and `set()` |
 | References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access, `input.items[i]` and `input.items[_]` iteration in positive body expressions |
 | Overrides | `with input as value`, dotted input and base-data fields, matching leaf documents, and scoped function replacements with a value or a function of matching arity |
 | Arithmetic | `to_number`, `round`, `ceil`, `floor`, checked `+`, `-`, `*`, exact `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
@@ -167,12 +180,21 @@ test "only reviewers may approve" {
 | Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
 | Time | `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns` and RFC 3339 layouts for `time.parse_ns` |
 | Regular expressions | `regex.match`, `regex.is_valid`, `regex.find_n`, `regex.find_all_string_submatch_n`, `regex.split`, `regex.replace`, `regex.template_match` |
+| Identifiers | `uuid.parse` for canonical, compact, wrapped and URN input. Versions 1 and 2 expose time, node and clock details |
 | URIs | `uri.parse` and `uri.is_valid` for absolute and relative references |
-| Matching | `glob.match` with delimiters, wildcards, alternatives and character classes, `semver.is_valid`, `semver.compare` |
+| Matching | `glob.quote_meta`, `glob.match` with delimiters, wildcards, alternatives and character classes, `semver.is_valid`, `semver.compare` |
 | Encodings | `base64`, `base64url` and `hex` encode/decode, `base64.is_valid`, `base64url.encode_no_pad`, `json.pointer_escape`, `urlquery` string and object encode/decode |
 | Strings | `startswith`, `endswith`, `contains`, `concat`, `upper`, `lower`, `substring`, `indexof`, `indexof_n`, `replace`, `strings.replace_n`, `split`, trim functions, `strings.count`, `strings.reverse`, `strings.split_n`, `strings.any_prefix_match`, `strings.any_suffix_match` |
 | Formatting | Quoted and raw multiline strings, interpolation such as `$"Hello {input.name}"`, `format_int`, `sprintf` with %s, %d, %x, %X, %v, %f, %%, width and selected precision formats |
 | Types | `type_name`, `is_string`, `is_number`, `is_boolean`, `is_array`, `is_object`, `is_null`, `is_set` on JSON values |
+
+Free indexes in a rule head enumerate results. For example, `answer := input[_]`
+returns undefined for an empty array and raises a conflict for different answers.
+Direct indexing and key enumeration of keyed rules preserve numeric and boolean
+keys. JSON export converts these keys to strings and rejects collisions. General
+non-string keys through aliases, nested objects and comprehensions remain limited.
+A query can select a field below a declared document. Missing fields give
+undefined and an unknown top-level rule still raises `UnknownRule`.
 
 A single fresh name on either side of `=` binds to the other expression.
 Two bound operands are compared. Reusing an index name joins on the same key.
@@ -232,8 +254,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-1,763 of 2,538 cases in OPA 1.23.0. Another 470 return errors and 305
-are outside the adapter.
+2,019 of 2,538 cases in OPA 1.23.0, including 1,827 decision cases and
+192 expected errors. Another 495 are rejected and 24 are outside the adapter.
 
 ## Website
 

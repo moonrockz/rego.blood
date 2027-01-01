@@ -4,20 +4,23 @@ namespace rego
 // references, logical short circuits and missing user-function results never
 // reach this boundary. Internal operations can also legitimately be undefined.
 priv fn apply_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation) -> Option<std.json.Value> fails { Error } {
+    dispatch_builtin(op, args, mut state) catch {
+        Error.Evaluation { code, message, module_index, line } => {
+            if !state.options.strict_builtin_errors { return .None }
+            fail .Evaluation { code, message, module_index, line }
+        },
+        error => fail error,
+    }
+}
+
+priv fn dispatch_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation) -> Option<std.json.Value> fails { Error } {
     let strict = state.options.strict_builtin_errors
     if op == "http.send" && strict { check_http_request(args)? }
     if op == "time.now_ns" && state.options.now_ns is .Some(now) {
         return .Some(std.json.Value.from_i64(now))
     }
     if op == "providers.aws.sign_req" || op.starts_with("crypto.") || op.starts_with("io.jwt.") {
-        let result = crypto_call(op, args, state.options.now_ns, mut state.remaining) catch {
-            Error.Evaluation { code, message, module_index, line } => {
-                if !strict { return .None }
-                fail .Evaluation { code, message, module_index, line }
-            },
-            error => fail error,
-        }
-        return .Some(result)
+        return .Some(crypto_call(op, args, state.options.now_ns, mut state.remaining)?)
     }
     if op.starts_with("graphql.") { return graphql(op, args, strict, mut state.remaining)? }
     if op == "units.parse" || op == "units.parse_bytes" { return quantity(args[0], op, strict)? }
@@ -183,11 +186,11 @@ priv fn diagnose(op: str, args: Vec<std.json.Value>, mut remaining: u64) fails {
                 }
             }
         },
-        "time.add_date" | "time.date" | "time.clock" | "time.weekday" | "time.diff" => {
+        "time.format" | "time.add_date" | "time.date" | "time.clock" | "time.weekday" | "time.diff" => {
             if args[0].is_number() && whole_i64(args[0]).is_none() { fail bad_call(op, "timestamp too big") }
             if op == "time.add_date" {
                 for i in 1..4 { integer_operand(op, args, i)? }
-                if time_operand(args[0])?.is_some() { fail bad_call(op, "time outside of valid range") }
+                if time_operand(args[0]).is_some() { fail bad_call(op, "time outside of valid range") }
             }
             fail type_error(op, "invalid timestamp")
         },

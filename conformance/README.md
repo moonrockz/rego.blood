@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 586 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 809 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -16,7 +16,7 @@ neither OPA nor Python.
   limits, URIs and label sets. The suite also compares mixed-family CIDR
   merging and 28 regex patterns applied to 11 texts each, checking captures,
   splitting and replacement. It checks UUID parsing, glob escaping, virtual
-  documents, nested reference heads, merged package data and 22 invalid operations in both default and strict modes.
+  documents, nested reference heads, merged package data and 32 invalid operations in both default and strict modes.
   The [GraphQL gateway](../examples/graphql.rego) checks read-only requests,
   including documents with mixed operations. The suite compares complete
   query and schema trees, validation from text and parsed objects, fragment
@@ -37,6 +37,11 @@ neither OPA nor Python.
   mixed arrays and sets, computed object keys, nested subsets, function
   arguments, scoped overrides and set traversal. JSON Patch checks include
   all six operations, escaped pointers, array paths and set members.
+  Calendar checks exercise named layouts, signed timestamp boundaries,
+  non-hour offsets, leap days and calendar arithmetic across clock changes.
+  Glob checks cover escapes, Unicode and repetition, including 100 decisions
+  with 50 reproducible pattern pairs each. JSON
+  Schema checks compare nested diagnostics as well as validation results.
   The strict checks compare the full error code, source line and message.
 - [upstream.py](upstream.py) checks the original modules and expected results
   from the [OPA v1.23.0 corpus](https://github.com/open-policy-agent/opa/tree/7c0ba9de299900febb624e46c8255fdf97847b12/v1/test/cases/testdata/v1).
@@ -46,9 +51,9 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,454 | 2,196 decisions and 258 expected errors matched. |
+| Pass | 2,477 | 2,216 decisions and 261 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 84 | 74 decision cases and 10 error cases stopped at an unsupported operation or other rejection. |
+| Rejected | 61 | 54 decision cases and 7 error cases stopped at an unsupported operation or other rejection. |
 | Outside the adapter | 0 | CI fails if any case is skipped. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 

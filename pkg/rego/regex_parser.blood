@@ -1,5 +1,6 @@
 namespace rego
 
+@derive(std.Eq)
 priv struct ReRange { low: str, high: str }
 priv struct ReClass {
     ranges: Vec<ReRange> = []

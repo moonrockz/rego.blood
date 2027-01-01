@@ -15,17 +15,17 @@ priv fn builtin_arity(name: str) -> Option<u64> {
         "glob.quote_meta" | "uuid.parse" | "uri.is_valid" | "uri.parse" => .Some(1),
         "walk" | "union" | "intersection" => .Some(1),
         "regex.is_valid" => .Some(1),
-        "regex.match" | "regex.split" => .Some(2),
+        "regex.match" | "regex.split" | "regex.globs_match" => .Some(2),
         "regex.find_n" | "regex.find_all_string_submatch_n" | "regex.replace" => .Some(3),
         "regex.template_match" => .Some(4),
         "ceil" | "round" | "floor" | "bits.negate" => .Some(1),
         "bits.and" | "bits.or" | "bits.xor" | "bits.lsh" | "bits.rsh" => .Some(2),
         "to_number" => .Some(1),
         "graph.reachable" | "graph.reachable_paths" => .Some(2),
-        "json.is_valid" | "json.unmarshal" | "json.marshal" => .Some(1),
-        "json.filter" | "json.remove" | "json.patch" | "json.marshal_with_options" => .Some(2),
+        "json.verify_schema" | "json.is_valid" | "json.unmarshal" | "json.marshal" => .Some(1),
+        "json.match_schema" | "json.filter" | "json.remove" | "json.patch" | "json.marshal_with_options" => .Some(2),
         "time.now_ns" | "opa.runtime" => .Some(0),
-        "time.date" | "time.clock" | "time.weekday" | "time.parse_duration_ns" | "time.parse_rfc3339_ns" => .Some(1),
+        "time.format" | "time.date" | "time.clock" | "time.weekday" | "time.parse_duration_ns" | "time.parse_rfc3339_ns" => .Some(1),
         "time.diff" | "time.parse_ns" => .Some(2),
         "time.add_date" => .Some(4),
         "http.send" => .Some(1),
@@ -55,10 +55,12 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
     if op == "opa.runtime" { return .Some(.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }) }
     // The evaluator has no clock or network capability.
     if op == "time.now_ns" || op == "http.send" { fail .UnmockedBuiltin(op.clone()) }
-    if op.starts_with("time.") { return time_op(op, args)? }
+    if op.starts_with("time.") { return time_op(op, args, mut remaining)? }
+    if op == "regex.globs_match" { return .Some(globs_match(args, mut remaining)?) }
     if op.starts_with("regex.") { return regex_op(op, args, mut remaining)? }
     if op == "#entry" { return .Some(array(args.clone())) }
     if op == "set" { return .Some(unique(args, mut remaining)?) }
+    if op == "json.match_schema" || op == "json.verify_schema" { return .Some(schema_builtin(op, args, mut remaining)?) }
     if op.starts_with("json.") && op != "json.pointer_escape" { return json_op(op, args, mut remaining)? }
     if op.starts_with("net.cidr_") { return cidr(op, args, mut remaining)? }
     let a = args[0]

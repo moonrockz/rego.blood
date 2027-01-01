@@ -1,0 +1,111 @@
+namespace rego
+
+// OPA exposes these names, plus Go reference-time layouts.
+priv fn time_layout(name: str) -> str {
+    match name {
+        "ANSIC" => "Mon Jan _2 15:04:05 2006",
+        "UnixDate" => "Mon Jan _2 15:04:05 MST 2006",
+        "RubyDate" => "Mon Jan 02 15:04:05 -0700 2006",
+        "RFC822" => "02 Jan 06 15:04 MST",
+        "RFC822Z" => "02 Jan 06 15:04 -0700",
+        "RFC850" => "Monday, 02-Jan-06 15:04:05 MST",
+        "RFC1123" => "Mon, 02 Jan 2006 15:04:05 MST",
+        "RFC1123Z" => "Mon, 02 Jan 2006 15:04:05 -0700",
+        "RFC3339" => "2006-01-02T15:04:05Z07:00",
+        "RFC3339Nano" => "2006-01-02T15:04:05.999999999Z07:00",
+        _ => name.clone(),
+    }
+}
+
+priv fn time_tokens(layout: str, mut remaining: u64) -> Vec<str> fails { Error } {
+    if layout.len() > 4096 { fail .Limit }
+    let tokens: Vec<str> = []
+    let pos = 0u64
+    while pos < layout.len() {
+        spend(mut remaining)?
+        let start = pos
+        let c = layout.byte(pos)
+        if (c == '.' || c == ',') && pos + 1 < layout.len() && (layout.byte(pos + 1) == '0' || layout.byte(pos + 1) == '9') {
+            pos += 1
+            while pos < layout.len() && layout.byte(pos) == layout.byte(start + 1) { pos += 1 }
+            if pos - start > 10 { fail .UnsupportedTimeLayout(layout.clone()) }
+        } else {
+            for token in ["January", "Monday", "2006", "Jan", "Mon", "MST", "002", "__2", "_2",
+                          "01", "02", "03", "04", "05", "06", "15", "PM", "pm",
+                          "-07:00:00", "Z07:00:00", "-070000", "Z070000", "-07:00", "Z07:00",
+                          "-0700", "Z0700", "-07", "Z07", "1", "2", "3", "4", "5"] {
+                if layout[pos..].starts_with(token) {
+                    if (token == "Mon" || token == "Jan") && pos + 3 < layout.len() &&
+                        layout.byte(pos + 3) >= 'a' && layout.byte(pos + 3) <= 'z' { continue }
+                    pos += token.len()
+                    break
+                }
+            }
+            // Only an explicit ASCII fraction can produce a multi-byte
+            // token beginning with punctuation. Combining marks are literals.
+            if start == pos { pos += std.text.scalar_len(c) }
+        }
+        tokens.push(layout[start..pos].clone())
+    }
+    tokens
+}
+
+priv fn time_digits(value: i64, width: u64) -> str {
+    let text = "$value"
+    if text.len() >= width { return text }
+    "${zeros(width - text.len())}$text"
+}
+
+priv fn offset_text(token: str, seconds: i64) -> str {
+    if token.starts_with("Z") && seconds == 0 { return "Z" }
+    let amount = if seconds < 0 { -seconds } else { seconds }
+    let sign = if seconds < 0 { "-" } else { "+" }
+    let sep = if token.contains(":") { ":" } else { "" }
+    let text = "$sign${time_digits(amount / 3600, 2)}"
+    if token.len() >= 5 { text.push("$sep${time_digits(amount / 60 % 60, 2)}") }
+    if token.len() >= 7 { text.push("$sep${time_digits(amount % 60, 2)}") }
+    text
+}
+
+priv fn format_time(dt: std.time.DateTime, offset: ZoneOffset, layout: str, mut remaining: u64) -> str fails { Error } {
+    let pattern = time_layout(if layout.is_empty() { "RFC3339Nano" } else { layout })
+    let date = dt.date
+    let tm = dt.time
+    let first = std.time.date(date.year, 1, 1) ?? fail .Format
+    let ordinal = std.time.days_from_civil(date) - std.time.days_from_civil(first) + 1
+    let clock = (tm.hour.to_i64() + 11) % 12 + 1
+    let text = ""
+    for part in time_tokens(pattern, mut remaining)? {
+        let field = match part {
+            "2006" => "${date.year}",
+            "06" => time_digits(date.year.to_i64() % 100, 2),
+            "January" => std.time.month_long(date.month),
+            "Jan" => std.time.month_short(date.month),
+            "Mon" => std.time.weekday_short(std.time.weekday(date)),
+            "Monday" => std.time.weekday_long(std.time.weekday(date)),
+            "01" | "1" => time_digits(date.month.to_i64(), part.len()),
+            "02" | "2" => time_digits(date.day.to_i64(), part.len()),
+            "_2" => if date.day < 10 { " ${date.day.to_i64()}" } else { "${date.day.to_i64()}" },
+            "002" => time_digits(ordinal, 3),
+            "__2" => if ordinal < 10 { "  $ordinal" } else if ordinal < 100 { " $ordinal" } else { "$ordinal" },
+            "15" => time_digits(tm.hour.to_i64(), 2),
+            "03" | "3" => time_digits(clock, part.len()),
+            "04" | "4" => time_digits(tm.minute.to_i64(), part.len()),
+            "05" | "5" => time_digits(tm.second.to_i64(), part.len()),
+            "PM" => if tm.hour < 12 { "AM" } else { "PM" },
+            "pm" => if tm.hour < 12 { "am" } else { "pm" },
+            "MST" => "${offset.label}",
+            _ => {
+                if part.starts_with("-07") || part.starts_with("Z07") { offset_text(part, offset.seconds) }
+                else if part.len() > 1 && (part.starts_with(".") || part.starts_with(",")) {
+                    let digits = time_digits(tm.nano.to_i64(), 9)
+                    let end = part.len() - 1
+                    if part.byte(1) == '9' { while end > 0 && digits.byte(end - 1) == '0' { end -= 1 } }
+                    if end == 0 { "" } else { "${part[0..1]}${digits[..end]}" }
+                } else { part.clone() }
+            },
+        }
+        text.push(field)
+    }
+    text
+}

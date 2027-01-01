@@ -11,6 +11,7 @@ pub enum Error {
     Format
     UnsupportedNumber(str)
     UnsupportedRegex
+    UnsupportedSchema(str)
     UnsupportedJwt(str)
     UnmockedBuiltin(str)
     UnsupportedTimeZone(str)

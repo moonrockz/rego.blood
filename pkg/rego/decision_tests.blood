@@ -112,7 +112,7 @@ test "nanosecond arithmetic preserves offset instants, month rollover and signed
     assert (query(policy, "data.p.duration", string("-1h30.5m"))? ?? .Null).encode() == "-5430000000000"
     assert (query(policy, "data.p.duration", string("-9223372036854775808ns"))? ?? .Null).encode() == "-9223372036854775808"
     assert query(policy, "data.p.duration", string("9223372036854775808ns"))?.is_none()
-    assert (try query(policy, "data.p.zone", .Null)) is .Err(.UnsupportedTimeZone(_))
+    assert (query(policy, "data.p.zone", .Null)? ?? .Null).encode() == "[1969,12,31]"
 }
 
 test "graph traversals stop cycles per path and distinguish missing neighbors from leaves" {
@@ -124,4 +124,75 @@ test "graph traversals stop cycles per path and distinguish missing neighbors fr
     assert (query(policy, "data.p.nodes", .Null)? ?? .Null).encode() == r#"["a","b","c"]"#
     assert (query(policy, "data.p.paths", .Null)? ?? .Null).encode() == r#"[["a","b"],["a","c","b"]]"#
     assert (try evaluate(policy, "data.p.paths", .Null, std.json.Value.parse("{}")?, 10)) is .Err(.Limit)
+}
+
+test "calendar fields follow IANA transitions and calendar shifts preserve local time" {
+    let policy = compile(r#"package p
+        zone := "America/New_York"
+        stamp := time.format([input, zone, "2006-01-02 15:04:05.999999999 MST -0700"])
+        next := time.add_date([1615654800000000000, zone], 0, 0, 1)
+        diff := time.diff([1615654800000000000, zone], next)
+        unknown := time.date([0, "Mars/Base"])
+    "#)?
+    let before = std.json.Value.from_i64(1615705199999999999)
+    let after = std.json.Value.from_i64(1615705200000000000)
+    assert (query(policy, "data.p.stamp", before)? ?? .Null).as_str() == .Some("2021-03-14 01:59:59.999999999 EST -0500")
+    assert (query(policy, "data.p.stamp", after)? ?? .Null).as_str() == .Some("2021-03-14 03:00:00 EDT -0400")
+    assert (query(policy, "data.p.next", .Null)? ?? .Null).encode() == "1615737600000000000"
+    assert (query(policy, "data.p.diff", .Null)? ?? .Null).encode() == "[0,0,1,0,0,0]"
+    assert (try query(policy, "data.p.unknown", .Null)) is .Err(.UnsupportedTimeZone(_))
+    assert (try evaluate(policy, "data.p.stamp", before, std.json.Value.parse("{}")?, 12)) is .Err(.Limit)
+}
+
+test "layouts parse offsets, ordinal dates and signed nanosecond boundaries" {
+    let policy = compile(r#"package p
+        first := time.parse_ns("RFC822Z", "01 Jan 70 05:30 +0530")
+        day := time.format([time.parse_ns("2006-002", input), "UTC", "2006-01-02"])
+        back := time.parse_ns("RFC3339Nano", time.format([input, "Asia/Kathmandu"]))
+        fixed := time.parse_ns("2006-01-02 15:04:05.000", input)
+    "#)?
+    assert (query(policy, "data.p.first", .Null)? ?? .Null).encode() == "0"
+    assert (query(policy, "data.p.day", string("2024-060"))? ?? .Null).as_str() == .Some("2024-02-29")
+    assert query(policy, "data.p.day", string("2023-366"))?.is_none()
+    assert query(policy, "data.p.fixed", string("1970-00-01 00:00:00.123"))?.is_none()
+    assert query(policy, "data.p.fixed", string("1970-01-01 00:00:00.12"))?.is_none()
+    assert query(policy, "data.p.fixed", string("1970-01-01 00:00:00.é"))?.is_none()
+    for s in ["-1", "0", "9223372036854775807"] {
+        assert (query(policy, "data.p.back", std.json.Value.parse(s)?)? ?? .Null).encode() == s
+    }
+}
+
+test "regular glob intersection uses Unicode sets, ordered repetition and bounded work" {
+    let policy = compile(r#"package p
+        overlap := regex.globs_match(input, "[é-ê]+")
+        flags := regex.globs_match("b+[é-ê]ba*", "b+[é-ê]a*b[é-ê]*.a")
+        literal := regex.globs_match("foo\\[1\\]", "[a-z]+\\[[0-9]+\\]")
+    "#)?
+    assert query(policy, "data.p.flags", .Null)? == .Some(boolean(true))
+    assert query(policy, "data.p.literal", .Null)? == .Some(boolean(true))
+    assert query(policy, "data.p.overlap", string("ê"))? == .Some(boolean(true))
+    assert query(policy, "data.p.overlap", string("[a-z]*"))? == .Some(boolean(false))
+    assert query(policy, "data.p.overlap", string("x]"))?.is_none()
+    assert (try evaluate(policy, "data.p.overlap", string("éééééééééééééééé"), std.json.Value.parse("{}")?, 12)) is .Err(.Limit)
+}
+
+test "JSON schema checks absent branches and returns nested field diagnostics" {
+    let policy = compile(r#"package p
+        schema := {"properties":{"jobs":{"items":{"type":"object","required":["id"],
+            "properties":{"id":{"type":"integer","minimum":1}}}}},"additionalProperties":false}
+        checked := json.match_schema(input, schema)
+        verify := json.verify_schema(input)
+        invalid := json.match_schema({}, {"properties":{"absent":{"type":"bad"}}})
+    "#)?
+    let doc = std.json.Value.parse(r#"{"jobs":[{"id":1},{"id":0}]}"#)?
+    let result = query(policy, "data.p.checked", doc)? ?? .Null
+    assert (result.at(0) ?? .Null).as_bool() == .Some(false)
+    let issue = (result.at(1) ?? .Null).at(0) ?? .Null
+    assert string_field(issue, "field") == "jobs.1.id"
+    assert string_field(issue, "type") == "number_gte"
+    assert (query(policy, "data.p.checked", string(r#"{"jobs":[{"id":2}]}"#))? ?? .Null).encode() == "[true,[]]"
+    assert query(policy, "data.p.invalid", .Null)?.is_none()
+    let remote = std.json.Value.parse(r#"{"$ref":"https://example.org/schema"}"#)?
+    assert (try query(policy, "data.p.verify", remote)) is .Err(.UnsupportedSchema(_))
+    assert (try evaluate(policy, "data.p.checked", doc, std.json.Value.parse("{}")?, 12)) is .Err(.Limit)
 }

@@ -3,6 +3,7 @@
 import base64
 import json
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,12 @@ def compare(binary, policy, query, path, data=None, *, partial=False, modules=()
 
     if canonical(expected, partial) != canonical(actual, partial):
         raise AssertionError(f"{query} for {path.read_text()}: OPA {expected!r}, Blood {actual!r}")
+
+
+def glob_pattern(rng):
+    atoms = ["a", "b", ".", r"\.", "[a-z]", "[a-c]", "[é-ê]", "é", "[ab]", "a", "b"]
+    return "".join(rng.choice(atoms) + rng.choice(["*", "+", "", "", ""])
+                   for _ in range(rng.randrange(8)))
 
 
 def main(binary, root):
@@ -466,10 +473,117 @@ def main(binary, root):
         compare(binary, policy, "data.changes.types", path)
         count += 1
 
+    policy.write_text("""package calendar
+        when := input.when
+        fields := [time.format([when[0], when[1], input.layout]), time.date(when), time.clock(when), time.weekday(when)]
+        shift := time.add_date(when, 0, 0, 1)
+        delta := time.diff(when, [shift, "Asia/Tokyo"])
+        parsed := time.parse_ns(input.layout, input.text)
+    """)
+    layouts = ["2006.\u0301\u0301\u0301\u0301\u0301", "ANSIC", "UnixDate", "RubyDate", "RFC822", "RFC822Z", "RFC850",
+               "RFC1123", "RFC1123Z", "RFC3339", "RFC3339Nano",
+               "Monday, January 2 (002) 2006 3:04:05.000 pm MST -07:00:00"]
+    for layout in layouts:
+        path.write_text(json.dumps(dict(when=[1709212020123400000, "Asia/Kathmandu"], layout=layout)))
+        compare(binary, policy, "data.calendar.fields", path)
+        count += 1
+    for ns, zone in [
+        (-1, "America/St_Johns"), (0, "Pacific/Auckland"),
+        (1615705199999999999, "America/New_York"), (1615705200000000000, "America/New_York"),
+        (1636264799999999999, "America/New_York"), (1636264800000000000, "America/New_York"),
+        (1615620600000000000, "America/New_York"), (1636176600000000000, "America/New_York"),
+        (1325152800000000000, "Pacific/Apia"), (2222222222222222222, "Australia/Lord_Howe"),
+    ]:
+        path.write_text(json.dumps(dict(when=[ns, zone], layout="")))
+        for rule in ("fields", "shift", "delta"):
+            compare(binary, policy, f"data.calendar.{rule}", path)
+            count += 1
+    for layout, text in [
+        ("2006-01-02", "2024-02-29"), ("2006-01-02", "2024-00-01"),
+        ("2006-01-02", "2023-02-29"), ("2006-002", "2024-060"),
+        ("ANSIC", "Thu Jan  1 00:00:00 1970"), ("RFC822Z", "01 Jan 70 05:30 +0530"),
+        ("RFC1123", "Thu, 01 Jan 1970 00:00:00 UTC"), ("2006 Jan 2 3:04pm", "1970 jan 1 12:00am"),
+        ("RFC3339", "1969-12-31T23:59:59.999999999Z"), ("RFC3339Nano", "1970-01-01T00:00:00,0123Z"),
+        ("2006-01-02 15:04:05.000", "1970-01-01 00:00:00.10"),
+        ("2006-01-02 15:04:05.000", "1970-01-01 00:00:00.123"),
+        ("RFC3339Nano", "1677-09-21T00:12:43.145224192Z"),
+        ("RFC3339Nano", "2262-04-11T23:47:16.854775807Z"),
+    ]:
+        path.write_text(json.dumps(dict(layout=layout, text=text)))
+        compare(binary, policy, "data.calendar.parsed", path)
+        count += 1
+
+    policy.write_text("""package patterns
+        overlap := regex.globs_match(input[0], input[1])
+    """)
+    for pair in [
+        ("a*", "b*"), ("a+", "a*"), ("", ""), ("", "a*"), ("a?", "a"), ("a?", "a?"),
+        (r"\.", "."), (r"\d", "1"), ("[é-ê]", "ê"), (r"[a-z]+\[[0-9]+\]", r"foo\[42\]"),
+        ("a.*z", "a[0-9]+z"), ("[a-z]+", "[0-9]*"), ("[ab]+b*c", "a.*c"),
+        ("b+[é-ê]ba*", "b+[é-ê]a*b[é-ê]*.a"), ("a*a+", "a"), ("[ba]+[a-b]+", "a"),
+    ]:
+        path.write_text(json.dumps(pair))
+        compare(binary, policy, "data.patterns.overlap", path)
+        count += 1
+
+    # Compare the entire vector so false entries and their order matter.
+    # Keep batches small enough for the normal evaluation budget.
+    policy.write_text("""package patterns
+        results := [v | some pair in input; v := regex.globs_match(pair[0], pair[1])]
+    """)
+    rng = random.Random(1532)
+    for _ in range(100):
+        pairs = [[glob_pattern(rng), glob_pattern(rng)] for _ in range(50)]
+        path.write_text(json.dumps(pairs))
+        compare(binary, policy, "data.patterns.results", path)
+        count += 1
+
+    policy.write_text("""package schemas
+        valid := json.verify_schema(input.schema)
+        checked := json.match_schema(input.doc, input.schema)
+    """)
+    for schema in [
+        {}, '{"type":"boolean"}', "false", "invalid", {"type": "unknown"},
+        {"type": ["integer", "null"]}, {"type": ["string", "string"]},
+        {"properties": {"x": {"type": "invalid"}}}, {"required": ["x", "x"]},
+        {"items": {"minLength": -1}}, {"minLength": 1.5}, {"pattern": "["},
+        {"properties": []}, {"uniqueItems": 1}, {"enum": [1, 1]}, {"enum": "x"},
+    ]:
+        path.write_text(json.dumps(dict(schema=schema)))
+        compare(binary, policy, "data.schemas.valid", path)
+        count += 1
+    for document, schema in [
+        ({}, {"required": ["id"]}), ({"id": None}, {"required": ["id"]}),
+        ('{"team":"ops"}', '{"properties":{"team":{"enum":["ops","qa"]}}}'),
+        ({"a": 2}, {"properties": {"a": {"enum": [1, 3], "const": 4}}}),
+        ({"a": [{}]}, {"properties": {"a": {"items": {"required": ["name"]}}}}),
+        ({"a": 1}, {"additionalProperties": False}),
+        ({"a": False}, {"additionalProperties": {"type": "number"}}),
+        ({"a": "x"}, {"properties": {"a": False}}),
+        ({"a": None}, {"properties": {"a": {"type": ["string", "null"]}}}),
+        ({"a": []}, {"properties": {"a": {"type": ["string", "null"]}}}),
+        ({"a": 1}, {"minProperties": 2}), ({"a": 1}, {"maxProperties": 0}),
+        ("null", "false"), ("null", "true"), ("true", {"type": "null"}),
+        ("[1,1,1]", {"uniqueItems": True, "minItems": 4}),
+        ([1, "x"], {"items": {"type": "integer"}, "maxItems": 1}),
+        ('"éä"', {"minLength": 3, "pattern": "^a"}), ('"éä"', {"maxLength": 2}),
+        ("4.5", {"minimum": 5}), ("4", {"type": "number", "exclusiveMaximum": 4}),
+        ("4.0", {"type": "integer"}), ("4.5", {"type": "integer"}),
+        ("4", {"exclusiveMinimum": 4}), ("5", {"maximum": 3}),
+    ]:
+        path.write_text(json.dumps(dict(doc=document, schema=schema)))
+        compare(binary, policy, "data.schemas.checked", path)
+        count += 1
+
     # Each of these is undefined in default mode. Strict mode must identify
     # the same failure at the same source line in both evaluators.
     sign = "providers.aws.sign_req(input.request, input.config, 0)"
-    errors = ((sign, dict(request={}, config=config)),
+    errors = tuple(('regex.globs_match(input, "a")', value)
+                   for value in (1, "é]", "[a", "a**", "[z-a]", "[a-]", "a\\")) + (
+              ('json.match_schema({}, input)', {"type": "unknown"}),
+              ('json.match_schema({}, input)', "not JSON"),
+              ('json.match_schema(input, {})', "not JSON"),
+              (sign, dict(request={}, config=config)),
               (sign, dict(request={"method": "GET", "url": "https://example.org"}, config={})),
               ("io.jwt.decode(input)", "bad"), ("io.jwt.decode(input)", "e30.e30"),
               ("io.jwt.decode_verify(input, {})", "e30.e30."),

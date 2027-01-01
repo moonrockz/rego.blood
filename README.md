@@ -219,15 +219,15 @@ unsupported calls still return undefined or a library-specific error.
 | Collections | `count`, `sort`, `min`, `max`, `object.get` with a key or path, `array.concat`, `array.slice`, `array.reverse`, `array.flatten` |
 | Objects | `object.keys`, `object.union`, `object.union_n`, `object.filter`, `object.remove`, `object.subset` |
 | Networks | `net.cidr_is_valid`, `net.cidr_contains`, `net.cidr_intersects`, `net.cidr_contains_matches`, `net.cidr_merge` and `net.cidr_expand` for IPv4 and IPv6 |
-| JSON | `json.filter`, `json.remove`, `json.patch`, `json.is_valid`, `json.marshal`, `json.marshal_with_options`, `json.unmarshal` |
+| JSON | `json.match_schema`, `json.verify_schema`, `json.filter`, `json.remove`, `json.patch`, `json.is_valid`, `json.marshal`, `json.marshal_with_options`, `json.unmarshal` |
 | GraphQL | `graphql.parse_query`, `graphql.parse_schema`, `graphql.parse`, `graphql.is_valid`, `graphql.schema_is_valid` and `graphql.parse_and_verify` |
 | Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
 | AWS | `providers.aws.sign_req(request, config, time_ns)` for offline Signature Version 4 request signing |
 | RSA verification | `io.jwt.verify_rs256`, `io.jwt.verify_rs384`, `io.jwt.verify_rs512`, `io.jwt.verify_ps256`, `io.jwt.verify_ps384`, `io.jwt.verify_ps512` |
 | Tokens | `io.jwt.decode`, `io.jwt.decode_verify`, `io.jwt.verify_hs256`, `io.jwt.verify_hs384`, `io.jwt.verify_hs512`, `io.jwt.verify_eddsa`, `io.jwt.encode_sign`, `io.jwt.encode_sign_raw` |
 | Digests | `crypto.md5`, `crypto.sha1`, `crypto.sha256`, `crypto.hmac.md5`, `crypto.hmac.sha1`, `crypto.hmac.sha256`, `crypto.hmac.sha512`, `crypto.hmac.equal` |
-| Time | `time.now_ns`, `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns` and RFC 3339 layouts for `time.parse_ns` |
-| Regular expressions | `regex.match`, `regex.is_valid`, `regex.find_n`, `regex.find_all_string_submatch_n`, `regex.split`, `regex.replace`, `regex.template_match` |
+| Time | `time.now_ns`, `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns`, `time.parse_ns` and `time.format` |
+| Regular expressions | `regex.globs_match`, `regex.match`, `regex.is_valid`, `regex.find_n`, `regex.find_all_string_submatch_n`, `regex.split`, `regex.replace`, `regex.template_match` |
 | Identifiers | `uuid.parse` for canonical, compact, wrapped and URN input. Versions 1 and 2 expose time, node and clock details |
 | URIs | `uri.parse` and `uri.is_valid` for absolute and relative references |
 | Matching | `glob.quote_meta`, `glob.match` with delimiters, wildcards, alternatives and character classes, `semver.is_valid`, `semver.compare` |
@@ -284,6 +284,17 @@ An invalid operation makes the call undefined by default. Strict mode
 reports an error. See the [known differences](conformance/#known-json-patch-differences)
 for root removal and testing after an array deletion.
 
+`json.verify_schema(schema)` returns `[true, null]` or `[false, message]`.
+`json.match_schema(document, schema)` returns `[valid, errors]`. Each issue
+contains `field`, `type`, `desc` and `error`. Pass objects or JSON text.
+The offline subset supports types, properties, required fields,
+additional properties, homogeneous array items, uniqueness, numeric
+and size bounds, patterns, enums and constants. It checks up to 48
+levels of nested schemas. Other keywords, including `$ref`, `format`
+and schema combinators, raise `UnsupportedSchema`. No external schemas
+are fetched. Code that matches every `rego.Error` variant must handle
+this new case.
+
 Numeric comparisons and arithmetic use exact decimal digits and Blood big
 integers. For example, `0.1 + 0.2 == 0.3` succeeds. A value supports up to
 4,096 significant digits and a normalized decimal exponent from −32,768 to
@@ -307,6 +318,9 @@ The matcher charges the evaluation budget. Patterns are limited to 4,096
 bytes and 32 captures. Named groups, Unicode properties and POSIX classes
 remain unsupported. Some unsupported syntax raises `UnsupportedRegex` and
 invalid patterns generally yield undefined, or false for `regex.is_valid`.
+`regex.globs_match(a, b)` checks overlap between two restricted patterns.
+Use a dot for any scalar, bracketed sets and ranges, backslash escapes,
+and postfix `*` or `+`. A question mark is literal.
 
 `io.jwt.decode` reads unverified data. The `verify_*` functions check signatures
 only. For claim checks use `io.jwt.decode_verify` and require a true first
@@ -336,7 +350,24 @@ and `disable_payload_signing`. The result contains the signed headers.
 `raw_body` takes precedence over `body`. The evaluator sends no request and
 reads no credentials from the host. Use disposable test values only.
 
-Calendar operations use UTC. The library reads `time.now_ns()` from
+Calendar operations take Unix nanoseconds in UTC or `[ns, zone]`. For
+example, `time.format([0, "America/New_York", "RFC3339"])` yields
+`"1969-12-31T19:00:00-05:00"`. The default layout is `RFC3339Nano`.
+`time.parse_ns` and `time.format` recognize OPA's ten named formats
+and common Go reference-time layouts. Prefer numeric offsets when parsing
+because abbreviations alone do not identify a zone. Calendar shifts use
+local civil time across daylight-saving changes. `time.diff` uses the
+first operand's zone.
+
+The [zone generator](tools/generate_zones.py) embeds 598 names and aliases
+from public-domain IANA tzdata 2026f. Native and WebAssembly builds use the
+same data without filesystem access. The host-specific `Local` zone is
+unavailable. Regenerate with `python3 tools/generate_zones.py /path/to/tzdata.zi`
+using the pinned `posix_only` input and `zic`. Cross-check all names with
+`python3 tools/check_zones.py /path/to/eval /path/to/tzdata.zi`. Timezone histories and future
+rules can differ from OPA builds using another tzdata release.
+
+The library reads `time.now_ns()` from
 `Options.now_ns` unless a scoped `with` replaces the call. JWT validation
 uses the explicit `time` constraint or the same host timestamp for `exp`
 and `nbf`. These claims are in seconds, both time sources in nanoseconds.
@@ -376,8 +407,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,454 of 2,538 cases in OPA 1.23.0, including 2,196 decision cases and
-258 expected errors. The evaluator rejects the other 84 cases. The runner skips none.
+2,477 of 2,538 cases in OPA 1.23.0, including 2,216 decision cases and
+261 expected errors. The evaluator rejects the other 61 cases. The runner skips none.
 
 ## Website
 

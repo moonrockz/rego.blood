@@ -1,0 +1,156 @@
+namespace rego
+
+priv fn time_number(text: str, mut pos: u64, low: u64, high: u64) -> Option<i64> {
+    let start = pos
+    let value = 0i64
+    while pos < text.len() && pos - start < high && std.text.is_ascii_digit(text.byte(pos)) {
+        value = value * 10 + text.byte(pos).to_i64() - 48
+        pos += 1
+    }
+    if pos - start < low { return .None }
+    .Some(value)
+}
+
+priv fn parse_offset(text: str, mut pos: u64, token: str) -> Option<i64> {
+    if pos == text.len() { return .None }
+    let sign = text.byte(pos)
+    pos += 1
+    if token.starts_with("Z") && sign == 'Z' { return .Some(0) }
+    if sign != '+' && sign != '-' { return .None }
+    let result = 0i64
+    for i in 0..3 {
+        let sep = token.contains(":")
+        if i > 0 && sep {
+            if pos >= text.len() || text.byte(pos) != ':' { return .None }
+            pos += 1
+        }
+        let value = time_number(text, mut pos, 2, 2) ?? return .None
+        if (i == 0 && value > 24) || value > 60 { return .None }
+        result += value * (if i == 0 { 3600 } else if i == 1 { 60 } else { 1 })
+        if token.len() == 3 || (i == 1 && token.len() <= 6) { break }
+    }
+    .Some(if sign == '-' { -result } else { result })
+}
+
+priv fn parse_fraction(text: str, mut pos: u64, fixed: u64) -> Option<i64> {
+    if pos >= text.len() || (text.byte(pos) != '.' && text.byte(pos) != ',') {
+        return if fixed == 0 { .Some(0) } else { .None }
+    }
+    pos += 1
+    let start = pos
+    let width = if fixed == 0 { 9u64 } else { fixed }
+    let value = time_number(text, mut pos, if fixed == 0 { 1 } else { fixed }, width) ?? return .None
+    for _ in (pos - start)..9 { value *= 10 }
+    if fixed == 0 { while pos < text.len() && std.text.is_ascii_digit(text.byte(pos)) { pos += 1 } }
+    .Some(value)
+}
+
+priv fn time_word(text: str, mut pos: u64, long: bool, month: bool) -> Option<i64> {
+    let names: Vec<str> = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+    if !month { names = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"] }
+    for i in 0..names.len() {
+        let n = if long { names[i].len() } else { 3u64 }
+        if pos + n <= text.len() && text.is_char_boundary(pos + n) &&
+            std.text.lower(text[pos..pos + n]) == std.text.lower(names[i][..n]) {
+            pos += n
+            return .Some(i.to_i64() + 1)
+        }
+    }
+    .None
+}
+
+priv fn parse_instant(layout: str, text: str, mut remaining: u64) -> Option<i64> fails { Error } {
+    charge_bytes(text.len(), mut remaining)?
+    let parts = time_tokens(time_layout(layout), mut remaining)?
+    let pos = 0u64
+    let year = 0i64
+    let month = 0i64
+    let day = 0i64
+    let ordinal = 0i64
+    let hour = 0i64
+    let minute = 0i64
+    let second = 0i64
+    let nano = 0i64
+    let offset = 0i64
+    let period = ""
+    for i in 0..parts.len() {
+        let token = parts[i]
+        match token {
+            "2006" => year = time_number(text, mut pos, 4, 4) ?? return .None,
+            "06" => {
+                let n = time_number(text, mut pos, 2, 2) ?? return .None
+                year = n + (if n < 69 { 2000 } else { 1900 })
+            },
+            "Jan" | "January" => month = time_word(text, mut pos, token.len() > 3, true) ?? return .None,
+            "Mon" | "Monday" => { let _ = time_word(text, mut pos, token.len() > 3, false) ?? return .None },
+            "01" | "1" => {
+                month = time_number(text, mut pos, token.len(), 2) ?? return .None
+                if month == 0 || month > 12 { return .None }
+            },
+            "_2" | "02" | "2" => {
+                if token == "_2" && pos < text.len() && text.byte(pos) == ' ' { pos += 1 }
+                day = time_number(text, mut pos, if token == "02" { 2 } else { 1 }, 2) ?? return .None
+                if day == 0 { return .None }
+            },
+            "__2" | "002" => {
+                if token == "__2" { for _ in 0..2 { if pos < text.len() && text.byte(pos) == ' ' { pos += 1 } } }
+                ordinal = time_number(text, mut pos, if token == "002" { 3 } else { 1 }, 3) ?? return .None
+                if ordinal == 0 { return .None }
+            },
+            "03" | "3" | "15" => {
+                hour = time_number(text, mut pos, if token == "03" { 2 } else { 1 }, 2) ?? return .None
+                if hour > 23 || (token != "15" && hour > 12) { return .None }
+            },
+            "04" | "4" => minute = time_number(text, mut pos, token.len(), 2) ?? return .None,
+            "05" | "5" => {
+                second = time_number(text, mut pos, token.len(), 2) ?? return .None
+                let next = parts.get_cloned(i + 1) ?? ""
+                if !next.starts_with(".") && !next.starts_with(",") && pos + 1 < text.len() && std.text.is_ascii_digit(text.byte(pos + 1)) {
+                    nano = parse_fraction(text, mut pos, 0) ?? return .None
+                }
+            },
+            "PM" | "pm" => {
+                if pos + 2 > text.len() || !text.is_char_boundary(pos + 2) { return .None }
+                let value = text[pos..pos + 2]
+                if (token == "PM" && value != "AM" && value != "PM") || (token == "pm" && value != "am" && value != "pm") { return .None }
+                period = std.text.upper(value)
+                pos += 2
+            },
+            "MST" => {
+                // Zone abbreviations have no unique geographic offset.
+                // Go's UTC parser treats unknown abbreviations as zero.
+                let start = pos
+                while pos < text.len() && text.byte(pos) >= 'A' && text.byte(pos) <= 'Z' { pos += 1 }
+                if pos - start < 3 || pos - start > 5 { return .None }
+            },
+            " " => {
+                if pos == text.len() || text.byte(pos) != ' ' { return .None }
+                while pos < text.len() && text.byte(pos) == ' ' { pos += 1 }
+            },
+            _ => {
+                if token.starts_with("-07") || token.starts_with("Z07") {
+                    offset = parse_offset(text, mut pos, token) ?? return .None
+                } else if token.len() > 1 && (token.starts_with(".") || token.starts_with(",")) {
+                    nano = parse_fraction(text, mut pos, if token.byte(1) == '0' { token.len() - 1 } else { 0 }) ?? return .None
+                } else {
+                    if !text[pos..].starts_with(token) { return .None }
+                    pos += token.len()
+                }
+            },
+        }
+    }
+    if pos != text.len() || year < 1677 || year > 2262 || minute >= 60 || second >= 60 { return .None }
+    if period == "PM" && hour < 12 { hour += 12 }
+    if period == "AM" && hour == 12 { hour = 0 }
+    let date = std.time.date(year.to_i32(), 1, 1) ?? return .None
+    if ordinal != 0 {
+        date = std.time.add_days_checked(date, ordinal - 1) ?? return .None
+        if date.year.to_i64() != year || (month != 0 && date.month.to_i64() != month) || (day != 0 && date.day.to_i64() != day) { return .None }
+    } else {
+        if month == 0 { month = 1 }
+        if day == 0 { day = 1 }
+        date = std.time.parse_date("$year-${time_digits(month, 2)}-${time_digits(day, 2)}") ?? return .None
+    }
+    let seconds = std.time.days_from_civil(date) * 86400 + hour * 3600 + minute * 60 + second - offset
+    timestamp_ns(seconds, nano)
+}

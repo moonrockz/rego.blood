@@ -54,41 +54,25 @@ priv fn duration_ns(s: str) -> Option<i64> {
     .Some(result)
 }
 
-priv fn time_operand(value: std.json.Value) -> Option<i64> fails { Error } {
-    if !value.is_array() { return whole_i64(value) }
-    if value.len() > 1 {
-        let zone = value.at(1) ?? return .None
-        let .Some(name) = zone.as_str() else { return .None }
-        if name != "" && name != "UTC" && name != "Etc/UTC" && name != "GMT" {
-            fail .UnsupportedTimeZone(name.clone())
-        }
-    }
-    if value.len() > 2 && !(value.at(2) ?? .Null).is_str() { return .None }
-    whole_i64((value.at(0) ?? .Null))
+priv fn time_operand(value: std.json.Value) -> Option<TimeOperand> {
+    let ns = if value.is_array() { whole_i64(value.at(0) ?? return .None) } else { whole_i64(value) }
+    let zone = if value.is_array() && value.len() > 1 { (value.at(1) ?? return .None).as_str() ?? return .None } else { "" }
+    let layout = if value.is_array() && value.len() > 2 { (value.at(2) ?? return .None).as_str() ?? return .None } else { "" }
+    .Some(TimeOperand { ns: ns ?? return .None, zone: zone.clone(), layout: layout.clone() })
 }
 
-priv fn parse_instant(layout: str, s: str) -> Option<i64> fails { Error } {
-    if layout != "RFC3339" && layout != "RFC3339Nano" && layout != "2006-01-02T15:04:05Z07:00" {
-        if !layout.starts_with("2006-01-02T15:04:05.") || !layout.ends_with("Z07:00") ||
-            layout.len() < 27 || layout.len() > 35 { fail .UnsupportedTimeLayout(layout.clone()) }
-        let fraction = layout[20..layout.len() - 6]
-        let fixed = fraction.starts_with("0")
-        for i in 0..fraction.len() {
-            if fraction.byte(i) != (if fixed { '0' } else { '9' }) { fail .UnsupportedTimeLayout(layout.clone()) }
-        }
-        if fixed {
-            if s.len() <= 20 || (s.byte(19) != '.' && s.byte(19) != ',') { return .None }
-            let pos = 20u64
-            while pos < s.len() && std.text.is_ascii_digit(s.byte(pos)) { pos += 1 }
-            if pos != 20 + fraction.len() { return .None }
-        }
+// Splitting at the next whole second on the negative side also handles
+// the fractional second containing the minimum signed timestamp.
+priv fn timestamp_ns(seconds: i64, nano: i64) -> Option<i64> {
+    if seconds < 0 {
+        let base = std.i64.checked_mul(seconds + 1, 1000000000) ?? return .None
+        return (try std.i64.checked_add(base, nano - 1000000000)).ok()
     }
-    if s.len() < 20 || s.byte(10) != 'T' || s.ends_with("z") || s.byte(17) >= '6' { return .None }
-    let instant = std.time.parse_rfc3339(s.replace(",", ".")) ?? return .None
-    .Some(instant.ns)
+    let base = std.i64.checked_mul(seconds, 1000000000) ?? return .None
+    (try std.i64.checked_add(base, nano)).ok()
 }
 
-priv fn shift_date(dt: std.time.DateTime, args: Vec<std.json.Value>) -> Option<i64> {
+priv fn shift_date(dt: std.time.DateTime, zone: str, args: Vec<std.json.Value>) -> Option<i64> fails { Error } {
     let .Some(years) = whole_i64(args[1]) else { return .None }
     let .Some(months) = whole_i64(args[2]) else { return .None }
     let .Some(days) = whole_i64(args[3]) else { return .None }
@@ -100,14 +84,20 @@ priv fn shift_date(dt: std.time.DateTime, args: Vec<std.json.Value>) -> Option<i
     let .Some(month) = std.time.add_months_checked(first, count) else { return .None }
     let offset = std.i64.checked_add(days, dt.date.day.to_i64() - 1) ?? return .None
     let .Some(date) = std.time.add_days_checked(month, offset) else { return .None }
-    let text = std.time.format_datetime_utc(std.time.DateTime { date, time: dt.time })
-    let shifted = std.time.parse_rfc3339(text) ?? return .None
-    .Some(shifted.ns)
+    if date.year < 1677 || date.year > 2262 { return .None }
+    let local = std.time.days_from_civil(date) * 86400 + dt.time.hour.to_i64() * 3600 +
+        dt.time.minute.to_i64() * 60 + dt.time.second.to_i64()
+    if local < -9223458437 || local >= 9223458437 { return .None }
+    // Resolve a civil time in two steps, matching Go's Date choice at
+    // repeated and skipped local times around an offset transition.
+    let guess = zone_at(zone, local)?
+    let candidate = local - guess.seconds
+    if candidate < -9223458437 || candidate >= 9223458437 { return .None }
+    let actual = zone_at(zone, candidate)?
+    timestamp_ns(local - actual.seconds, dt.time.nano.to_i64())
 }
 
-priv fn time_diff(a: i64, b: i64) -> std.json.Value {
-    let start = std.time.utc(std.time.Timestamp { ns: std.num.min(a, b) })
-    let end = std.time.utc(std.time.Timestamp { ns: std.num.max(a, b) })
+priv fn time_diff(start: std.time.DateTime, end: std.time.DateTime) -> std.json.Value {
     let years = end.date.year.to_i64() - start.date.year.to_i64()
     let months = end.date.month.to_i64() - start.date.month.to_i64()
     let days = end.date.day.to_i64() - start.date.day.to_i64()
@@ -124,32 +114,38 @@ priv fn time_diff(a: i64, b: i64) -> std.json.Value {
     array(fields)
 }
 
-priv fn time_op(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> fails { Error } {
+priv fn time_op(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
     if op.starts_with("time.parse_") {
         let .Some(text) = args[0].as_str() else { return .None }
         let parsed = if op == "time.parse_duration_ns" { duration_ns(text) }
             else if op == "time.parse_ns" {
                 let .Some(s) = args[1].as_str() else { return .None }
-                parse_instant(text, s)?
-            } else { parse_instant("RFC3339", text)? }
+                parse_instant(text, s, mut remaining)?
+            } else { parse_instant("RFC3339", text, mut remaining)? }
         let .Some(n) = parsed else { return .None }
         return .Some(std.json.Value.from_i64(n))
     }
-    let .Some(ns) = time_operand(args[0])? else { return .None }
-    let dt = std.time.utc(std.time.Timestamp { ns })
+    let operand = time_operand(args[0]) ?? return .None
+    let offset = zone_at(operand.zone, unix_second(operand.ns))?
+    let dt = std.time.at_offset(std.time.Timestamp { ns: operand.ns }, offset.seconds)
     match op {
+        "time.format" => .Some(string(format_time(dt, offset, operand.layout, mut remaining)?)),
         "time.date" => .Some(array([std.json.Value.from_i64(dt.date.year.to_i64()),
             std.json.Value.from_u64(dt.date.month.to_u64()), std.json.Value.from_u64(dt.date.day.to_u64())])),
         "time.clock" => .Some(array([std.json.Value.from_u64(dt.time.hour.to_u64()),
             std.json.Value.from_u64(dt.time.minute.to_u64()), std.json.Value.from_u64(dt.time.second.to_u64())])),
         "time.weekday" => .Some(string(std.time.weekday_long(std.time.weekday(dt.date)))),
         "time.add_date" => {
-            let .Some(shifted) = shift_date(dt, args) else { return .None }
+            let .Some(shifted) = shift_date(dt, operand.zone, args)? else { return .None }
             .Some(std.json.Value.from_i64(shifted))
         },
         "time.diff" => {
-            let .Some(other) = time_operand(args[1])? else { return .None }
-            .Some(time_diff(ns, other))
+            let other = time_operand(args[1]) ?? return .None
+            let second = unix_second(other.ns)
+            let _ = zone_at(other.zone, second)?
+            let local = zone_at(operand.zone, second)?
+            let right = std.time.at_offset(std.time.Timestamp { ns: other.ns }, local.seconds)
+            .Some(if operand.ns <= other.ns { time_diff(dt, right) } else { time_diff(right, dt) })
         },
         _ => fail .Format,
     }

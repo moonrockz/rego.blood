@@ -1,0 +1,31 @@
+namespace rego
+
+priv struct ZoneOffset { seconds: i64, label: str }
+priv struct TimeOperand { ns: i64, zone: str, layout: str }
+
+priv fn unix_second(ns: i64) -> i64 {
+    if ns < 0 { (ns + 1) / 1000000000 - 1 } else { ns / 1000000000 }
+}
+
+// Search only the requested zone's records. Each record encodes six bytes
+// independently so no allocation scales with the length of the history.
+priv fn zone_at(name: str, second: i64) -> ZoneOffset fails { Error } {
+    if name.is_empty() || name == "UTC" { return ZoneOffset { seconds: 0, label: "UTC" } }
+    let table = zone_table(name, second)?
+    let lo = 0u64
+    let hi = table.len() / 8
+    let id = 0u64
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let bytes = decode64(table[mid * 8..mid * 8 + 8], false) ?? fail .Format
+        let word = 0u64
+        for b in bytes { word = word * 256 + b.to_u64() }
+        let at = (word / 4096).to_i64() - 17179869184
+        if at <= second {
+            id = word % 4096
+            lo = mid + 1
+        } else { hi = mid }
+    }
+    if lo == 0 { fail .Format }
+    zone_offset(id)?
+}

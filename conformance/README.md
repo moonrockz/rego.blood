@@ -1,7 +1,7 @@
 # OPA Rego v1 conformance
 
 The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/workflows/ci.yml)
-runs four checks against the public example CLI. The Blood library itself needs
+runs five checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
 - [compare.py](compare.py) runs 1,440 decisions through both the Blood CLI and
@@ -89,6 +89,14 @@ neither OPA nor Python.
   The generated table captures outer types and simple element constraints.
   To refresh it, run `python3 tools/generate_signatures.py` with the pinned
   OPA binary. The library and playground use the checked-in Blood source.
+- [unification.py](unification.py) compares 73 unification decisions,
+  including all 48 orders and orientations of three linked variable pairs,
+  nested patterns, typed values, scans, repeated parameters and conflicts
+  within a pattern. It adds 38 decisions for imports, bracketed references,
+  chained rules and operators, plus 10 complete module syntax trees.
+  Fourteen unsafe cases must agree on error category
+  and source line. Another 10 malformed policies must fail compilation in
+  both engines. Exact parser message text is outside this check.
 - [typed_values.py](typed_values.py) compares 105 decisions outside the
   pinned corpus. It checks access for a blocked user and an allowed user
   after collection transformations, including a dynamic rule tree. The
@@ -198,6 +206,7 @@ blood build eval.main --release -o "$work/eval"
 python3 conformance/test_decisions.py
 python3 tools/generate_signatures.py --check
 python3 conformance/compiler.py "$work/eval"
+python3 conformance/unification.py "$work/eval"
 python3 conformance/compare.py "$work/eval"
 python3 conformance/typed_values.py "$work/eval"
 

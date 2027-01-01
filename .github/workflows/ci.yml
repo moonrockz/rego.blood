@@ -43,6 +43,8 @@ jobs:
         run: |
           python3 tools/generate_signatures.py --check
           python3 conformance/compiler.py "$RUNNER_TEMP/eval"
+      - name: Compare unification, grammar and syntax trees with OPA
+        run: python3 conformance/unification.py "$RUNNER_TEMP/eval"
       - name: Compare typed collection decisions with OPA
         run: python3 conformance/typed_values.py "$RUNNER_TEMP/eval"
       - name: Fetch OPA v1.23.0 test cases

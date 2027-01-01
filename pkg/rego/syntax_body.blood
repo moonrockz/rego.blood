@@ -29,23 +29,78 @@ priv fn syntax_quantifier(mut p: Parser, depth: u64, every: bool) -> std.json.Va
     node.finish()
 }
 
+// OPA stores each operand as a body. An implicit operand has a single
+// statement at index zero, even inside a later statement of the outer body.
+priv fn syntax_operand(expr: Expr, modern_not: bool, depth: u64) -> std.json.Value fails { Error } {
+    if depth > 48 { fail .Limit }
+    if expr is .Apply(op, args) && op == "#block" {
+        let .Literal(block) = args[0] else { fail .Format }
+        return block.clone()
+    }
+    let item = std.json.object()
+    item.push("index", std.json.Value.from_u64(0))
+    if !modern_not && expr is .Apply(method, inner) && method == "not" {
+        item.push("negated", boolean(true))
+        item.push("terms", syntax_predicate(inner[0], modern_not, depth + 1)?)
+    } else { item.push("terms", syntax_predicate(expr, modern_not, depth + 1)?) }
+    array([item.finish()])
+}
+
+priv fn syntax_predicate(expr: Expr, modern_not: bool, depth: u64) -> std.json.Value fails { Error } {
+    if expr is .Apply(op, args) {
+        if op == "not" {
+            let node = std.json.object()
+            node.push("type", string("not"))
+            node.push("body", syntax_operand(args[0], modern_not, depth)?)
+            node.push("explicit_body", boolean(args[0] is .Apply("#block", _)))
+            return node.finish()
+        }
+        if op == "and" || op == "or" {
+            if args.len() > 48 { fail .Limit }
+            let lhs = syntax_operand(args[0], modern_not, depth)?
+            let value = std.json.Value.Null
+            for i in 1..args.len() {
+                let node = std.json.object()
+                node.push("type", string(op))
+                if i == 1 && args[0] is .Apply("#block", _) { node.push("explicit_lhs", boolean(true)) }
+                if args[i] is .Apply("#block", _) { node.push("explicit_rhs", boolean(true)) }
+                node.push("lhs", lhs)
+                node.push("rhs", syntax_operand(args[i], modern_not, depth)?)
+                value = node.finish()
+                if i + 1 < args.len() {
+                    let item = std.json.object()
+                    item.push("index", std.json.Value.from_u64(0))
+                    item.push("terms", value)
+                    lhs = array([item.finish()])
+                }
+            }
+            return value
+        }
+    }
+    let term = syntax_value(expr, depth)?
+    if string_field(term, "type") == "call" { return term.get("value") ?? fail .Format }
+    term
+}
+
 priv fn syntax_statement(mut p: Parser, depth: u64, index: u64) -> std.json.Value fails { Error } {
     if depth > 48 { fail .Limit }
     let stmt = std.json.object()
     stmt.push("index", std.json.Value.from_u64(index))
-    if keyword(mut p, "not") { stmt.push("negated", boolean(true)) }
+    if p.keywords.is_empty() && keyword(mut p, "not") { stmt.push("negated", boolean(true)) }
     if keyword(mut p, "some") { stmt.push("terms", syntax_quantifier(mut p, depth, false)?) }
     else if keyword(mut p, "every") { stmt.push("terms", syntax_quantifier(mut p, depth, true)?) }
     else {
-        let left = expression(mut p, depth)?
+        let left = if p.keywords.is_empty() { comparison(mut p, depth)? } else { logic(mut p, depth, true)? }
         if take(mut p, ",") { left = pair_membership(mut p, left, depth)? }
         let op = peek(p)
         if take(mut p, "=") || take(mut p, ":=") {
             left = .Apply(op, [left, expression(mut p, depth)?])
         }
-        let term = syntax_value(left, depth)?
-        if string_field(term, "type") == "call" { stmt.push("terms", term.get("value") ?? fail .Format) }
-        else { stmt.push("terms", term) }
+        let modern_not = p.keywords.contains("not")
+        if !modern_not && left is .Apply("not", args) {
+            stmt.push("negated", boolean(true))
+            stmt.push("terms", syntax_predicate(args[0], modern_not, depth)?)
+        } else { stmt.push("terms", syntax_predicate(left, modern_not, depth)?) }
     }
     let changes: Vec<std.json.Value> = []
     while keyword(mut p, "with") {

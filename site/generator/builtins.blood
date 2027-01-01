@@ -45,7 +45,7 @@ priv fn builtins(mut v: web.View<()>) {
                 }
                 if group.id == "modules" {
                     v.p { v => v.text("Pass the filename and source as strings. The filename appears in comment locations and diagnostics. Each string can contain up to 64 KiB. The token and comment budget and document depth limit also apply.") }
-                    v.p { v => v.text("Parsing leaves imports unresolved and rules unevaluated. A syntax error yields undefined by default. Strict mode reports the error at the calling rule. Coverage of future keywords, chained rule bodies and parser diagnostics is partial.") }
+                    v.p { v => v.text("Parsing leaves imports unresolved and rules unevaluated. A syntax error yields undefined by default. Strict mode reports the error at the calling rule. Chained bodies produce separate rules with the same head. Logical operands preserve their explicit blocks. Some future keyword combinations and parser diagnostics can differ from OPA.") }
                 }
                 if group.id == "random" {
                     v.p { v => v.text("The CLI supplies a fresh seed per query. Embedded hosts supply Options.random_seed or use a with replacement. The playground uses a fixed seed, so rerunning an example gives the same values.") }

@@ -6,6 +6,7 @@ priv struct Scope {
     line: u64
     fallback: bool
     locals: Set<str> = Set.new()
+    imports: Map<str, Vec<str>> = Map.new()
     functions: Map<str, u64> = Map.new()
     branches: Set<str> = Set.new()
     constants: Map<str, str> = Map.new()
@@ -54,7 +55,13 @@ priv fn set_expr(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> bool {
         .Name(name) => scope.sets.contains(name) || (!scope.locals.contains(name) && (kinds.get(name) ?? false)),
         .Qualified(name) => kinds.get(name) ?? false,
         .Grounded(term) => term.as_set,
-        .Apply(op, args) => set_operation(op) || (op == "-" && set_expr(args[0], scope, kinds)),
+        .Apply(op, args) => {
+            let method = op.clone()
+            if op.starts_with("call:") && !scope.functions.contains(op[5..]) && infix_call(op[5..]) is .Some(symbol) {
+                method = symbol.clone()
+            }
+            set_operation(method) || (method == "-" && !args.is_empty() && set_expr(args[0], scope, kinds))
+        },
         .Query(op, _, _, _) => set_operation(op),
         _ => false,
     }
@@ -62,6 +69,16 @@ priv fn set_expr(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> bool {
 
 @derive(Copy)
 priv enum Context { Value, Collection, Predicate, Json }
+
+// The named forms share the infix implementation, unless the module
+// defines a function with that name. eq is a relation handled by the body.
+priv fn infix_call(name: str) -> Option<str> {
+    match name {
+        "plus" => .Some("+"), "minus" => .Some("-"), "mul" => .Some("*"),
+        "div" => .Some("/"), "rem" => .Some("%"), "and" => .Some("&"), "or" => .Some("|"),
+        _ => .None,
+    }
+}
 
 priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Context) -> Expr fails { Error } {
     if !(context is .Collection) && !(context is .Predicate) && set_expr(expr, scope, kinds) {
@@ -78,6 +95,12 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             if expr is .Name(_) && (name == "input" || name == "data" || scope.locals.contains(name)) {
                 let _ = scope.used.insert(name.clone())
                 return expr.clone()
+            }
+            if expr is .Name(_) && !kinds.contains(name) && scope.imports.get_view(name) is .Some(path) {
+                let base = Expr.Name(path[0].clone())
+                let op = if path[0] == "input" { "index" } else { "data-index" }
+                for i in 1..path.len() { base = .Apply(op.clone(), [base, .Literal(string(path[i].clone()))]) }
+                return resolve(base, mut scope, kinds, context)?
             }
             if !kinds.contains(name) && name.contains(".") {
                 let path = name.split(".")
@@ -107,7 +130,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
         .Query(kind, args, steps, names) => {
             // A closed comprehension is legal in a default. Its local scope
             // can read input and base data when the fallback is evaluated.
-            let nested = Scope { retries: scope.retries, annotation: scope.annotation.clone(), chain: scope.chain.clone(), line: scope.line, fallback: false, functions: scope.functions.clone(), branches: scope.branches.clone(), constants: scope.constants.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
+            let nested = Scope { imports: scope.imports.clone(), retries: scope.retries, annotation: scope.annotation.clone(), chain: scope.chain.clone(), line: scope.line, fallback: false, functions: scope.functions.clone(), branches: scope.branches.clone(), constants: scope.constants.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
             let head = Expr.Literal(boolean(true))
             if kind == "every" {
                 head = resolve(args[0], mut scope, kinds, .Collection)?
@@ -172,9 +195,21 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 }
                 return .Apply(op.clone(), [.Array(children)])
             }
+            // Implicit logical operands are predicates. Only an explicit
+            // block can introduce new variables local to the operand.
+            if op == "=" { return resolve(.Apply("==", args.clone()), mut scope, kinds, context)? }
             if op == "output" { fail invalid(scope.line, "Output arguments require a standalone call") }
             if op.starts_with("call:") {
                 let name = op[5..]
+                if !scope.functions.contains(name) && name == "eq" {
+                    if args.len() != 2 { fail invalid(scope.line, "rego_type_error: eq expects 2 arguments") }
+                    if context is .Predicate { return resolve(.Apply("==", args.clone()), mut scope, kinds, context)? }
+                    fail invalid(scope.line, "rego_unsafe_var_error: expression is unsafe")
+                }
+                if !scope.functions.contains(name) && infix_call(name) is .Some(symbol) {
+                    if args.len() != 2 { fail invalid(scope.line, "rego_type_error: expected 2 arguments to $name") }
+                    return resolve(.Apply(symbol.clone(), args.clone()), mut scope, kinds, context)?
+                }
                 let arity = scope.functions.get(name) ?? fail invalid(scope.line, "Unknown function '$name'")
                 if arity != args.len() { fail invalid(scope.line, "Expected $arity arguments to $name") }
                 let _ = scope.dependencies.insert(name.clone())
@@ -245,7 +280,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
 
 priv fn fresh(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> Option<str> {
     if expr is .Name(name) && !name.contains(".") && name != "input" && name != "data" &&
-        !scope.locals.contains(name) && !kinds.contains(name) { return .Some(name.clone()) }
+        !scope.locals.contains(name) && !scope.imports.contains(name) && !kinds.contains(name) { return .Some(name.clone()) }
     .None
 }
 
@@ -291,49 +326,6 @@ priv fn scans(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, mut body: Vec
     }
 }
 
-/// Bind the unknown leaves of a structural pattern. The final equality
-/// still checks exact shape, constants and repeated variables.
-priv fn destructure(pattern: Expr, source: Expr, mut scope: Scope, kinds: Map<str, bool>, mut body: Vec<Step>) fails { Error } {
-    if fresh(pattern, scope, kinds) is .Some(name) {
-        if fresh(source, scope, kinds).is_some() { return }
-        let value = resolve(source, mut scope, kinds, .Value)?
-        let _ = scope.locals.insert(name.clone())
-        let _ = scope.bound.insert(name.clone())
-        body.push(.Bind(name.clone(), value))
-        if body.len() > 192 { fail .Limit }
-        return
-    }
-    if pattern is .Array(items) {
-        for i in 0..items.len() {
-            if source is .Array(values) {
-                if i < values.len() { destructure(items[i], values[i], mut scope, kinds, mut body)? }
-            } else {
-                let child = Expr.Apply("index", [source.clone(), .Literal(std.json.Value.from_u64(i))])
-                destructure(items[i], child, mut scope, kinds, mut body)?
-            }
-        }
-    } else if pattern is .Apply(op, entries) && op == "#object" {
-        // A computed key must already be bound. Use it to select the
-        // corresponding source value, then unify the value pattern.
-        for entry in entries {
-            let .Array(pair) = entry else { fail .Format }
-            let child = Expr.Apply("index", [source.clone(), pair[0].clone()])
-            destructure(pair[1], child, mut scope, kinds, mut body)?
-        }
-    } else if pattern is .Object(fields, items) {
-        for i in 0..items.len() {
-            if source is .Object(names, values) {
-                for j in 0..names.len() {
-                    if fields[i] == names[j] { destructure(items[i], values[j], mut scope, kinds, mut body)? }
-                }
-            } else {
-                let child = Expr.Apply("index", [source.clone(), .Literal(string(fields[i].clone()))])
-                destructure(items[i], child, mut scope, kinds, mut body)?
-            }
-        }
-    }
-}
-
 priv fn lower_statement(original: Step, mut scope: Scope, kinds: Map<str, bool>, mut body: Vec<Step>) fails { Error } {
     if original is .Modified(inner, changes) {
         let resolved = resolve_changes(changes, mut scope, kinds)?
@@ -358,7 +350,13 @@ priv fn lower_statement(original: Step, mut scope: Scope, kinds: Map<str, bool>,
         step = .Unify(args[0].clone(), right.clone())
     }
     if original is .Check(negated, expr) && expr is .Apply(op, args) && op.starts_with("call:") {
-        if scope.functions.lookup(op[5..]) is .Some(arity) && args.len() == arity + 1 {
+        let arity = scope.functions.lookup(op[5..])
+        if arity.is_none() && infix_call(op[5..]).is_some() { arity = .Some(2) }
+        if arity.is_none() && op == "call:eq" && args.len() == 2 {
+            step = if negated { .Check(true, .Apply("==", args.clone())) }
+                else { .Unify(args[0].clone(), args[1].clone()) }
+        } else if arity is .Some(n) && args.len() == n + 1 {
+            let arity = n
             let call = Expr.Apply(op.clone(), args.slice(0, arity))
             step = if negated { .Check(true, .Apply("==", [call, args[arity].clone()])) }
                 else { .Unify(call, args[arity].clone()) }
@@ -389,7 +387,6 @@ priv fn lower_statement(original: Step, mut scope: Scope, kinds: Map<str, bool>,
             else if fresh(right, scope, kinds) is .Some(name) { .Bind(name.clone(), left.clone()) }
             else {
                 destructure(left, right, mut scope, kinds, mut body)?
-                destructure(right, left, mut scope, kinds, mut body)?
                 .Check(false, .Apply("==", [left.clone(), right.clone()]))
             }
         },
@@ -410,16 +407,12 @@ priv fn lower_statement(original: Step, mut scope: Scope, kinds: Map<str, bool>,
             if name == "input" || name == "data" || kinds.contains(name) || !scope.bound.insert(name.clone()) {
                 fail invalid(scope.line, "Duplicate or reserved binding '$name'")
             }
-            let _ = scope.constants.remove(name)
-            if !each && expr is .Literal(v) && v.as_str() is .Some(field) { scope.constants.insert(name.clone(), field.clone()) }
-            let as_set = set_expr(expr, scope, kinds)
-            let _ = scope.locals.insert(name.clone())
-            let _ = scope.sets.remove(name)
-            if each { body.push(.Each(name.clone(), value)) }
-            else {
-                if as_set { let _ = scope.sets.insert(name.clone()) }
-                body.push(.Bind(name.clone(), value))
-            }
+            if each {
+                let _ = scope.constants.remove(name)
+                let _ = scope.locals.insert(name.clone())
+                let _ = scope.sets.remove(name)
+                body.push(.Each(name.clone(), value))
+            } else { bind_local(name, expr, value, mut scope, kinds, mut body) }
         },
         .Declare(_) | .At(_) | .Modified(_, _) | .Unify(_, _) => fail invalid(scope.line, "Unresolved unification"),
     }
@@ -427,7 +420,7 @@ priv fn lower_statement(original: Step, mut scope: Scope, kinds: Map<str, bool>,
 
 /// Resolve after collecting all heads so forward references are legal. All
 /// clauses for one document must be acyclic, even unreachable clauses.
-priv fn validate(mut policy: Policy, metadata: MetadataIndex) fails { Error } {
+priv fn validate(mut policy: Policy, metadata: MetadataIndex, imports: Vec<Map<str, Vec<str>>>) fails { Error } {
     let kinds: Map<str, bool> = Map.new()
     let declared: Set<str> = Set.new()
     let defaults: Set<str> = Set.new()
@@ -484,7 +477,7 @@ priv fn validate(mut policy: Policy, metadata: MetadataIndex) fails { Error } {
     // Charge the full chain for each call before folding the rule.
     let metadata_budget = 1048576u64
     for rule in mut policy.rules {
-        let scope = Scope { line: rule.line, fallback: rule.fallback, functions: functions.clone(), branches: policy.branches.clone() }
+        let scope = Scope { imports: imports[rule.module_index].clone(), line: rule.line, fallback: rule.fallback, functions: functions.clone(), branches: policy.branches.clone() }
         if rule.metadata.clone() is .Some(info) {
             scope.annotation = info.local.get_cloned(0) ?? std.json.object().finish()
             scope.chain = metadata_chain(info, metadata)

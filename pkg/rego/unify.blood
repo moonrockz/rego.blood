@@ -1,0 +1,156 @@
+namespace rego
+
+priv fn bind_local(name: str, expr: Expr, move value: Expr, mut scope: Scope, kinds: Map<str, bool>, mut body: Vec<Step>) {
+    let _ = scope.constants.remove(name)
+    if expr is .Literal(v) && v.as_str() is .Some(field) { scope.constants.insert(name.clone(), field.clone()) }
+    let as_set = set_expr(expr, scope, kinds)
+    let _ = scope.locals.insert(name.clone())
+    let _ = scope.sets.remove(name)
+    if as_set { let _ = scope.sets.insert(name.clone()) }
+    body.push(.Bind(name.clone(), value))
+}
+
+// Calls and closures are evaluated before matching a structural term. Their
+// inputs cannot be supplied by a sibling pattern in the same equality.
+priv fn pattern_inputs(expr: Expr, mut scope: Scope, kinds: Map<str, bool>) fails { Error } {
+    match expr {
+        .Array(items) | .Object(_, items) => {
+            for item in items { pattern_inputs(item, mut scope, kinds)? }
+        },
+        .Apply(op, args) => {
+            if op == "set" || op == "#object" {
+                for arg in args { pattern_inputs(arg, mut scope, kinds)? }
+            } else if op == "index" || op == "data-index" {
+                let _ = resolve(args[0], mut scope, kinds, .Collection)?
+            } else {
+                let _ = resolve(expr, mut scope, kinds, .Collection)?
+            }
+        },
+        .Name(name) => {
+            if name.contains(".") { let _ = resolve(expr, mut scope, kinds, .Collection)? }
+        },
+        .Query(_, _, _, _) => { let _ = resolve(expr, mut scope, kinds, .Collection)? },
+        _ => (),
+    }
+}
+
+// Collect possible bindings in both directions. A variable opposite an
+// entire pattern can supply its children once another pair binds it.
+priv fn candidates(pattern: Expr, source: Expr, scope: Scope, kinds: Map<str, bool>, mut pending: Vec<Step>) fails { Error } {
+    if fresh(pattern, scope, kinds) is .Some(name) {
+        pending.push(.Bind(name.clone(), source.clone()))
+        if pending.len() > 4096 { fail .Limit }
+    } else if pattern is .Array(items) {
+        if source is .Array(values) {
+            if items.len() != values.len() { return }
+            for i in 0..items.len() { candidates(items[i], values[i], scope, kinds, mut pending)? }
+        } else {
+            for i in 0..items.len() {
+                let child = Expr.Apply("index", [source.clone(), .Literal(std.json.Value.from_u64(i))])
+                candidates(items[i], child, scope, kinds, mut pending)?
+            }
+        }
+    } else if pattern is .Object(fields, items) {
+        if source is .Object(names, values) {
+            if fields.len() != names.len() { return }
+            let positions: Map<str, u64> = Map.new()
+            for j in 0..names.len() { positions.insert(names[j].clone(), j) }
+            for i in 0..items.len() {
+                if positions.lookup(fields[i]) is .Some(j) { candidates(items[i], values[j], scope, kinds, mut pending)? }
+            }
+        } else {
+            for i in 0..items.len() {
+                let child = Expr.Apply("index", [source.clone(), .Literal(string(fields[i].clone()))])
+                candidates(items[i], child, scope, kinds, mut pending)?
+            }
+        }
+    } else if pattern is .Apply(op, entries) && op == "#object" {
+        for entry in entries {
+            let .Array(pair) = entry else { fail .Format }
+            // Keep non-string keys typed. Matching literal keys directly also
+            // lets a value bind before the rest of the object is ground.
+            if source is .Apply(method, fields) && method == "#object" {
+                if fields.len() != entries.len() { return }
+                for field in fields {
+                    let .Array(other) = field else { fail .Format }
+                    let same = match pair[0] {
+                        .Literal(key) => other[0] is .Literal(label) && compare(key, label) == .Equal,
+                        .Name(key) => other[0] is .Name(label) && key == label,
+                        _ => false,
+                    }
+                    if same {
+                        candidates(pair[1], other[1], scope, kinds, mut pending)?
+                        break
+                    }
+                }
+            } else if !(source is .Object(_, _)) {
+                let child = Expr.Apply("index", [source.clone(), pair[0].clone()])
+                candidates(pair[1], child, scope, kinds, mut pending)?
+            }
+        }
+    }
+}
+
+// Solve a single equality to a fixed point. Only the first binding of a
+// variable emits a step. The caller checks the original terms for exact
+// equality, including repeated variables, constants, shapes and set types.
+// Unresolved cycles reach that check as unsafe variables, so check_body can
+// defer the entire equality without leaking any speculative bindings.
+priv fn destructure(left: Expr, right: Expr, mut scope: Scope, kinds: Map<str, bool>, mut body: Vec<Step>) fails { Error } {
+    let pending: Vec<Step> = []
+    candidates(left, right, scope, kinds, mut pending)?
+    candidates(right, left, scope, kinds, mut pending)?
+    if pending.is_empty() { return }
+    pattern_inputs(left, mut scope, kinds)?
+    pattern_inputs(right, mut scope, kinds)?
+    // Variable pairs were collected in both directions. Visit each connected
+    // group once, so a long alias chain costs no speculative retries.
+    let aliases: Map<str, Vec<str>> = Map.new()
+    let waiting: Vec<u64> = []
+    for i in 0..pending.len() {
+        let .Bind(name, source) = pending[i] else { fail .Format }
+        if fresh(source, scope, kinds) is .Some(peer) { aliases.push_entry(peer.clone(), name.clone()) }
+        else { waiting.push(i) }
+    }
+    while !waiting.is_empty() {
+        let deferred: Vec<u64> = []
+        let progress = false
+        for i in waiting {
+            let .Bind(name, source) = pending[i] else { fail .Format }
+            if scope.locals.contains(name) { continue }
+            let result = try resolve(source, mut scope, kinds, .Collection)
+            if result is .Err(error) {
+                if error is .Invalid { message, .. } && message.starts_with("rego_unsafe_var_error:") {
+                    scope.retries += 1
+                    if scope.retries > 4096 { fail .Limit }
+                    deferred.push(i)
+                    continue
+                }
+                fail error.clone()
+            }
+            let .Ok(value) = result else { fail .Format }
+            let _ = scope.bound.insert(name.clone())
+            bind_local(name, source, value.clone(), mut scope, kinds, mut body)
+            let queue: Vec<str> = [name.clone()]
+            let cursor = 0u64
+            while cursor < queue.len() {
+                let key = queue[cursor].clone()
+                cursor += 1
+                if aliases.get_view(key) is .Some(peers) {
+                    for peer in peers {
+                        if !scope.bound.insert(peer.clone()) { continue }
+                        let alias = Expr.Name(key.clone())
+                        let target = peer.clone()
+                        bind_local(target, alias, alias.clone(), mut scope, kinds, mut body)
+                        queue.push(peer.clone())
+                        if body.len() > 192 { fail .Limit }
+                    }
+                }
+            }
+            if body.len() > 192 { fail .Limit }
+            progress = true
+        }
+        if !progress { break }
+        waiting = deferred
+    }
+}

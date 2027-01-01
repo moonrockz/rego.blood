@@ -125,7 +125,7 @@ test "reject unsafe, recursive, conflicting and unsupported policies at compile 
         "p := x", "p := data.demo.input", "p if { not missing }", "p := q\nq := p",
         "p if data.demo.p", "p contains 1\np := 2",
         "default p := false\ndefault p := true", "default p := input.flag",
-        "p if { a := 1; a := 2 }", "p if { }", "p if { true", "p if",
+        "p if { a := 1; a := 2 }", "p if { true } { }", "p if { true", "p if",
         "p := typo(input)", "p := count(1,2)",
         "p := \"unterminated", "p := true garbage", "p := 1.2.3", "p := 1 +",
         "p := object.get", "p := data", "p := input.é", "p if 1 in {",

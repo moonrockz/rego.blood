@@ -129,7 +129,7 @@ priv struct Parser {
     pipe_depth: u64 = 0
     keywords: Set<str> = Set.new()
     roots: Set<str> = Set.new()
-    imports: Map<str, str> = Map.new()
+    imports: Map<str, Vec<str>> = Map.new()
     symbols: Map<str, str> = Map.new()
 }
 

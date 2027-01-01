@@ -128,7 +128,7 @@ test "reject invalid parameters, recursion through nested queries and escaping l
     for source in [
         "import future.keywords.or
 p := true or false",
-        "f(n) := f(n)", "f(x, x) := x", "f(n) := n\np := f(1, 2)",
+        "f(n) := f(n)", "f(x, input) := x", "f(n) := n\np := f(1, 2)",
         "p := [x | x := p[_]]", "p if { every n in [1] { n > 0 }; n > 0 }",
         "p := 1\np[k] := 2 if k := \"x\"", "p if { true or false }",
         "p := x if { values := [x | some x in input]; count(values) > 0 }",

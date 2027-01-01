@@ -21,8 +21,14 @@ priv fn resolve_changes(changes: Vec<Expr>, mut scope: Scope, kinds: Map<str, bo
     let i = 0u64
     while i < changes.len() {
         let .Literal(target) = changes[i] else { fail .Format }
-        let path = target.as_str() ?? fail .Format
         let replacement = changes[i + 1]
+        if target.is_array() {
+            out.push(changes[i].clone())
+            out.push(resolve(replacement, mut scope, kinds, .Collection)?)
+            i += 2
+            continue
+        }
+        let path = target.as_str() ?? fail .Format
         let as_set = set_expr(replacement, scope, kinds)
         let name = if path.starts_with("@") { path[1..].clone() } else { path.clone() }
         if (!path.starts_with("@") || scope.functions.contains(name)) && callable(name, scope) is .Some(op) {
@@ -110,7 +116,7 @@ priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args
     let i = 0u64
     while i + 1 < args.len() {
         let .Literal(target) = args[i] else { fail .Format }
-        let path = target.as_str() ?? fail .Format
+        let path = target.as_str() ?? ""
         let term: Option<Ground> = .None
         let .Some(value) = evaluate_term(policy, mut state, locals, args[i + 1], depth, mut term)? else { return .None }
         if path.starts_with("#redirect:") {
@@ -123,8 +129,12 @@ priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args
             nested.overrides.insert(name.clone(), value.clone())
             nested.terms.insert(name.clone(), term ?? json_ground(value, mut state.remaining, 0)?)
         } else {
-            let base = path.starts_with("data.")
-            let parts = path.split(".")
+            let parts: Vec<str> = []
+            if target.is_array() {
+                for field in members(target) { parts.push(field.as_str() ?? fail .Format) }
+            } else { parts = path.split(".") }
+            if parts.is_empty() { fail .Format }
+            let base = parts[0] == "data"
             let original = if base { nested.data_term.clone() } else { nested.input_term.clone() }
             let root = if base { nested.data.clone() } else { nested.input ?? .Null }
             let updated = put_path(root, parts, 1, value)?

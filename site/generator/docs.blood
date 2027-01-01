@@ -76,6 +76,16 @@ priv fn language(mut v: web.View<()>) {
     v.h2(id: "language") { v => v.text("Supported Rego v1 subset") }
     v.h3 { v => v.text("Rules and expressions") }
     v.p { v => v.text("Use complete rules, dotted rule names, defaults, else chains, functions, contains rules and keyed object rules. Write if with a single expression or a block. Use := to assign a local name. The = operator binds a fresh name on either side, matches array and object patterns or checks equality when both sides are known. An assignment must precede uses of the local name. The compiler can move a later unification ahead of a comparison or negation that needs its value. Negation cannot introduce a binding. Use not for negation, in for membership and some x in collection for iteration.") }
+    v.h3(id: "unification") { v => v.text("Two-way unification") }
+    snippet(mut v, "deploy.rego", r#"package deploy
+import input.release as release
+
+target := selected if {
+  {"id": selected, "version": requested} = {"version": release, "id": requested}
+}"#)
+    snippet(mut v, "input.json", r#"{"release":"v2"}"#)
+    v.p { v => v.text("Query data.deploy.target to get v2. The version field binds requested to the release. The id field then binds selected to the same value. Field order does not matter. Repeated variables must agree, and a cycle such as [x,y] = [y,x] needs another binding. Use some or an index to enumerate set members.") }
+    v.p { v => v.text("Import an input or data path using dots or quoted brackets. An alias belongs to one module. Quoted keys in a with override keep literal dots. Each additional body after an if block is an independent clause with fresh locals. Use else for ordered alternatives.") }
     snippet(mut v, "review.rego", r#"package review
 
 deny contains doc.path if {
@@ -196,9 +206,9 @@ allow if {
     v.p { v => v.text("Input and base data support up to 64 levels of JSON nesting. Evaluation depth is limited to 128. CIDR expansion stops at 65,536 addresses or the remaining budget, whichever comes first.") }
     v.p { v => v.text("The engine accepts up to 64 modules, 64 KiB per module, 1 MiB of combined source and 64 statements per body. The playground accepts one module. Steps count branches, expression visits, range elements and deduplication. Bound input sizes and use trusted policies. The budget does not cap memory or elapsed time.") }
     v.p { v => v.text("Numbers support up to 4,096 significant digits and normalized exponents from −32,768 to 32,768. Aligning operands can add up to 4,096 zeros. Regex patterns support up to 4,096 bytes and 32 captures. Named groups, Unicode properties and POSIX classes are unsupported.") }
-    v.p { v => v.text("The current subset excludes arbitrary nested sets and general two-way unification. Functions accept JSON values and sets and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
+    v.p { v => v.text("Support for nested sets and computed keys in object patterns is partial. Functions accept JSON values and sets and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
     v.p { v => v.text("GraphQL parsing charges one step per source byte and allows 24 levels of nesting below a root selection, value or type. Validation costs additional steps. Pass query text when using fragments. Introspection beyond __typename, some field merging rules and diagnostic messages remain incomplete.") }
-    v.p { v => v.text("The native CLI matches all 2,538 pinned Rego v1 cases from OPA 1.23.0, including 2,270 decisions and 268 expected errors. Two cases use the native OpenSSL signer. Compiler checks cover 64 rejected policies and 31 accepted decisions. Another 105 comparisons check typed keys, nested collections and access decisions after merges. These checks cover a subset of Rego behavior.") }
+    v.p { v => v.text("The native CLI matches all 2,538 pinned Rego v1 cases from OPA 1.23.0, including 2,270 decisions and 268 expected errors. Two cases use the native OpenSSL signer. Compiler checks cover 64 rejected policies and 31 accepted decisions. The unification and parser suite checks 145 cases, including complete syntax trees. Another 105 comparisons check typed keys, nested collections and access decisions after merges. These checks cover a subset of Rego behavior.") }
     v.p { v =>
         v.text("Compare your policy with OPA before adoption. See the ")
         v.link("$REPO/tree/main/conformance") { v => v.text("compatibility checks") }

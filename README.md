@@ -229,7 +229,25 @@ uses. A negated expression cannot supply a binding. Changing the last
 line to `user := input.user` would be a `rego_compile_error` because
 assignment must precede any use in that scope. Removing it leaves an
 unsafe variable and produces `rego_unsafe_var_error`. The compiler limits
-each rule to 4,096 deferred statement attempts across its nested scopes.
+each rule to 4,096 deferred attempts across statements, patterns and nested scopes.
+
+Unification can bind variables on both sides of nested arrays and objects.
+Here the second pair binds `requested` to `input.release`. The first pair
+then supplies the same value to `selected`, regardless of field order.
+
+```rego
+package deploy
+import input.release as release
+
+target := selected if {
+    {"id": selected, "version": requested} = {"version": release, "id": requested}
+}
+```
+
+With `{"release":"v2"}`, `data.deploy.target` is `"v2"`. Repeated variables
+must agree. An ungrounded cycle such as `[x,y] = [y,x]` is unsafe.
+Use an index or `some` to enumerate set members. Set equality compares
+complete values and cannot bind a free member.
 
 The checker uses [signatures](pkg/rego/signatures.blood) derived from OPA
 1.23.0, literal field and index types, local bindings and rule dependencies.
@@ -242,14 +260,14 @@ the body with runtime values. Variable safety applies inside the body.
 
 | Area | Supported forms |
 | --- | --- |
-| Modules | Dotted packages, `import data` paths and aliases, optional `import rego.v1`, ASCII identifiers, `#` comments |
-| Rules | Complete values, dotted and nested reference heads, defaults, multiple clauses, `if`, ordered `else`, `contains` partial sets, keyed object rules, functions with named, wildcard, literal or structural parameters |
-| Bodies | Ordered `:=` bindings, `=` with name, array and object patterns, function output operands, `some i` declarations, `some` and `every` over values or key/value pairs, `not`, comparisons and `in` |
+| Modules | Dotted and bracketed package paths, `input` and `data` imports and aliases, optional `import rego.v1`, ASCII identifiers, `#` comments |
+| Rules | Complete values, dotted and nested reference heads, defaults, multiple clauses, `if` with independent chained bodies, ordered `else`, `contains` partial sets, keyed object rules, functions with named, wildcard, literal or structural parameters |
+| Bodies | Ordered `:=` bindings, `=` and `eq` with two-way name, array and object patterns, function output operands, `some i` declarations, `some` and `every` over values or key/value pairs, `not`, comparisons and `in` |
 | Logic | Import `future.keywords.and` or `future.keywords.or` for logical conditions. Blocks have local bindings. `and` binds more tightly than `or` |
 | Comprehensions | Arrays, sets and objects with computed keys, including nested queries over outer variables |
 | Values | JSON null, booleans, strings, integers and decimals with optional exponents, arrays, objects with quoted or computed keys, set literals and `set()` |
 | References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access, composite key patterns such as `items[[id, 2]]`, `input.items[i]` and `input.items[_]` iteration in positive body expressions |
-| Overrides | `with input as value`, dotted input and base-data fields, leaf documents and set replacements, and scoped function replacements with a value or a function of matching arity |
+| Overrides | `with input as value`, dotted and quoted input and base-data fields, leaf documents and set replacements, and scoped function replacements with a value or a function of matching arity |
 | Arithmetic | `to_number`, `round`, `ceil`, `floor`, checked `+`, `-`, `*`, `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
 | Quantities | `units.parse` and `units.parse_bytes` for decimal and binary prefixes, including fractional amounts |
 | Bitwise operations | `bits.and`, `bits.or`, `bits.xor`, `bits.negate`, `bits.lsh`, `bits.rsh` |
@@ -344,7 +362,8 @@ result := [tree["package"].path[1].value, tree.rules[0].head.name]
 The tree retains source references, calls, imports, rule bodies and comments.
 A parse error yields undefined by default and a diagnostic in strict mode.
 Parsing alone does not establish that the module will compile. Support is
-partial for future keywords, chained rule bodies and parser diagnostics.
+available for chained rule bodies and logical operands introduced by future
+keywords. Some combinations of future keywords and diagnostics still differ.
 Source and filename each have a 64 KiB limit. Parsing costs one step per
 token and comment, plus byte charges for strings and repeated filenames.
 The combined token and comment charge is capped at 16,384. The usual
@@ -615,9 +634,8 @@ it reports `UnmockedBuiltin`. Hosts opting into this test protocol use
 Callers exhaustively matching `rego.Error` must include this new variant.
 
 The engine does not yet support arbitrary query expressions,
-general two-way unification, arbitrary nested
-sets or the OPA Wasm ABI. Quantity strings can contain a decimal or
-exponent. Only `units.parse_bytes` truncates fractional results. The parser
+all computed object-key patterns, arbitrary nested sets or the OPA Wasm ABI.
+Quantity strings can contain a decimal or exponent. Only `units.parse_bytes` truncates fractional results. The parser
 and built-in diagnostics can differ from OPA.
 A policy can have up to 64 modules of 64 KiB each, 1 MiB of combined source
 and 64 statements per body. Nesting limits
@@ -636,6 +654,7 @@ blood test --release
 blood build eval.main --release -o /tmp/rego-eval
 python3 tools/generate_signatures.py --check
 python3 conformance/compiler.py /tmp/rego-eval
+python3 conformance/unification.py /tmp/rego-eval
 python3 conformance/compare.py /tmp/rego-eval
 python3 conformance/typed_values.py /tmp/rego-eval
 ```
@@ -647,7 +666,9 @@ suite](conformance/compare.py) runs the same policies and documents through
 both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. The [typed value suite](conformance/typed_values.py)
 checks 105 decisions, including authorization after merges and array
-operations. Passing these cases establishes compatibility for the
+operations. The [unification and parser suite](conformance/unification.py)
+checks 73 structural matches, 38 grammar decisions, 10 complete syntax
+trees and 24 rejected policies. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The native CLI matches
 all 2,538 pinned cases in OPA 1.23.0, including 2,270 decisions and

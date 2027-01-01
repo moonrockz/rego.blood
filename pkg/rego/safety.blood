@@ -90,12 +90,22 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>, he
                 if name.contains(".") || name == "data" || name == "input" || kinds.contains(name) || scope.bound.contains(name) {
                     fail invalid(line, "rego_compile_error: invalid variable declaration '$name'")
                 }
+                let _ = scope.imports.remove(name)
                 declared.insert(name.clone(), line)
                 let _ = scope.constants.remove(name)
                 let _ = scope.locals.remove(name)
                 let _ = scope.sets.remove(name)
             }
-        } else { pending.push(i) }
+        } else {
+            if !scope.imports.is_empty() && steps[i] is .Unify(left, right) && left is .Apply(op, args) &&
+                (op == "#assign" || op == "#some") {
+                let names: Set<str> = Set.new()
+                read_names(args[0], mut names)
+                if op == "#some" && right is .Apply(_, parts) { read_names(parts[1], mut names) }
+                for name in names.items_view() { let _ = scope.imports.remove(name) }
+            }
+            pending.push(i)
+        }
     }
     let body: Vec<Step> = []
     let markers = 0u64

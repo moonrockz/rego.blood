@@ -1,0 +1,79 @@
+namespace rego
+
+test "both sides of a pattern can supply values through aliases and nested structures" {
+    let policy = compile(r#"package p
+        aliases := [x,y,z] if { [x,y,z] = [y,z,2] }
+        nested := [x,y] if { [{"a":x}, y] = [y, {"a":input}] }
+        typed := [is_set(x), is_set(y), count(x)] if { [x,y] = [y,{2,1,2}] }
+        labels := [x,y] if { {1:x,2:y} = {2:1,1:y} }
+        repeated := x if { [x,1] = [y,y]; y = input }
+        rows := [[i,x,y] | [x,y] = [y,input[i]]]
+    "#)?
+    let n = std.json.Value.from_u64(2)
+    assert (query(policy, "data.p.aliases", n)? ?? .Null).encode() == "[2,2,2]"
+    assert (query(policy, "data.p.nested", n)? ?? .Null).encode() == r#"[2,{"a":2}]"#
+    assert (query(policy, "data.p.typed", n)? ?? .Null).encode() == "[true,true,2]"
+    assert (query(policy, "data.p.labels", n)? ?? .Null).encode() == "[1,1]"
+    assert query(policy, "data.p.repeated", n)?.is_none()
+    let rows = std.json.Value.parse("[false,null]")?
+    assert (query(policy, "data.p.rows", rows)? ?? .Null).encode() == "[[0,false,false],[1,null,null]]"
+}
+
+test "long alias chains propagate without exhausting statement retries" {
+    let left: Vec<str> = []
+    let right: Vec<str> = []
+    for i in 0..96 {
+        left.push("x$i")
+        right.push(if i == 95 { "input" } else { "x${i+1}" })
+    }
+    let policy = compile("package p\nr := x0 if { [${std.text.join(left, ",")}] = [${std.text.join(right, ",")}] }")?
+    assert query(policy, "data.p.r", boolean(true))? is .Some(.Bool { value: true })
+}
+
+test "unsafe cycles, calls and negation cannot leak pattern bindings" {
+    for expr in ["[x,y] = [y,x]", "x = y; y = [x]", "[x,y] = [1,x+1]", "not [x,1] = [1,1]",
+        "{x} = {1}", "[x,y] = [1,z]; [y,z] = [x,1]", "[x,y] = [1,2,3]"] {
+        let .Err(.Invalid { line, message }) = try compile("package p\nr if {\n  $expr\n}") else { fail Error.Format }
+        assert line == 3 && message.starts_with("rego_unsafe_var_error:")
+    }
+}
+
+test "input imports respect local declarations and module isolation" {
+    let policy = compile_modules([r#"package p
+        import input["x.y"] as value
+        import input.obj as cfg
+        import data["helper"]["n"] as n
+        answer := [value, cfg.key, n, data["helper"].n]
+        shadowed := value if { some value; value = 99 }
+        changed := x if { x := cfg.key with cfg.key as 6 }
+        dotted := [x, value] if { x := value with input["x.y"] as 8 }
+    "#, r#"package helper
+        import input.n as value
+        n := value
+    "#])?
+    let input = std.json.Value.parse(r#"{"x.y":1,"obj":{"key":2},"n":3}"#)?
+    assert (query(policy, "data.p.answer", input)? ?? .Null).encode() == "[1,2,3,3]"
+    assert (query(policy, "data.p.shadowed", input)? ?? .Null).encode() == "99"
+    assert (query(policy, "data.p.changed", input)? ?? .Null).encode() == "6"
+    assert (query(policy, "data.p.dotted", input)? ?? .Null).encode() == "[8,1]"
+    assert (try compile_modules(["package p\nimport input.n as x\nn := x", "package p\nr := x"])).is_err()
+}
+
+test "independent rule bodies keep function guards and distinct local variables" {
+    let policy = compile(r#"package p
+        f(x,x) := x if { false } { true }
+        match := f(3,3)
+        mismatch := f(3,4)
+        values contains n if { n := 2 } { n := 1 }
+        empty_object if {}
+        named := x if { plus(1,2,n); eq([x,y],[y,n]) }
+    "#)?
+    assert (query(policy, "data.p.match", .Null)? ?? .Null).encode() == "3"
+    assert query(policy, "data.p.mismatch", .Null)?.is_none()
+    assert (query(policy, "data.p.values", .Null)? ?? .Null).encode() == "[1,2]"
+    assert query(policy, "data.p.empty_object", .Null)? is .Some(.Bool { value: true })
+    assert (query(policy, "data.p.named", .Null)? ?? .Null).encode() == "3"
+    for invalid in ["r := 1 {true}", "r if {true} {}", "r if true {false} else := 1", "r if false else"] {
+        assert (try compile("package p\n$invalid")).is_err()
+    }
+}

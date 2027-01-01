@@ -98,6 +98,37 @@ priv fn braced(mut p: Parser, depth: u64) -> Expr fails { Error } {
     .Apply("#object", entries)
 }
 
+// A string subscript can select a package or document just like a dotted
+// field. Leave computed keys and keys containing dots for ordinary indexing
+// once a virtual document has been identified.
+priv fn static_field(mut p: Parser, joined: bool = false) -> Option<str> fails { Error } {
+    if line(p) != p.tokens[p.pos - 1].line { return .None }
+    if take(mut p, ".") { return .Some(field_name(mut p)?) }
+    if peek(p) != "[" || !p.tokens[p.pos + 1].text.starts_with("\"") || p.tokens[p.pos + 2].text != "]" { return .None }
+    let value = std.json.Value.parse(p.tokens[p.pos + 1].text) catch {
+        std.json.Bad { .. } => fail invalid(line(p), "Invalid field name")
+    }
+    let part = value.as_str() ?? fail .Format
+    if joined && (part.is_empty() || part.contains(".")) { return .None }
+    p.pos += 3
+    .Some(part)
+}
+
+priv fn static_suffix(mut p: Parser, move prefix: str) -> str fails { Error } {
+    let count = 0u64
+    while static_field(mut p, true)? is .Some(field) {
+        count += 1
+        if count > 48 { fail .Limit }
+        prefix.push(".$field")
+    }
+    prefix
+}
+
+priv fn data_alias(p: Parser, name: str) -> bool {
+    if p.imports.get_view(name) is .Some(path) { return path.len() == 1 && path[0] == "data" }
+    false
+}
+
 priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
     if take(mut p, "@start") {
         let parts: Vec<Expr> = []
@@ -153,10 +184,14 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
     let name = if word == "contains" && p.tokens[p.pos + 1].text == "(" {
         p.pos += 1
         word.clone()
-    } else if word == "data" { identifier(mut p)? } else { path_name(mut p)? }
+    } else if word == "data" || data_alias(p, word) {
+        let _ = identifier(mut p)?
+        "data"
+    } else { path_name(mut p)? }
     // The module owns its package root. Other roots read external base data.
     if name == "data" {
-        if take(mut p, "[") {
+        let .Some(root) = static_field(mut p)? else {
+            expect(mut p, "[")?
             // A computed root could select the current virtual package.
             // Only numeric keys are guaranteed to refer to base data.
             let key = expression(mut p, depth + 1)?
@@ -167,38 +202,23 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
             if !p.roots.is_empty() { return .Apply("#root", [key]) }
             fail invalid(line(p), "Expected a numeric base data key or a dotted reference")
         }
-        expect(mut p, ".")?
-        let root = field_name(mut p)?
         if !p.roots.is_empty() {
             if !p.roots.contains(root) { return .Apply("data-index", [.Name("data"), .Literal(string(root))]) }
-            name = "@$root"
-            let count = 1u64
-            while take(mut p, ".") {
-                count += 1
-                if count > 48 { fail .Limit }
-                name.push(".${field_name(mut p)?}")
-            }
+            name = static_suffix(mut p, "@$root")?
         } else {
             if root != p.package_path[0] { return .Apply("data-index", [.Name("data"), .Literal(string(root))]) }
             for i in 1..p.package_path.len() {
-                expect(mut p, ".")?
-                if field_name(mut p)? != p.package_path[i] { fail invalid(line(p), "Unknown package") }
+                if static_field(mut p)? != .Some(p.package_path[i].clone()) { fail invalid(line(p), "Unknown package") }
             }
-            expect(mut p, ".")?
-            name = path_name(mut p)?
+            let .Some(field) = static_field(mut p, true)? else { fail invalid(line(p), "Expected a document name") }
+            name = static_suffix(mut p, field.clone())?
         }
         if peek(p) != "(" { return .Qualified(name) }
     } else if !p.symbols.is_empty() {
         let root = name.split(".")[0].clone()
         if p.symbols.lookup(root) is .Some(target) {
             name = "$target${name[root.len()..]}"
-            if !name.starts_with("@") {
-                let path = name.split(".")
-                if path.len() > 48 { fail .Limit }
-                let base = Expr.Name("data")
-                for part in path { base = .Apply("data-index", [base, .Literal(string(part))]) }
-                return base
-            }
+            name = static_suffix(mut p, name.clone())?
             if peek(p) != "(" { return .Qualified(name) }
         }
     }
@@ -304,29 +324,49 @@ priv fn comparison(mut p: Parser, depth: u64) -> Expr fails { Error } {
     }
 }
 
-priv fn condition(mut p: Parser, depth: u64, blocks: bool) -> Expr fails { Error } {
+// In a logical expression braces introduce a local body. A standalone
+// braced term, such as {false}, is a collection and is truthy.
+priv fn logical_block(p: Parser) -> bool {
+    let nesting = 0u64
+    for i in p.pos..p.tokens.len() {
+        if p.tokens[i].text == "{" { nesting += 1 }
+        if p.tokens[i].text == "}" {
+            nesting -= 1
+            if nesting == 0 {
+                let next = p.tokens[i + 1].text
+                return (next == "and" || next == "or") && p.keywords.contains(next)
+            }
+        }
+    }
+    false
+}
+
+priv fn condition(mut p: Parser, depth: u64, blocks: bool, rhs: bool) -> Expr fails { Error } {
     if depth > 48 { fail .Limit }
     let negated = keyword(mut p, "not")
-    let value = if blocks && take(mut p, "{") {
-        Expr.Query("exists", [.Literal(boolean(true))], body(mut p, "}", depth + 1)?, [])
+    let value = if blocks && peek(p) == "{" && (rhs || (negated && p.keywords.contains("not")) || logical_block(p)) {
+        p.pos += 1
+        if p.preserve_syntax { Expr.Apply("#block", [.Literal(syntax_body(mut p, "}", depth + 1)?)]) }
+        else { Expr.Query("exists", [.Literal(boolean(true))], body(mut p, "}", depth + 1)?, []) }
     } else { comparison(mut p, depth)? }
+    if blocks && take(mut p, "=") { value = .Apply("=", [value, comparison(mut p, depth)?]) }
     if negated { return .Apply("not", [value]) }
     value
 }
 
-priv fn conjunction(mut p: Parser, depth: u64, blocks: bool) -> Expr fails { Error } {
-    let terms: Vec<Expr> = [condition(mut p, depth, blocks)?]
+priv fn conjunction(mut p: Parser, depth: u64, blocks: bool, rhs: bool) -> Expr fails { Error } {
+    let terms: Vec<Expr> = [condition(mut p, depth, blocks, rhs)?]
     while p.keywords.contains("and") && keyword(mut p, "and") {
-        terms.push(condition(mut p, depth, true)?)
+        terms.push(condition(mut p, depth, true, true)?)
     }
     if terms.len() == 1 { return terms[0].clone() }
     .Apply("and", terms)
 }
 
 priv fn logic(mut p: Parser, depth: u64, blocks: bool) -> Expr fails { Error } {
-    let terms: Vec<Expr> = [conjunction(mut p, depth, blocks)?]
+    let terms: Vec<Expr> = [conjunction(mut p, depth, blocks, false)?]
     while p.keywords.contains("or") && keyword(mut p, "or") {
-        terms.push(conjunction(mut p, depth, true)?)
+        terms.push(conjunction(mut p, depth, true, true)?)
     }
     if terms.len() == 1 { return terms[0].clone() }
     .Apply("or", terms)
@@ -359,28 +399,43 @@ priv fn modified_expr(mut p: Parser, depth: u64) -> Expr fails { Error } {
     .Apply("#with", changes)
 }
 
+// Keep input and base-data paths as segments. A quoted key such as
+// ["team.id"] must never overwrite the nested field .team.id.
+priv fn override_target(mut p: Parser) -> Expr fails { Error } {
+    let root = identifier(mut p)?
+    let parts = p.imports.get(root) ?? [root.clone()]
+    while static_field(mut p)? is .Some(part) {
+        if parts.len() >= 49 { fail .Limit }
+        parts.push(part.clone())
+    }
+    let data = parts[0] == "data" && parts.len() > 1
+    let linked = data && p.roots.contains(parts[1])
+    let local = data && p.roots.is_empty() && parts[1] == p.package_path[0]
+    if parts[0] == "input" || (data && !linked && !local) {
+        let keys: Vec<std.json.Value> = []
+        for part in parts { keys.push(string(part)) }
+        return .Literal(array(keys))
+    }
+    for part in parts {
+        if part.is_empty() || part.contains(".") { fail invalid(line(p), "Expected a rule path") }
+    }
+    let path = std.text.join(parts, ".")
+    if linked { path = "@@${path[5..]}" }
+    else if local {
+        let prefix = "data.${std.text.join(p.package_path, ".")}."
+        if !path.starts_with(prefix) { fail invalid(line(p), "Expected a rule path") }
+        path = "@${path[prefix.len()..]}"
+    } else if p.symbols.lookup(root) is .Some(target) {
+        path = "@$target${path[root.len()..]}"
+    } else if builtin_arity(path).is_none() { path = "@$path" }
+    .Literal(string(path))
+}
+
 priv fn modifiers(mut p: Parser, depth: u64) -> Vec<Expr> fails { Error } {
     let changes: Vec<Expr> = []
     while keyword(mut p, "with") {
-        let path = path_name(mut p)?
-        if path.starts_with("data.") {
-            let parts = path.split(".")
-            if !p.roots.is_empty() && p.roots.contains(parts[1]) {
-                path = "@@${path[5..]}"
-            } else if p.roots.is_empty() && parts[1] == p.package_path[0] {
-                let prefix = "data.${std.text.join(p.package_path, ".")}."
-                if !path.starts_with(prefix) { fail invalid(line(p), "Expected a rule path") }
-                path = "@${path[prefix.len()..]}"
-            }
-        } else if path != "input" && !path.starts_with("input.") {
-            let root = path.split(".")[0].clone()
-            if p.symbols.lookup(root) is .Some(target) {
-                path = if target.starts_with("@") { "@$target${path[root.len()..]}" }
-                    else { "data.$target${path[root.len()..]}" }
-            } else if builtin_arity(path).is_none() { path = "@$path" }
-        }
+        changes.push(override_target(mut p)?)
         expect(mut p, "as")?
-        changes.push(.Literal(string(path)))
         changes.push(expression(mut p, depth + 1)?)
     }
     changes
@@ -427,14 +482,10 @@ priv fn plain_statement(mut p: Parser, depth: u64) -> Step fails { Error } {
     if !negated && (left is .Array(_) || left is .Object(_, _)) && take(mut p, ":=") {
         return .Unify(.Apply("#assign", [left]), expression(mut p, depth)?)
     }
+    if left is .Apply(method, pair) && method == "=" { return .Unify(pair[0].clone(), pair[1].clone()) }
     if take(mut p, "=") {
         let right = expression(mut p, depth)?
         if negated { return .Check(true, .Apply("==", [left, right])) }
-        // With future.keywords.not the expression parser consumed the
-        // prefix. It negates the entire unification, including the RHS.
-        if left is .Apply(op, args) && op == "not" {
-            return .Check(true, .Apply("==", [args[0].clone(), right]))
-        }
         return .Unify(left, right)
     }
     if left is .Apply(op, args) && op == "output" {
@@ -462,6 +513,7 @@ priv fn object_condition(p: Parser) -> bool {
 }
 
 priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
+    let start = p.pos
     let fallback = keyword(mut p, "default")
     let name = path_name(mut p)?
     let params: Vec<str> = []
@@ -479,14 +531,15 @@ priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
     if take(mut p, "(") {
         loop {
             let arg = term(mut p, 0)?
-            if arg is .Name(param) && !param.contains(".") {
+            if arg is .Name(param) && !param.contains(".") && !params.contains(param) {
                 params.push(param.clone())
             } else if !fallback && arg is .Apply(op, _) && op == "#interpolate" {
                 let local = "#arg${params.len()}"
                 params.push(local.clone())
                 // Interpolation may read variables bound in the function body.
                 patterns.push(.Check(false, .Apply("==", [.Name(local), arg])))
-            } else if !fallback && (arg is .Literal(_) || arg is .Array(_) || arg is .Object(_, _)) {
+            } else if !fallback && (arg is .Literal(_) || arg is .Array(_) || arg is .Object(_, _) || arg is .Name(_) ||
+                (arg is .Apply(method, _) && (method == "set" || method == "#object"))) {
                 let local = "#arg${params.len()}"
                 params.push(local.clone())
                 patterns.push(.Unify(arg, .Name(local)))
@@ -519,21 +572,34 @@ priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
         if tree { head = .Array([.Array(path.clone()), head]) }
         else if keyed { head = .Array([path[0].clone(), head]) }
         let steps: Vec<Step> = []
-        if !fallback && keyword(mut p, "if") {
+        let guarded = !fallback && keyword(mut p, "if")
+        if guarded {
             if take(mut p, "{") {
-                if object_condition(p) { steps = [.At(p.tokens[p.pos].line), .Check(false, braced(mut p, 0)?)] }
+                if peek(p) == "}" || object_condition(p) { steps = [.At(p.tokens[p.pos].line), .Check(false, braced(mut p, 0)?)] }
                 else { steps = body(mut p, "}", 0)? }
             }
             else { steps.push(.At(p.tokens[p.pos].line)); steps.push(statement(mut p, 0)?) }
-        } else if (!explicit && !alternative) || (fallback && partial) {
+        } else if !explicit || (fallback && partial) {
             fail invalid(line, "Expected a rule value or an 'if' body")
         }
-        let guarded: Vec<Step> = []
-        for pattern in patterns { if pattern is .Unify(_, _) { guarded.push(pattern.clone()) } }
-        for step in steps { guarded.push(step.clone()) }
-        for pattern in patterns { if pattern is .Check(_, _) { guarded.push(pattern.clone()) } }
-        rules.push(Rule { name: name.clone(), line, fallback, partial, keyed, tree, alternative, head, body: guarded, params: params.clone() })
-        if fallback || partial || keyed || !keyword(mut p, "else") { break }
+        // Additional bodies are independent clauses sharing a head. They
+        // have separate local scopes and cannot be mixed with an else chain.
+        let cost = p.pos - start
+        let clauses = 0u64
+        loop {
+            clauses += 1
+            if cost * clauses > 65536 { fail .Limit }
+            let block: Vec<Step> = []
+            for pattern in patterns { if pattern is .Unify(_, _) { block.push(pattern.clone()) } }
+            for step in steps { block.push(step.clone()) }
+            for pattern in patterns { if pattern is .Check(_, _) { block.push(pattern.clone()) } }
+            rules.push(Rule { name: name.clone(), line, fallback, partial, keyed, tree, alternative,
+                head: head.clone(), body: block, params: params.clone() })
+            if !guarded || alternative || !take(mut p, "{") { break }
+            line = p.tokens[p.pos - 1].line
+            steps = body(mut p, "}", 0)?
+        }
+        if fallback || partial || keyed || clauses > 1 || !keyword(mut p, "else") { break }
         alternative = true
     }
     separator(mut p)?
@@ -541,19 +607,25 @@ priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
 
 priv fn header(mut p: Parser) -> str fails { Error } {
     expect(mut p, "package")?
-    let package_name = path_name(mut p)?
+    let first = identifier(mut p)?
+    let package_name = static_suffix(mut p, first)?
     p.package_path = package_name.split(".")
     separator(mut p)?
     while keyword(mut p, "import") {
-        if take(mut p, "data") {
-            expect(mut p, ".")?
-            let target = path_name(mut p)?
-            let parts = target.split(".")
-            let alias = if take(mut p, "as") { identifier(mut p)? } else { parts[parts.len() - 1].clone() }
-            if alias == "input" || alias == "data" || p.imports.contains(alias) {
-                fail invalid(line(p), "Invalid import alias '$alias'")
+        if peek(p) == "data" || peek(p) == "input" {
+            let parts: Vec<str> = [identifier(mut p)?]
+            while static_field(mut p)? is .Some(field) {
+                if parts.len() >= 49 { fail .Limit }
+                parts.push(field.clone())
             }
-            p.imports.insert(alias, target)
+            let named = take(mut p, "as")
+            if named || parts.len() > 1 {
+                let alias = if named { identifier(mut p)? } else { parts[parts.len() - 1].clone() }
+                if alias == "input" || alias == "data" || p.imports.contains(alias) {
+                    fail invalid(line(p), "Invalid import alias '$alias'")
+                }
+                p.imports.insert(alias, parts)
+            }
         } else if take(mut p, "rego") {
             expect(mut p, ".")?
             if take(mut p, "v2") {
@@ -586,13 +658,16 @@ pub fn compile(source: str) -> Policy fails { Error } {
     if source.len() > 65536 { fail .Limit }
     let p = module_parser(source)?
     let package_name = header(mut p)?
-    if !p.imports.is_empty() { return compile_modules([source.clone()])? }
+    for alias in p.imports.keys_view() {
+        let path = p.imports.get(alias) ?? fail .Format
+        if path[0] == "data" { return compile_modules([source.clone()])? }
+    }
     let metadata = MetadataIndex {}
     let rules = module_rules(mut p, mut metadata)?
     lower_paths(mut rules)?
     add_parents(mut rules)
     let policy = Policy { package_name, rules }
-    validate(mut policy, metadata)?
+    validate(mut policy, metadata, [p.imports])?
     policy
 }
 
@@ -602,6 +677,7 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
     if sources.is_empty() || sources.len() > 64 { fail .Limit }
     let metadata = MetadataIndex {}
     let modules: Vec<Parser> = []
+    let imports: Vec<Map<str, Vec<str>>> = []
     let packages: Vec<str> = []
     let roots: Set<str> = Set.new()
     let size = 0u64
@@ -632,11 +708,14 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
         }
         for alias in p.imports.keys_view() {
             let path = p.imports.get(alias) ?? fail .Format
-            if p.symbols.contains(alias) {
-                fail invalid(line(p), "Unsupported or conflicting import '$alias'")
+            if path[0] != "data" || path.len() == 1 || !roots.contains(path[1]) { continue }
+            if p.symbols.contains(alias) { fail invalid(line(p), "Conflicting import '$alias'") }
+            for field in path {
+                if field.is_empty() || field.contains(".") { fail invalid(line(p), "Invalid virtual import path") }
             }
-            p.symbols.insert(alias.clone(), if roots.contains(path.split(".")[0]) { "@$path" } else { path })
+            p.symbols.insert(alias.clone(), "@${std.text.join(path.slice(1, path.len()), ".")}")
         }
+        imports.push(p.imports.clone())
         // An empty package still contributes an empty object.
         if !declared.contains(packages[i]) { rules.push(empty_object(prefix.clone(), 1)) }
         let local = module_rules(mut p, mut metadata)?
@@ -650,7 +729,7 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
     lower_paths(mut rules)?
     add_parents(mut rules)
     let policy = Policy { package_name: packages[0].clone(), rules, roots }
-    validate(mut policy, metadata)?
+    validate(mut policy, metadata, imports)?
     policy
 }
 

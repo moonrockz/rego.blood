@@ -100,6 +100,12 @@ priv fn syntax_import(mut p: Parser) -> std.json.Value fails { Error } {
             }
         }
     }
+    if (root == "rego" && string_field(parts[1], "value") == "v2") || (root == "future" && parts.len() == 2) {
+        for word in ["and", "or", "not"] { let _ = p.keywords.insert(word.clone()) }
+    } else if root == "future" && parts.len() == 3 {
+        let word = string_field(parts[2], "value")
+        if word == "and" || word == "or" || word == "not" { let _ = p.keywords.insert(word.clone()) }
+    }
     if (root == "rego" || root == "future") && peek(p) == "as" { fail invalid(row, "invalid import alias") }
     let item = std.json.object()
     item.push("path", syntax_node("ref", array(parts)))
@@ -129,13 +135,27 @@ priv fn syntax_module(mut p: Parser, move comments: Vec<std.json.Value>) -> std.
             continue
         }
         if peek(p) == "package" { fail invalid(line(p), "unexpected package") }
+        let start = p.pos
         let fallback = keyword(mut p, "default")
         let name = identifier(mut p)?
         let reference: Vec<std.json.Value> = [syntax_var(name)]
         syntax_suffix(mut p, mut reference, 0)?
         let args: Vec<std.json.Value> = []
         if take(mut p, "(") { args = syntax_args(mut p, 0)? }
-        rules.push(syntax_rule(mut p, SyntaxHead { name, path: reference, args, fallback }, 0)?)
+        let first = syntax_rule(mut p, SyntaxHead { name, path: reference, args, fallback }, 0)?
+        let head = first.get("head") ?? fail .Format
+        let chained = !fallback && ((first.get("else") ?? .Null) is .Null)
+        rules.push(first)
+        let cost = p.pos - start
+        let count = 1u64
+        while chained && take(mut p, "{") {
+            count += 1
+            if cost * count > 65536 { fail .Limit }
+            let clause = std.json.object()
+            clause.push("head", head)
+            clause.push("body", syntax_body(mut p, "}", 0)?)
+            rules.push(clause.finish())
+        }
         separator(mut p)?
     }
     if !comments.is_empty() { doc.push("comments", array(comments)) }

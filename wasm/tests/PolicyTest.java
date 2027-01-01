@@ -20,7 +20,15 @@ public class PolicyTest {
                 var builder = OpaPolicy.builder().withPolicy(Path.of(file))
                     .addBuiltins(OpaBuiltin.from("http.send", (instance, request) -> request.get("url")));
                 if (!compiler) builder = builder.disableCompiler();
-                if (file.endsWith("dispatch.wasm") || file.endsWith("dispatch-opa.wasm")) {
+                if (file.endsWith("trees.wasm") || file.endsWith("trees-opa.wasm")) {
+                    var policy = builder.build();
+                    String input = "{\"teams\":{\"ops\":[\"write\"]},\"members\":{\"ops\":[\"a\",\"a\"]}}";
+                    check(policy, "fleet/teams", input,
+                        "[{\"result\":{\"ops\":{\"members\":[\"a\"],\"roles\":{\"read\":true,\"write\":true}}}}]");
+                    check(policy, "fleet/types", input, "[{\"result\":[true,false,[0]]}]");
+                    check(policy, "fleet/indexes", input, "[{\"result\":[\"write\",\"absent\"]}]");
+                    check(policy, "fleet/report", "{\"name\":\" ada \",\"items\":[0,1,2]}", "[{\"result\":[\"ADA\",[1,2,3],[1,2]]}]");
+                } else if (file.endsWith("dispatch.wasm") || file.endsWith("dispatch-opa.wasm")) {
                     var policy = builder.build();
                     check(policy, "dispatch/winner", "{\"active\":true,\"other\":true,\"first\":false,\"second\":false}", "[{\"result\":false}]");
                     check(policy, "dispatch/winner", "{\"recover\":true,\"backup\":3}", "[{\"result\":3}]");

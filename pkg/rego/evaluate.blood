@@ -321,26 +321,8 @@ priv fn cached_result(policy: Policy, mut state: Evaluation, name: str, depth: u
     if state.options.merge_base_data && policy.branches.contains(name) && result is .Some(rows) {
         let path = if name.starts_with("@") { name[1..].clone() } else { "${policy.package_name}.$name" }
         if base_at(state.data, path) is .Some(base) && base.is_object() {
-            let doc = object_pairs(members(rows), state.options.detailed_conflicts)?
-            let merged = union_objects(doc, base, mut state.remaining, 0)?
-            let entries: Vec<std.json.Value> = []
-            // Merging sorts the fields and can add siblings. Metadata
-            // belongs to the original key, never to the old row number.
             let old = state.row_types.get(name) ?? Map.new()
-            let by_key: Map<str, Ground> = Map.new()
-            for i in old.keys_view() {
-                let pair = old.get(i) ?? fail .Format
-                let key = pair.children[0].value.as_str() ?? fail .Format
-                by_key.insert(key.clone(), pair)
-            }
-            let updated: Map<u64, Ground> = Map.new()
-            for key in sorted_keys(merged) {
-                let value = merged.get(key) ?? fail .Format
-                if by_key.lookup(key) is .Some(pair) && compare(pair.children[1].value, value) == .Equal && base.get_view(key).is_none() {
-                    updated.insert(entries.len(), pair.clone())
-                }
-                entries.push(array([string(key), value]))
-            }
+            let (entries, updated) = merge_branch(members(rows), old, base, mut state)?
             state.row_types.insert(name.clone(), updated)
             result = .Some(array(entries))
         }
@@ -377,9 +359,7 @@ priv fn invoke(policy: Policy, mut state: Evaluation, name: str, args: Vec<std.j
     }
     if keyed {
         if policy.trees.contains(name) {
-            let rows = term_children(answers.values, answers.members, mut state.remaining)?
-            rows.sort_by { a, b => ground_order(a.children[0], b.children[0]) }
-            return emit_term(project_tree(mut state, rows, 0, rows.len(), 0, depth)?, mut output)
+            return emit_term(tree_result(answers.values, answers.members, mut state, depth)?, mut output)
         }
         if !answers.members.is_empty() { state.row_types.insert(name.clone(), answers.members.clone()) }
         return .Some(array(answers.values))

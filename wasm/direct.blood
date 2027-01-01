@@ -11,8 +11,15 @@ priv struct DirectFrame {
     fault: Option<Error> = .None
     called: bool = false
     exact: bool = false
-    cache: Map<u64, Decision> = Map.new()
-    scopes: Vec<Map<u64, Decision>> = []
+    cache: Map<u64, DirectMemo> = Map.new()
+    scopes: Vec<Map<u64, DirectMemo>> = []
+}
+
+// The native document cache stores keyed rows before projection. Rebuild
+// their object on each read so typed keys consume the same step budget.
+priv enum DirectMemo {
+    Value(Decision)
+    Rows(Vec<std.json.Value>, Map<u64, Ground>)
 }
 
 priv struct DirectScan {
@@ -24,9 +31,11 @@ priv struct DirectScan {
 priv struct DirectBuilder {
     kind: u32
     parameter: u32
+    depth: u64 = 0
     values: Vec<std.json.Value> = []
     terms: Map<u64, Ground> = Map.new()
     missing: bool = false
+    text: str = ""
 }
 
 priv fn slot(mut frame: DirectFrame, move v: std.json.Value, move term: Option<Ground> = .None) -> u32 {
@@ -145,13 +154,20 @@ priv fn scan_value(mut frame: DirectFrame, op: u32, a: u32, b: u32) -> u32 fails
 // complete rules must compare distinct solutions, including their types.
 priv fn push_direct(mut frame: DirectFrame, id: u32) fails { Error } {
     let row = frame.builders.pop() ?? fail .Format
-    if id == 0 && row.kind == D_PATCH && row.values.is_empty() { row.values.push(.Null) }
+    if row.kind == D_TEXT {
+        if id == 0 { row.text.push("<undefined>") }
+        else { row.text.push(display_term(slot_value(frame, id), false, 0)?) }
+    }
+    else if id == 0 && row.kind == D_PATCH && row.values.is_empty() { row.values.push(.Null) }
     else if id == 0 { row.missing = true }
     else {
         let v = slot_value(frame, id)
         let term = (try frame.terms.get(id.to_u64())).ok()
+        if row.kind == D_TREE && term.is_none() {
+            term = .Some(json_ground(v, mut frame.state.remaining, 0)?)
+        }
         let duplicate = false
-        if row.kind == D_SET || row.kind == D_OBJECT || row.kind == D_KEYED || row.kind == D_SINGLE {
+        if row.kind == D_TREE || row.kind == D_SET || row.kind == D_OBJECT || row.kind == D_KEYED || row.kind == D_SINGLE {
             for i in 0..row.values.len() {
                 spend(mut frame.state.remaining)?
                 if compare(row.values[i], v) == .Equal {
@@ -162,6 +178,13 @@ priv fn push_direct(mut frame: DirectFrame, id: u32) fails { Error } {
                         duplicate = ground_order(prior, current) == .Equal
                     }
                     if duplicate { break }
+                }
+                if row.kind == D_TREE {
+                    let prior = row.terms.get(i) ?? fail .Format
+                    let current = term ?? fail .Format
+                    if path_conflict(prior, current) {
+                        fail .Conflict(frame.values[row.parameter.to_u64()].as_str() ?? fail .Format)
+                    }
                 }
                 // A keyed rule fails at the conflicting row, before
                 // later rows can invoke any more host built-ins.
@@ -191,6 +214,15 @@ priv fn push_direct(mut frame: DirectFrame, id: u32) fails { Error } {
 priv fn finish_direct(mut frame: DirectFrame) -> u32 needs { BuiltinHost } fails { Error } {
     let row = frame.builders.pop() ?? fail .Format
     if row.missing { return 0 }
+    if row.kind == D_TREE {
+        let term = tree_result(row.values, row.terms, mut frame.state, row.depth)?
+        return slot(mut frame, term.value.clone(), .Some(term))
+    }
+    if row.kind == D_TEXT { return slot(mut frame, string(row.text)) }
+    if row.kind == D_BUILTIN {
+        let op = frame.values[row.parameter.to_u64()].as_str() ?? fail .Format
+        return direct_apply(mut frame, op, row.values, row.terms)?
+    }
     if row.kind == D_HOST {
         // From this point the request may have had an external effect.
         // Even an undefined result or a later failure must never replay it.
@@ -217,9 +249,11 @@ priv fn finish_direct(mut frame: DirectFrame) -> u32 needs { BuiltinHost } fails
         return slot(mut frame, row.values[0].clone(), (try row.terms.get(0)).ok())
     }
     if row.kind == D_OBJECT || row.kind == D_KEYED || row.kind == D_LITERAL {
-        let typed: Option<Ground> = .None
-        let v = pair_result(row.values, row.terms, mut frame.state, mut typed)?
-        return slot(mut frame, move v, move typed)
+        let id = object_slot(mut frame, row.values, row.terms)?
+        if row.kind == D_KEYED && row.parameter > 0 {
+            frame.cache.insert(row.parameter.to_u64() - 1, .Rows(row.values, row.terms))
+        }
+        return id
     }
     if row.kind == D_ARRAY && row.terms.is_empty() { return slot(mut frame, array(row.values)) }
     // sorted_set_term charges for the root as well as its JSON children.
@@ -229,12 +263,23 @@ priv fn finish_direct(mut frame: DirectFrame) -> u32 needs { BuiltinHost } fails
     slot(mut frame, term.value.clone(), .Some(term))
 }
 
-// Cache owned decisions, not handles. A scan can discard the slots that
-// held an earlier document, and an undefined result is also a cache hit.
-priv fn cached_slot(mut frame: DirectFrame, key: u64) -> u32 {
+priv fn object_slot(mut frame: DirectFrame, values: Vec<std.json.Value>, terms: Map<u64, Ground>) -> u32 fails { Error } {
+    let typed: Option<Ground> = .None
+    let v = pair_result(values, terms, mut frame.state, mut typed)?
+    slot(mut frame, move v, move typed)
+}
+
+// A scan can discard the slots that held an earlier document. Cache owned
+// values, including undefined, so a later read can allocate a fresh slot.
+priv fn cached_slot(mut frame: DirectFrame, key: u64) -> u32 fails { Error } {
     let item = frame.cache.get(key) ?? return std.u32.MAX
-    let .Some(v) = item.value else { return 0 }
-    slot(mut frame, v.clone(), item.typed.clone())
+    match item {
+        .Rows(values, terms) => object_slot(mut frame, values, terms)?,
+        .Value(decision) => {
+            let .Some(v) = decision.value else { return 0 }
+            slot(mut frame, v.clone(), decision.typed.clone())
+        },
+    }
 }
 
 priv fn shadow_slot(mut frame: DirectFrame, id: u32, path: u32) -> u32 fails { Error } {
@@ -261,12 +306,24 @@ priv fn direct_op(mut frame: DirectFrame, op: u32, a: u32, b: u32) -> u32 needs 
     if op < D_OPEN { return operand(mut frame, op, a, b)? }
     if op <= D_CLOSE { return scan_value(mut frame, op, a, b)? }
     if op == D_BEGIN { frame.builders.push(DirectBuilder { kind: a, parameter: b }) }
+    else if op == D_TREE_START {
+        frame.builders.push(DirectBuilder { kind: D_TREE, parameter: a, depth: b.to_u64() })
+    } else if op == D_MERGE {
+        let path = frame.values[b.to_u64()].as_str() ?? fail .Format
+        if base_at(slot_value(frame, a), path) is .Some(base) && base.is_object() {
+            let row = frame.builders.pop() ?? fail .Format
+            let (entries, types) = merge_branch(row.values, row.terms, base, mut frame.state)?
+            row.values = entries
+            row.terms = types
+            frame.builders.push(row)
+        }
+    }
     else if op == D_PUSH { push_direct(mut frame, a)? }
     else if op == D_FINISH { return finish_direct(mut frame)? }
-    else if op == D_CACHE { return cached_slot(mut frame, a.to_u64()) }
+    else if op == D_CACHE { return cached_slot(mut frame, a.to_u64())? }
     else if op == D_STORE {
         let value: Option<std.json.Value> = if a == 0 { .None } else { .Some(slot_value(frame, a)) }
-        frame.cache.insert(b.to_u64(), Decision { value, typed: (try frame.terms.get(a.to_u64())).ok() })
+        frame.cache.insert(b.to_u64(), .Value(Decision { value, typed: (try frame.terms.get(a.to_u64())).ok() }))
     } else if op == D_ENTER {
         frame.scopes.push(move frame.cache)
         frame.cache = Map.new()

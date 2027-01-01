@@ -13,12 +13,21 @@ export function generatedOnly(settings, hosts = {}) {
   const plan = compile(settings, helperIndex(engine), code);
   for (const [id, path] of settings.entrypoints.entries()) {
     assert.ok(code.has(id), path + " did not compile");
-    const name = "@" + path.replaceAll("/", ".");
-    const qualified = Buffer.alloc(5);
-    qualified[0] = 2;
-    qualified.writeUInt32LE(Buffer.byteLength(name), 1);
-    const offset = plan.lastIndexOf(Buffer.concat([qualified, Buffer.from(name)]));
-    assert.ok(offset >= 0);
+    const label = Buffer.alloc(4 + Buffer.byteLength(path));
+    label.writeUInt32LE(label.length - 4);
+    label.write(path, 4);
+    const start = plan.lastIndexOf(label);
+    assert.ok(start >= 0, path);
+    let offset = start + label.length;
+    // A subdocument entry wraps the qualified root in index calls.
+    while (plan[offset] === 3) {
+      const size = plan.readUInt32LE(offset + 1);
+      assert.equal(plan.toString("utf8", offset + 5, offset + 5 + size), "index");
+      assert.equal(plan.readUInt32LE(offset + 5 + size), 2);
+      offset += 9 + size;
+    }
+    assert.equal(plan[offset], 2, path);
+    assert.equal(plan[offset + 5], 0x40);
     plan[offset + 6] = 0x21;
   }
   return sdk.loadPolicySync(link(engine, plan, 2 << 20, code), 5, hosts);

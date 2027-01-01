@@ -21,6 +21,11 @@ fallback and check the gate, review and workload decisions against native OPA.
 The [dispatch tests](../wasm/tests/dispatch.test.mjs) compare independent
 clauses and scoped overrides with OPA. They also compare host callback
 traces against the execution plan through conflicts and budget exhaustion.
+The [tree tests](../wasm/tests/trees.test.mjs) compare nested rule heads,
+subdocument entrypoints, conflicts and base data merges. The
+[built-in tests](../wasm/tests/builtins.test.mjs) check compilation and
+linking for every registered signature and compare selected runtime
+results, including the access, release and GraphQL examples, against OPA.
 These checks are separate from the native case totals below.
 
 - [compare.py](compare.py) runs 1,440 decisions through both the Blood CLI and

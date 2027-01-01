@@ -56,7 +56,7 @@ node wasm/bundle.mjs --explain -e shipping/charge -e shipping/tags \
 # shipping/charge wasm
 # shipping/tags wasm
 # shipping/conflict wasm
-# shipping/range plan
+# shipping/range wasm
 ```
 
 The [code generator](codegen.blood) emits a private Wasm function for
@@ -65,7 +65,7 @@ negation, `else` and `default`, and inlines simple rule and function calls.
 Signed integers from −16,384 to 16,383 use Wasm comparisons, addition,
 subtraction and multiplication. A result outside that range takes the
 exact-number path. [Blood helpers](direct.blood) handle dynamic lookups,
-membership, selected built-ins, decimals and structured values.
+membership, built-in calls, decimals and structured values.
 
 The compiler emits Wasm loops for `some`, unbound indexes, `every` and
 nested comprehensions. Guards skip failed rows. Arrays preserve order and
@@ -73,6 +73,22 @@ duplicates, sets deduplicate by Rego value, and objects check computed keys
 for conflicts. Multiple `contains` or keyed clauses can contribute to one
 collection. The runtime keeps nested sets distinct from arrays and reuses
 temporary value slots between rows.
+
+Nested rule heads can mix static and dynamic paths. For example,
+`teams[team].members contains name` and `teams.ops.roles.read := true`
+contribute to the same object. Generated functions collect typed paths,
+deduplicate identical rows and reject conflicts before evaluating later
+rows. Dotted parents include matching base data. A subdocument such as
+`fleet/teams/ops/roles` can also be an entrypoint. See the
+[tree fixture](tests/trees.rego).
+
+The compiler recognizes the library's built-in signatures. It emits
+arithmetic and comparisons inline where possible and passes typed operands
+to shared Blood helpers for operations such as `numbers.range`,
+`array.slice`, `json.patch`, `walk`, `time.add_date` and
+`graphql.parse_and_verify`. Compiling a call does not supply host services.
+The [host functions](#host-functions) still need callbacks. The test-only
+`test.sleep` also needs a mock or a host implementation in Wasm.
 
 For example, [the workload policy](../examples/workload.rego) builds a set
 of present labels, checks each container and sums CPU requests. Both
@@ -97,11 +113,11 @@ and caches document results, including undefined, within each scope.
 A missing operand skips later arguments. Once a callback runs, errors
 propagate directly so the runtime cannot replay its side effects.
 
-The compiler bounds inlining and code size. Nested rule trees and unsupported
-operations such as `numbers.range` use the plan. Typed Rego input or base
-data that requires collection metadata also uses the plan. For pure
-decisions, conservative loop charges can trigger a plan retry for precise
-metering. Entry IDs and SDK calls are the same either way.
+The compiler bounds inlining and code size. An entrypoint that exceeds
+these limits or has too small a step budget can still use the plan. Typed
+Rego input or base data requiring collection metadata also uses the plan.
+For pure decisions, conservative loop charges can trigger a plan retry for
+precise metering. Entry IDs and SDK calls are the same either way.
 
 Use `--plan-only` to build a reference artifact for debugging. Both builds
 include the execution plan, so direct generation can increase file size.
@@ -196,7 +212,7 @@ fixture compares compiled metadata, functions, comprehensions, nested
 entrypoints and overrides against OPA in fresh instances. The suite also
 checks deterministic output and rejection of malformed plans. The shipping
 fixture exercises generated and plan-backed entrypoints together. Its npm
-tests compare twelve generated functions against OPA and a plan-only build
+tests compare thirteen generated functions against OPA and a plan-only build
 and verify that small integer arithmetic executes without a runtime call.
 The [collection tests](tests/collections.test.mjs) disable fallback for
 successful decisions, exercise nested loops and computed keys, and compare
@@ -204,7 +220,12 @@ the repository examples with native OPA. They also check budget boundaries,
 conflicting values and a scan longer than the value handle range. The
 [dispatch tests](tests/dispatch.test.mjs) compare independent clauses
 and scoped overrides with OPA and check callback arguments, order and
-counts against the plan at different step budgets.
+counts against the plan at different step budgets. The
+[tree tests](tests/trees.test.mjs) check overlapping paths, cross-module
+contributions, base data and repeated reads. The
+[built-in tests](tests/builtins.test.mjs) compile and link one call per
+registered signature, then compare selected decisions with native OPA and
+the plan evaluator.
 
 ## Measure startup and repeated evaluations
 

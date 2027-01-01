@@ -11,7 +11,8 @@ priv struct Code {
     steps: u64 = 0
     dynamic: bool = false
     host: bool = false
-    independent: bool = false
+    metered: bool = false
+    builtins: Map<str, u64> = Map.new()
     exact: bool = false
     strings: Map<u64, str> = Map.new()
     scope: DirectScope = DirectScope {}
@@ -76,7 +77,7 @@ priv fn auxiliary(mut c: Code, op: u32, a: u64, b: u64) {
     c.dynamic = true
     instruction(mut c, 0x20, 0)
     instruction(mut c, 0x41, op.to_u64())
-    let variable = op == D_PUSH || op == D_OPEN || op == D_KEY || op == D_STORE || op == D_DOC || op == D_SHADOW || op == D_PLAIN
+    let variable = op == D_PUSH || op == D_OPEN || op == D_KEY || op == D_STORE || op == D_DOC || op == D_SHADOW || op == D_PLAIN || op == D_MERGE
     instruction(mut c, if variable { 0x20 } else { 0x41 }, a)
     instruction(mut c, 0x41, b)
     instruction(mut c, 0x10, c.helper)
@@ -247,7 +248,8 @@ priv fn begin_builder(mut c: Code, kind: u32, parameter: u64) {
 // the same else chain short circuit. A false or null head is still defined.
 priv fn emit_document(policy: Policy, name: str, args: Vec<u64>, mut c: Code, depth: u64) -> u64 fails { Error } {
     if args.is_empty() && c.scope.docs.lookup(name) is .Some(id) { return id }
-    if depth > 64 || policy.branches.contains(name) { fail .Format }
+    if depth > 64 { fail .Format }
+    let branch = policy.branches.contains(name)
     let result = local(mut c)
     let memo = c.exact && args.is_empty()
     let rules: Vec<u64> = []
@@ -257,11 +259,10 @@ priv fn emit_document(policy: Policy, name: str, args: Vec<u64>, mut c: Code, de
     for i in 0..policy.rules.len() {
         let rule = policy.rules[i]
         if rule.name != name || rule.params.len() != args.len() { continue }
-        if rule.tree || rule.branch { fail .Format }
         if rule.fallback { fallback = .Some(i); continue }
         if rule.keyed || rule.partial {
             if !args.is_empty() || rule.alternative { fail .Format }
-            mode = if rule.keyed { D_KEYED } else { D_SET }
+            mode = if rule.tree { D_TREE } else if rule.keyed { D_KEYED } else { D_SET }
         } else {
             if !rule.alternative { chains += 1 }
             for step in rule.body { if step is .Each(_, _) { mode = D_SINGLE } }
@@ -271,8 +272,9 @@ priv fn emit_document(policy: Policy, name: str, args: Vec<u64>, mut c: Code, de
     if fallback.is_none() && rules.is_empty() { fail .Format }
     if chains > 1 {
         mode = D_SINGLE
-        c.independent = true
+        c.metered = true
     }
+    if mode == D_TREE || branch { c.metered = true }
     let key = if rules.is_empty() { fallback ?? fail .Format } else { rules[0] }
     c.bytes.push_bytes(b"\x02\x40")
     if memo {
@@ -282,8 +284,13 @@ priv fn emit_document(policy: Policy, name: str, args: Vec<u64>, mut c: Code, de
     }
     assign_const(mut c, result, 0)
     let env: Map<str, u64> = Map.new()
-    if mode != 0 {
-        let parameter = if mode == D_SINGLE { literal_slot(mut c, string(name)) } else { 0u64 }
+    if mode == D_TREE {
+        let label = literal_slot(mut c, string(name))
+        auxiliary(mut c, D_TREE_START, label, depth)
+        c.bytes.push(0x1a)
+    } else if mode != 0 {
+        let parameter = if mode == D_SINGLE { literal_slot(mut c, string(name)) }
+            else if mode == D_KEYED && memo { key + 1 } else { 0u64 }
         begin_builder(mut c, mode, parameter)
     }
     for i in rules {
@@ -294,9 +301,17 @@ priv fn emit_document(policy: Policy, name: str, args: Vec<u64>, mut c: Code, de
         } else if mode == D_SINGLE { assign_const(mut c, result, 0) }
         let bindings = env.clone()
         for j in 0..args.len() { bindings.insert(rule.params[j].clone(), args[j]) }
-        let target = if mode == D_SET || mode == D_KEYED { 0u64 } else { result }
+        let target = if mode == D_SET || mode == D_KEYED || mode == D_TREE { 0u64 } else { result }
         emit_body(policy, rule.body, rule.head, bindings, target, false, mut c, depth + 1, mode == D_SINGLE)?
         if rule.alternative { c.bytes.push(0x0b) }
+    }
+    if branch {
+        // A synthesized parent includes matching base-data siblings. Read
+        // the lexical data local so a nested with also affects the merge.
+        let root = data_local(mut c, c.scope.data)
+        let path = literal_slot(mut c, string(rule_path(policy, name)[5..].clone()))
+        auxiliary(mut c, D_MERGE, root, path)
+        c.bytes.push(0x1a)
     }
     if mode != 0 {
         auxiliary(mut c, D_FINISH, 0, 0)
@@ -309,7 +324,7 @@ priv fn emit_document(policy: Policy, name: str, args: Vec<u64>, mut c: Code, de
         emit_body(policy, rule.body, rule.head, env, result, false, mut c, depth + 1)?
         c.bytes.push(0x0b)
     }
-    if memo {
+    if memo && mode != D_KEYED {
         auxiliary(mut c, D_STORE, result, key)
         c.bytes.push(0x1a)
     }
@@ -361,13 +376,36 @@ priv fn integer_path(mut c: Code, left: u64, right: u64, cmp: u8, math: u8) {
     c.bytes.push(0x0b) // end if
 }
 
+// Keep the compact helper IDs for common operations. Other validated
+// calls carry a constant name and use the same typed built-in dispatcher
+// as the plan. No expression, rule or source text crosses this boundary.
+priv fn emit_builtin(op: str, args: Vec<u64>, mut c: Code) -> u64 fails { Error } {
+    let arity = match op {
+        "#walk" | "#format-set" => 1u64,
+        "set-subset" | "invalid-subset" => 2u64,
+        "rego.metadata.chain" | "rego.metadata.rule" => fail .Format,
+        _ => if op.starts_with("net.cidr_contains_matches#") { 2u64 }
+             else { builtin_arity(op) ?? fail .Format },
+    }
+    if args.len() != arity { fail .Format }
+    c.metered = true
+    let name = if c.builtins.lookup(op) is .Some(id) { id } else {
+        let id = literal_slot(mut c, string(op))
+        c.builtins.insert(op.clone(), id)
+        id
+    }
+    begin_builder(mut c, D_BUILTIN, name)
+    for id in args { effect(mut c, D_PUSH, id) }
+    finish_builder(mut c)
+}
+
 priv fn emit_apply(op: str, args: Vec<u64>, mut c: Code) -> u64 fails { Error } {
     let cmp = comparison_opcode(op)
     let method = 0u64
     if cmp == 0 {
         method = for i in 1..DIRECT_OPS.len() {
             if DIRECT_OPS[i] == op { break i }
-        } else { fail .Format }
+        } else { return emit_builtin(op, args, mut c)? }
     }
     if args.len() == 3 && (op == "object.get" || op == "#member") {
         return build_slots(mut c, D_ARGS + method.to_u32(), args)
@@ -491,8 +529,12 @@ priv fn emit_with(policy: Policy, args: Vec<Expr>, env: Map<str, u64>, mut c: Co
 }
 
 priv fn emit_call(policy: Policy, op: str, ids: Vec<u64>, mut c: Code, depth: u64) -> u64 fails { Error } {
-    if c.scope.constants.lookup(op) is .Some(value) { return value }
-    let target = c.scope.redirects.get(op) ?? op.clone()
+    let mock = match op {
+        "set-subset" | "invalid-subset" => "object.subset",
+        _ => if op.starts_with("net.cidr_contains_matches#") { "net.cidr_contains_matches" } else { op.clone() },
+    }
+    if c.scope.constants.lookup(mock) is .Some(value) { return value }
+    let target = c.scope.redirects.get(mock) ?? op.clone()
     if policy.host_ids.lookup(target) is .Some(id) {
         c.host = true
         begin_builder(mut c, D_HOST, id)
@@ -500,7 +542,7 @@ priv fn emit_call(policy: Policy, op: str, ids: Vec<u64>, mut c: Code, depth: u6
         return finish_builder(mut c)
     }
     if target.starts_with("call:") {
-        if !c.scope.redirects.contains(op) {
+        if !c.scope.redirects.contains(mock) {
             return emit_document(policy, target[5..].clone(), ids, mut c, depth + 1)?
         }
         // Replacement functions see the original callables, even when
@@ -514,6 +556,8 @@ priv fn emit_call(policy: Policy, op: str, ids: Vec<u64>, mut c: Code, depth: u6
         c.scope = parent
         return id
     }
+    if target == "#entry" { return build_slots(mut c, D_ARRAY, ids) }
+    if target == "#pattern-index" { return emit_apply("index", ids, mut c)? }
     if target == "set" || target == "#object" {
         return build_slots(mut c, if target == "set" { D_SET } else { D_LITERAL }, ids)
     }
@@ -542,6 +586,26 @@ priv fn emit_expr(policy: Policy, expr: Expr, env: Map<str, u64>, mut c: Code, d
         .Query(kind, args, body, names) => emit_query(policy, kind, args[0], body, names, env, mut c, depth + 1)?,
         .Array(args) | .Object(_, args) | .Apply(_, args) => {
             if expr is .Apply("#with", _) { return emit_with(policy, args, env, mut c, depth)? }
+            if expr is .Apply("#interpolate", _) {
+                begin_builder(mut c, D_TEXT, 0)
+                for arg in args {
+                    let value = emit_expr(policy, arg, env, mut c, depth + 1)?
+                    effect(mut c, D_PUSH, value)
+                }
+                return finish_builder(mut c)
+            }
+            if expr is .Apply(op, _) && (op == "and" || op == "or" || op == "not") {
+                let answer = local(mut c)
+                assign_const(mut c, answer, if op == "or" { 2 } else { 1 })
+                c.bytes.push_bytes(b"\x02\x40")
+                for arg in args {
+                    let id = emit_expr(policy, arg, env, mut c, depth + 1)?
+                    guard(mut c, id, false, op != "and")
+                }
+                assign_const(mut c, answer, if op == "or" { 1 } else { 2 })
+                c.bytes.push(0x0b)
+                return answer
+            }
             // Abort the argument list at the first undefined value. Later
             // operands may call the host or raise a conflict.
             let result = local(mut c)
@@ -567,14 +631,14 @@ priv fn emit_expr(policy: Policy, expr: Expr, env: Map<str, u64>, mut c: Code, d
 }
 
 // Keep arithmetic-only functions free of metering calls. If lowering
-// reaches a host callback or independent chains, re-emit with exact
+// needs runtime metering or reaches a host callback, re-emit with exact
 // charges and document caches. Budget failures must precede any later
 // callback or conflict, including the comparison of two successful heads.
 priv fn generate(policy: Policy, expr: Expr, helper: u64, budget: u64) -> Code fails { Error } {
     let c = Code { helper }
     let result = emit_expr(policy, expr, Map.new(), mut c, 0)?
     if !c.host && c.steps > budget { fail .Format }
-    if c.host || c.independent {
+    if c.host || c.metered {
         c = Code { helper, exact: true }
         result = emit_expr(policy, expr, Map.new(), mut c, 0)?
     } else if c.dynamic { effect(mut c, D_CHARGE, c.steps) }

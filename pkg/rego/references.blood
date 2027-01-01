@@ -81,3 +81,34 @@ priv fn base_at(data: std.json.Value, path: str) -> Option<std.json.Value> {
     for field in path.split(".") { current = current.get(field) ?? return .None }
     .Some(current)
 }
+
+// Both the evaluator and generated functions supply typed contributions.
+// Keep ordering and projection independent of how the rows were produced.
+priv fn tree_result(values: Vec<std.json.Value>, types: Map<u64, Ground>, mut state: Evaluation, depth: u64) -> Ground fails { Error } {
+    let rows = term_children(values, types, mut state.remaining)?
+    rows.sort_by { a, b => ground_order(a.children[0], b.children[0]) }
+    project_tree(mut state, rows, 0, rows.len(), 0, depth)?
+}
+
+priv fn merge_branch(rows: Vec<std.json.Value>, old: Map<u64, Ground>, base: std.json.Value, mut state: Evaluation) -> (Vec<std.json.Value>, Map<u64, Ground>) fails { Error } {
+    let doc = object_pairs(rows, state.options.detailed_conflicts)?
+    let merged = union_objects(doc, base, mut state.remaining, 0)?
+    let entries: Vec<std.json.Value> = []
+    // Merging sorts the fields and can add siblings. Metadata
+    // belongs to the original key, never to the old row number.
+    let by_key: Map<str, Ground> = Map.new()
+    for i in old.keys_view() {
+        let pair = old.get(i) ?? fail .Format
+        let key = pair.children[0].value.as_str() ?? fail .Format
+        by_key.insert(key.clone(), pair)
+    }
+    let updated: Map<u64, Ground> = Map.new()
+    for key in sorted_keys(merged) {
+        let value = merged.get(key) ?? fail .Format
+        if by_key.lookup(key) is .Some(pair) && compare(pair.children[1].value, value) == .Equal && base.get_view(key).is_none() {
+            updated.insert(entries.len(), pair.clone())
+        }
+        entries.push(array([string(key), value]))
+    }
+    (entries, updated)
+}

@@ -194,7 +194,8 @@ The bundler compiles Rego ahead of time. Load `policy.wasm` in an OPA Wasm
 SDK. The compiler generates Wasm functions for eligible entrypoints,
 including both workload decisions above. It emits loops for iteration
 and comprehensions and builds arrays, sets and objects. Generated functions
-also support independent clauses, scoped `with` overrides and host callbacks.
+also support nested rule trees, independent clauses, scoped `with` overrides,
+built-in functions and host callbacks.
 Other entrypoints use the compiled plan in the same module. Add
 `--explain` to see the choice for each entrypoint or `--plan-only` to disable
 code generation. Reuse the loaded policy for successive decisions. The default SDK

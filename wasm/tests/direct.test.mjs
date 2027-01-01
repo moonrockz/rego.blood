@@ -9,8 +9,8 @@ import { helperIndex, link } from "../link.mjs";
 const bytes = name => readFileSync("target/" + name + ".wasm");
 const engine = bytes("engine");
 const modules = [readFileSync("tests/direct.rego", "utf8")];
-const direct = ["allow", "class", "charge", "same", "different", "less", "ratio", "selected", "name", "size", "tags", "conflict"];
-const entrypoints = [...direct, "range"].map(key => "shipping/" + key);
+const direct = ["allow", "class", "charge", "same", "different", "less", "ratio", "selected", "name", "size", "tags", "conflict", "range"];
+const entrypoints = direct.map(key => "shipping/" + key);
 const args = entrypoints.flatMap(key => ["-e", key]);
 const data = { roles: ["pilot", "dev"], limits: { west: 100, east: 1 } };
 
@@ -21,14 +21,20 @@ function bundle(name, ...options) {
 
 test("entrypoints select Wasm independently, with plan-only and metered fallbacks", () => {
   assert.deepEqual(bundle("explained"),
-    entrypoints.map((key, i) => key + (i < direct.length ? " wasm" : " plan")));
+    entrypoints.map(key => key + " wasm"));
   assert.ok(bytes("explained").equals(bytes("direct")));
+  const mixed = bundle("mixed", "--budget", "6");
+  assert.ok(mixed.includes("shipping/size wasm"));
+  assert.ok(mixed.includes("shipping/allow plan"));
+  const loaded = sdk.loadPolicySync(bytes("mixed"));
+  assert.deepEqual(loaded.evaluate({ items: [1, 2] }, "shipping/size"), [{ result: 2 }]);
+  assert.throws(() => loaded.evaluate({}, "shipping/allow"), /step budget/);
   assert.deepEqual(bundle("slow", "--plan-only"), entrypoints.map(key => key + " plan"));
   assert.deepEqual(bundle("metered", "--budget", "1"), entrypoints.map(key => key + " plan"));
   assert.throws(() => sdk.loadPolicySync(bytes("metered")).evaluate({}), /step budget/);
 });
 
-test("both the generated body and the plan can execute within one module", () => {
+test("the linked entrypoint executes its generated body", () => {
   const code = new Map();
   const plan = compile({ modules, entrypoints, hosts: {}, budget: 100000 }, helperIndex(engine), code);
   assert.deepEqual([...code.keys()], direct.map((_, i) => i));

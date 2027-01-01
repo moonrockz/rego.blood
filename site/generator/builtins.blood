@@ -213,6 +213,21 @@ result := json.filter(doc, ["/job/id"])"#
             result: r#"{"job": {"id": 42}}"#
         },
         Topic {
+            id: "graphql", title: "GraphQL"
+            entries: [
+                ("graphql.parse_query(text)", "Parse a query into a syntax tree. Operations and Fragments contain the definitions present in the document. This step checks syntax only."),
+                ("graphql.parse_schema(text)", "Parse schema definitions, extensions, directives and root operations into a syntax tree. Use schema_is_valid to check references between types."),
+                ("graphql.schema_is_valid(schema)", "Check a schema supplied as text or a parsed schema object. Invalid syntax and invalid type references return false."),
+                ("graphql.is_valid(query, schema)", "Check a query against its schema. Both arguments accept text or syntax trees. Pass query text for fragment spreads and inline fragments, since OPA 1.23 reads supplied tree selections as fields."),
+                ("graphql.parse(query, schema)", "Validate and return [queryTree, schemaTree]. Invalid documents yield undefined or an evaluation error when strict built-in errors are enabled."),
+                ("graphql.parse_and_verify(query, schema)", "Return [true, queryTree, schemaTree] on success or [false, {}, {}] on validation failure. Resource limits still raise an error.")
+            ]
+            example: r#"schema := "type Query { release(id: ID!): String }"
+result := [graphql.is_valid("{ release(id: 7) }", schema),
+           graphql.is_valid("{ release }", schema)]"#
+            result: "[true, false]"
+        },
+        Topic {
             id: "identifiers", title: "UUIDs"
             entries: [
                 ("uuid.parse(text)", "Read the variant and version from a canonical, compact, wrapped or URN UUID. Versions 1 and 2 also expose the timestamp, node and clock sequence. Malformed strings yield undefined.")

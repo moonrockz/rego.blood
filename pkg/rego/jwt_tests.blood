@@ -1,0 +1,122 @@
+namespace rego
+
+test "one evaluation instant for the clock, nested scopes and JWT validity" {
+    let policy = compile(r#"package t
+        clock := time.now_ns()
+        clocks := [a, b, c] if {
+            a := clock
+            b := clock with time.now_ns as 7
+            c := clock
+        }
+        signed := io.jwt.encode_sign({"alg": "HS256"}, {"nbf": 1.5, "exp": 2},
+            {"kty": "oct", "k": base64url.encode_no_pad("example")})
+        valid := io.jwt.decode_verify(signed, {"alg": "HS256", "secret": "example"})[0]
+        pinned := io.jwt.decode_verify(signed, {"secret": "example", "time": 1500000000})[0]
+    "#)?
+    let data = std.json.Value.parse("{}")?
+    assert (try query(policy, "data.t.valid", .Null)) is .Err(.UnmockedBuiltin("time.now_ns"))
+    let now = Options { now_ns: .Some(1500000000) }
+    let clocks = evaluate_with_options(policy, "data.t.clocks", .None, data, now)? ?? .Null
+    assert clocks.encode() == "[1500000000,7,1500000000]"
+    assert evaluate_with_options(policy, "data.t.valid", .None, data, now)? is .Some(.Bool { value: true })
+    for instant in [1499999999i64, 2000000000] {
+        let options = Options { now_ns: .Some(instant) }
+        assert evaluate_with_options(policy, "data.t.valid", .None, data, options)? is .Some(.Bool { value: false })
+        assert evaluate_with_options(policy, "data.t.pinned", .None, data, options)? is .Some(.Bool { value: true })
+    }
+}
+
+test "JWT signature checks and claims validation are distinct" {
+    let policy = compile(r#"package t
+        key := {"kty": "oct", "k": base64url.encode_no_pad("example")}
+        token := io.jwt.encode_sign({"alg": "HS384"}, {"aud": ["launch"], "iss": "ops"}, key)
+        valid := io.jwt.decode_verify(token, input)
+        checks := [io.jwt.verify_hs384(token, "example"), io.jwt.verify_hs256(token, "example"),
+            io.jwt.verify_hs384(token, "other"), io.jwt.decode(token)[1].iss]
+    "#)?
+    assert (query(policy, "data.t.checks", .Null)? ?? .Null).encode() == r#"[true,false,false,"ops"]"#
+    let options = std.json.Value.parse(r#"{"secret":"example","alg":"HS384","iss":"ops","aud":"launch"}"#)?
+    assert (query(policy, "data.t.valid", options)? ?? .Null).at(0)? is .Bool { value: true }
+    for source in [
+        r#"{"secret":"example","aud":"launch","alg":"HS256"}"#,
+        r#"{"secret":"example","aud":"launch","iss":"wrong"}"#,
+        r#"{"secret":"example"}"#,
+        r#"{"secret":"wrong","aud":"launch"}"#
+    ] {
+        let bad = std.json.Value.parse(source)?
+        assert (query(policy, "data.t.valid", bad)? ?? .Null).encode() == "[false,{},{}]"
+    }
+}
+
+test "nested JWT validation checks every signature and rejects critical extensions" {
+    let policy = compile(r#"package t
+        sign(header, payload, key) := io.jwt.encode_sign_raw(json.marshal(header), payload,
+            json.marshal({"kty": "oct", "k": base64url.encode_no_pad(key)}))
+        inner := sign({"alg": "HS512"}, "{\"sub\":\"test\"}", input.inner)
+        outer := sign({"alg": "HS512", "cty": "JWT", "typ": "application/jwt"}, inner, input.outer)
+        result := io.jwt.decode_verify(outer, {"secret": "demo", "alg": "HS512"})[0]
+        subject := io.jwt.decode(outer)[1].sub
+        critical := sign({"alg": "HS512", "crit": ["custom"], "custom": true}, "{}", "demo")
+        refused := io.jwt.decode_verify(critical, {"secret": "demo"})[0]
+    "#)?
+    let both = std.json.Value.parse(r#"{"inner":"demo","outer":"demo"}"#)?
+    assert query(policy, "data.t.result", both)? is .Some(.Bool { value: true })
+    assert query(policy, "data.t.refused", both)? is .Some(.Bool { value: false })
+    for source in [r#"{"inner":"demo","outer":"other"}"#, r#"{"inner":"other","outer":"demo"}"#] {
+        let request = std.json.Value.parse(source)?
+        assert query(policy, "data.t.result", request)? is .Some(.Bool { value: false })
+        assert (query(policy, "data.t.subject", request)? ?? .Null).as_str() == .Some("test")
+    }
+}
+
+test "JWT structural errors respect strict mode and do not return claims" {
+    let policy = compile(r#"package t
+        result := io.jwt.decode(input)
+        missing := io.jwt.decode_verify(input, {})
+        unsupported := io.jwt.encode_sign({"alg":"RS256"}, {}, {"kty":"RSA"})
+    "#)?
+    let data = std.json.Value.parse("{}")?
+    let strict = Options { strict_builtin_errors: true }
+    assert query(policy, "data.t.result", string("not-a-token"))?.is_none()
+    assert (try evaluate_with_options(policy, "data.t.result", .Some(string("x.y")), data, strict)) is .Err(.Evaluation {
+        code: "eval_builtin_error", line: 2, message: "io.jwt.decode: encoded JWT must have 3 sections, found 2", ..
+    })
+    assert (try evaluate_with_options(policy, "data.t.missing", .Some(string("x.y.z")), data, strict)) is .Err(.Evaluation {
+        code: "eval_builtin_error", line: 3, message: "io.jwt.decode_verify: no key constraint", ..
+    })
+    assert (try query(policy, "data.t.unsupported", .Null)) is .Err(.UnsupportedJwt("RS256"))
+}
+
+test "HMAC and digest operations use UTF-8 and consume evaluation budget" {
+    let policy = compile(r#"package t
+        hash := crypto.sha256(input)
+        mac := crypto.hmac.sha256(input, "key")
+        equal := crypto.hmac.equal(mac, crypto.hmac.sha256("abc", "key"))
+    "#)?
+    assert (query(policy, "data.t.hash", string("abc"))? ?? .Null).as_str() == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert query(policy, "data.t.equal", string("abc"))? is .Some(.Bool { value: true })
+    assert query(policy, "data.t.equal", string("äbc"))? is .Some(.Bool { value: false })
+    let data = std.json.Value.parse("{}")?
+    assert (try evaluate(policy, "data.t.hash", string(zeros(4096)), data, 32)) is .Err(.Limit)
+}
+
+test "unsupported keys, malformed signatures and resource limits cannot grant access" {
+    let policy = compile(r#"package t
+        short := io.jwt.verify_hs256("e30.e30.AA", "example")
+        encrypted := io.jwt.decode("eyJlbmMiOiJBMjU2R0NNIn0.e30.")
+        token := io.jwt.encode_sign({"alg":"HS256"}, {"sub":"demo"}, {"kty":"oct","k":"ZGVtbw"})
+        mismatch := io.jwt.decode_verify(token, {"cert":"demo"})
+        unsupported := io.jwt.decode_verify(token, {"secret":"demo", "extra":true})
+        checked := io.jwt.decode_verify(input, {"secret":"demo"})
+    "#)?
+    let data = std.json.Value.parse("{}")?
+    assert query(policy, "data.t.short", .Null)? is .Some(.Bool { value: false })
+    assert query(policy, "data.t.encrypted", .Null)?.is_none()
+    assert (query(policy, "data.t.mismatch", .Null)? ?? .Null).encode() == "[false,{},{}]"
+    assert query(policy, "data.t.unsupported", .Null)?.is_none()
+    let options = Options { strict_builtin_errors: true }
+    assert (try evaluate_with_options(policy, "data.t.unsupported", .None, data, options)) is .Err(.Evaluation {
+        message: "io.jwt.decode_verify: unknown token validation constraint: extra", ..
+    })
+    assert (try evaluate(policy, "data.t.checked", string(zeros(4096)), data, 32)) is .Err(.Limit)
+}

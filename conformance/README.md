@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 343 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 394 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -16,11 +16,15 @@ neither OPA nor Python.
   limits, URIs and label sets. The suite also compares mixed-family CIDR
   merging and 28 regex patterns applied to 11 texts each, checking captures,
   splitting and replacement. It checks UUID parsing, glob escaping, virtual
-  documents and nine invalid operations in both default and strict modes.
+  documents and 14 invalid operations in both default and strict modes.
   The [GraphQL gateway](../examples/graphql.rego) checks read-only requests,
   including documents with mixed operations. The suite compares complete
   query and schema trees, validation from text and parsed objects, fragment
   cycles, invalid inputs and recursive types.
+  The [token gate](../examples/token/) uses an independently signed Ed25519
+  fixture. The comparison checks PEM and JWK inputs, validity boundaries,
+  a changed signature and a mismatched release. It also compares HMAC JWTs,
+  digests, Unicode input and long keys.
   The strict checks compare the full error code, source line and message.
 - [upstream.py](upstream.py) checks the original modules and expected results
   from the [OPA v1.23.0 corpus](https://github.com/open-policy-agent/opa/tree/7c0ba9de299900febb624e46c8255fdf97847b12/v1/test/cases/testdata/v1).
@@ -30,9 +34,9 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,163 | 1,945 decisions and 218 expected errors matched. |
+| Pass | 2,249 | 2,012 decisions and 237 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 351 | 303 decision cases and 48 error cases stopped at an unsupported operation or other rejection. |
+| Rejected | 265 | 236 decision cases and 29 error cases stopped at an unsupported operation or other rejection. |
 | Outside the adapter | 24 | The CLI or test adapter cannot express this case yet. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 
@@ -44,6 +48,9 @@ Two compare a document path against `input` or a
 numeric literal. For those, the adapter appends a rule containing the original
 query and checks for success or undefined. Missing input uses the CLI's
 `--no-input` option so it remains distinct from explicit JSON null.
+For base data, a missing or null map selects an empty store, matching
+[OPA’s test runner](https://github.com/open-policy-agent/opa/blob/7c0ba9de299900febb624e46c8255fdf97847b12/v1/topdown/exported_test.go#L160-L164).
+The example CLI supplies one wall-clock timestamp per evaluation.
 
 Single assignments and calls with a final output variable run in a rule
 that projects the requested binding. For a query without modules the

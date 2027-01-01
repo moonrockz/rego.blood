@@ -1,0 +1,198 @@
+namespace rego
+
+// Read token components as bytes. A signature is arbitrary binary data,
+// while JSON must decode as UTF-8 before it can enter the evaluator.
+priv fn jwt_part(op: str, text: str, field: str) -> Vec<u8> fails { Error } {
+    let start = text.find("=") ?? text.len()
+    let i = 0u64
+    while i < start {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '\n' && c != '\r' { break }
+        i += 1
+    }
+    if i == start && decode64(text, true) is .Some(bytes) { return bytes.clone() }
+    if i == text.len() && i % 4 == 1 { fail bad_call(op, "JWT $field had invalid encoding: illegal base64url string") }
+    fail bad_call(op, "JWT $field had invalid encoding: illegal base64 data at input byte $i")
+}
+
+priv fn jwt_text(op: str, text: str, field: str) -> str fails { Error } {
+    let bytes = jwt_part(op, text, field)?
+    std.text.from_utf8(bytes) ?? fail bad_call(op, "JWT $field is not UTF-8")
+}
+
+// OPA keeps the last occurrence of duplicate JSON members in a JWT,
+// including inside nested objects. Do this before any field lookups.
+priv fn jwt_members(value: std.json.Value, depth: u64, mut remaining: u64) -> std.json.Value fails { Error } {
+    if depth > 64 { fail .Limit }
+    spend(mut remaining)?
+    let items: Vec<std.json.Value> = []
+    if value is .Object { keys, values } {
+        let fields: Vec<str> = []
+        let positions: Map<str, u64> = Map.new()
+        for i in 0..value.len() {
+            let key = keys.get(i)
+            let child = jwt_members(values.get(i), depth + 1, mut remaining)?
+            if positions.lookup(key) is .Some(index) { items[index] = child }
+            else {
+                positions.insert(key.clone(), items.len())
+                fields.push(key.clone())
+                items.push(child)
+            }
+        }
+        return .Object { keys: fields.items, values: items.items }
+    }
+    if value is .List { items: children } {
+        for i in 0..children.len() { items.push(jwt_members(children.get(i), depth + 1, mut remaining)?) }
+        return array(items)
+    }
+    value.clone()
+}
+
+priv fn jwt_object(op: str, source: str, header: bool, mut remaining: u64) -> std.json.Value fails { Error } {
+    let prefix = if header { "bad JWT header: " } else { "" }
+    let parsed = std.json.Value.parse(source) ?? fail bad_call(op, "${prefix}invalid JSON")
+    if !parsed.is_object() { fail bad_call(op, "${prefix}decoded JSON type was not an Object") }
+    let doc = jwt_members(parsed, 0, mut remaining)?
+    check_document(doc, 0)?
+    if header && doc.get_view("enc").is_some() { fail bad_call(op, "JWT is a JWE object, which is not supported") }
+    doc
+}
+
+priv fn jwt_field(doc: std.json.Value, name: str) -> str {
+    (doc.get(name) ?? .Null).as_str() ?? ""
+}
+
+priv fn jwt_parts(op: str, token: str, mut remaining: u64) -> Vec<str> fails { Error } {
+    crypto_cost(token.len(), mut remaining)?
+    let count = 1u64
+    for i in 0..token.len() { if token.byte(i) == '.' { count += 1 } }
+    if count == 1 { fail bad_call(op, "encoded JWT had no period separators") }
+    if count != 3 { fail bad_call(op, "encoded JWT must have 3 sections, found $count") }
+    token.split(".")
+}
+
+priv fn jwt_decode(op: str, token: str, mut remaining: u64) -> std.json.Value fails { Error } {
+    let current = token.clone()
+    for _ in 0..8 {
+        let parts = jwt_parts(op, current, mut remaining)?
+        let header = jwt_object(op, jwt_text(op, parts[0], "header")?, true, mut remaining)?
+        let payload = jwt_text(op, parts[1], "payload")?
+        if jwt_field(header, "cty") == "JWT" {
+            current = std.text.trim_matches(payload, "\"'")
+            continue
+        }
+        let claims = jwt_object(op, payload, false, mut remaining)?
+        let signature = jwt_part(op, parts[2], "signature")?
+        return array([header, claims, string(std.enc.hex_str(signature.view_of()))])
+    }
+    fail .Limit
+}
+
+priv fn jwt_header_ok(op: str, header: std.json.Value) -> bool fails { Error } {
+    for name in ["alg", "cty", "typ", "kid"] {
+        if header.get_view(name).is_some() && !(header.get(name) ?? .Null).is_str() {
+            fail bad_call(op, "$name: must be a string")
+        }
+    }
+    if jwt_field(header, "alg").is_empty() { return false }
+    // Detached / unencoded payloads require separate JWS handling.
+    if header.get_view("b64").is_some() && !((header.get("b64") ?? .Null).as_bool() ?? false) { return false }
+    if (try header.get("crit")).ok() is .Some(critical) {
+        if !critical.is_array() { fail bad_call(op, "crit: must be a list") }
+        if critical.len() == 0 { fail bad_call(op, "crit: must be a nonempty list") }
+        for item in members(critical) {
+            let name = item.as_str() ?? fail bad_call(op, "crit: must be a list of strings")
+            match name {
+                "alg" | "kid" | "typ" | "cty" => (),
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+priv fn jwt_constraints(op: str, constraints: std.json.Value) fails { Error } {
+    for key in sorted_keys(constraints) {
+        let value = constraints.get(key) ?? fail .Format
+        match key {
+            "secret" | "cert" | "iss" | "alg" | "aud" => {
+                if !value.is_str() { fail bad_call(op, "$key constraint: must be a string") }
+            },
+            "time" => {
+                if !value.is_number() { fail bad_call(op, "token time constraint: must be a number") }
+                if decimal_value(value).negative { fail bad_call(op, "token time constraint: must not be negative") }
+            },
+            _ => fail bad_call(op, "unknown token validation constraint: $key"),
+        }
+    }
+    let secret = !jwt_field(constraints, "secret").is_empty()
+    let cert = constraints.get_view("cert").is_some()
+    if secret && cert { fail bad_call(op, "duplicate key constraints") }
+    if !secret && !cert { fail bad_call(op, "no key constraint") }
+}
+
+priv fn jwt_claims_ok(op: str, claims: std.json.Value, constraints: std.json.Value, now_ns: Option<i64>) -> bool fails { Error } {
+    let issuer = jwt_field(constraints, "iss")
+    if !issuer.is_empty() && issuer != jwt_field(claims, "iss") { return false }
+    let audience = jwt_field(constraints, "aud")
+    if (try claims.get("aud")).ok() is .Some(value) {
+        if value.is_array() {
+            let found = for item in members(value) {
+                if item.as_str() == .Some(audience.clone()) { break true }
+            } else { false }
+            if !found { return false }
+        } else if value.as_str() != .Some(audience.clone()) { return false }
+    } else if !audience.is_empty() { return false }
+    for key in ["exp", "nbf"] {
+        let bound = claims.get(key) ?? continue
+        if !bound.is_number() { fail bad_call(op, "$key value must be a number") }
+        // OPA compares NumericDate seconds against the evaluation time,
+        // unless the caller supplied an explicit nanosecond constraint.
+        let ns = constraints.get("time") ?? std.json.Value.from_i64(now_ns ?? fail .UnmockedBuiltin("time.now_ns"))
+        if decimal_value(ns).negative { fail bad_call(op, "token time constraint: must not be negative") }
+        let now = ns.as_f64() ?? fail bad_call(op, "token time constraint: unvalid float64")
+        let seconds = std.json.Value.from_f64(now / 1000000000.0)
+        if !seconds.is_number() { fail bad_call(op, "token time constraint: unvalid float64") }
+        let before = compare_numbers(seconds, bound) == .Less
+        if key == "exp" && !before { return false }
+        if key == "nbf" && before { return false }
+    }
+    true
+}
+
+priv fn jwt_unverified() -> std.json.Value {
+    let empty = std.json.Value.parse("{}") ?? .Null
+    array([boolean(false), empty.clone(), empty])
+}
+
+priv fn jwt_validate(op: str, token: str, constraints: std.json.Value, now_ns: Option<i64>, mut remaining: u64) -> std.json.Value fails { Error } {
+    jwt_constraints(op, constraints)?
+    let trusted = jwt_field(constraints, "alg")
+    let cert = constraints.get_view("cert").is_some()
+    let key = jwt_field(constraints, if cert { "cert" } else { "secret" })
+    let current = token.clone()
+    for _ in 0..8 {
+        let parts = jwt_parts(op, current, mut remaining)?
+        let header = jwt_object(op, jwt_text(op, parts[0], "header")?, true, mut remaining)?
+        if !jwt_header_ok(op, header)? { return jwt_unverified() }
+        let alg = jwt_field(header, "alg")
+        if !trusted.is_empty() && alg != trusted { return jwt_unverified() }
+        // The caller selects the key family. Never treat public material
+        // as an HMAC secret, or follow key URLs supplied by the token.
+        if cert && alg != "EdDSA" {
+            if alg == "HS256" || alg == "HS384" || alg == "HS512" || alg == "none" { return jwt_unverified() }
+            fail .UnsupportedJwt(alg.clone())
+        }
+        if !cert && alg != "HS256" && alg != "HS384" && alg != "HS512" { return jwt_unverified() }
+        if !jwt_verify(op, parts, key, alg, jwt_field(header, "kid"), mut remaining)? { return jwt_unverified() }
+        let text = jwt_text(op, parts[1], "payload")?
+        if std.text.upper(jwt_field(header, "cty")) == "JWT" {
+            current = text
+            continue
+        }
+        let payload = jwt_object(op, text, false, mut remaining)?
+        if !jwt_claims_ok(op, payload, constraints, now_ns)? { return jwt_unverified() }
+        return array([boolean(true), header, payload])
+    }
+    fail .Limit
+}

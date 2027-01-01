@@ -5,6 +5,19 @@ namespace rego
 // reach this boundary. Internal operations can also legitimately be undefined.
 priv fn apply_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation) -> Option<std.json.Value> fails { Error } {
     let strict = state.options.strict_builtin_errors
+    if op == "time.now_ns" && state.options.now_ns is .Some(now) {
+        return .Some(std.json.Value.from_i64(now))
+    }
+    if op.starts_with("crypto.") || op.starts_with("io.jwt.") {
+        let result = crypto_call(op, args, state.options.now_ns, mut state.remaining) catch {
+            Error.Evaluation { code, message, module_index, line } => {
+                if !strict { return .None }
+                fail .Evaluation { code, message, module_index, line }
+            },
+            error => fail error,
+        }
+        return .Some(result)
+    }
     if op.starts_with("graphql.") { return graphql(op, args, strict, mut state.remaining)? }
     if op == "units.parse" || op == "units.parse_bytes" { return quantity(args[0], op, strict)? }
     if op == "uri.is_valid" || op == "uri.parse" { return uri_op(op, args[0], strict)? }

@@ -189,6 +189,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 }
                 let usage = if logical { Context.Predicate } else if allow_set || !relation.is_empty() { Context.Collection } else { Context.Value }
                 if i == 0 && (op == "graph.reachable" || op == "graph.reachable_paths" || op == "json.marshal" || op == "json.marshal_with_options") { usage = .Json }
+                if op == "io.jwt.encode_sign" { usage = .Json }
                 let arg = resolve(args[i], mut scope, kinds, usage)?
                 if op == "#interpolate" && set_expr(args[i], scope, kinds) {
                     compiled.push(.Apply("#format-set", [arg]))

@@ -11,6 +11,7 @@ pub enum Error {
     Format
     UnsupportedNumber(str)
     UnsupportedRegex
+    UnsupportedJwt(str)
     UnmockedBuiltin(str)
     UnsupportedTimeZone(str)
     UnsupportedTimeLayout(str)
@@ -22,6 +23,8 @@ pub enum Error {
 @derive(Copy)
 pub struct Options {
     pub budget: u64 = 100000
+    // One host-provided Unix timestamp shared by all calls and nested scopes.
+    pub now_ns: Option<i64> = .None
     pub strict_builtin_errors: bool = false
     pub detailed_conflicts: bool = false
 }

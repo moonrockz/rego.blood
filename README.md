@@ -21,7 +21,7 @@
 Evaluate a [subset of OPA Rego v1](#supported-rego-subset) in Blood. Compile a
 module once and query its rules with different JSON inputs. The [library](pkg/rego)
 has no package dependencies or host capabilities. It never starts OPA or reads
-files. The [example CLI](examples/eval) owns file access.
+files. The [example CLI](examples/eval) reads files and samples the clock once per evaluation.
 
 This is an early implementation. Check a policy against OPA before relying on
 it. The examples target [Moon-Lander](https://github.com/moonrockz/moon-lander-blood)
@@ -93,6 +93,22 @@ blood run eval.main -- examples/graphql.rego data.gateway.allow examples/graphql
 # true
 ```
 
+The [release token example](examples/token/) checks a signed release name,
+issuer, audience and permission. It uses a disposable Ed25519 fixture, a
+public key and a fixed timestamp. Change the release to `lander-v2` or set
+`trust.now_ns` to `1750000060000000000` to see the decision become false.
+
+```sh
+dir=examples/token
+blood run eval.main -- "$dir/gate.rego" data.launch.allow "$dir/request.json" "$dir/data.json"
+# true
+```
+
+> [!WARNING]
+> The cryptographic built-ins are experimental. [Blood 0.0.28](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/jwt/README.md)
+> documents its unaudited cryptography. Use test data only and keep real keys
+> and tokens out of the playground. Do not use these built-ins for production authentication.
+
 The CLI accepts `POLICY.rego data.package.rule INPUT.json [DATA.json [MORE.rego ...]]`.
 A package path such as `data.access` returns its defined documents and omits functions.
 Supply a file containing `{}` for empty base data when passing extra modules.
@@ -147,7 +163,8 @@ test "only reviewers may approve" {
   Use `.Some(.Null)` for an explicit JSON null.
 - `rego.evaluate_with_options(policy, path, input, data, options)` takes the same
   optional input as `evaluate_optional`. The default `rego.Options {}` uses
-  100,000 steps. Set `strict_builtin_errors: true` to surface supported built-in
+  100,000 steps. Supply `now_ns: .Some(instant)` for a fixed Unix timestamp
+  in nanoseconds. Set `strict_builtin_errors: true` to surface supported built-in
   failures as `rego.Error.Evaluation` instead of treating them as undefined.
   Set `detailed_conflicts: true` for OPA-style conflict diagnostics. Both flags
   default to false. Existing entry points retain `Conflict(name)`.
@@ -189,7 +206,9 @@ unsupported calls still return undefined or a library-specific error.
 | JSON | `json.filter`, `json.remove`, `json.is_valid`, `json.marshal`, `json.marshal_with_options`, `json.unmarshal` |
 | GraphQL | `graphql.parse_query`, `graphql.parse_schema`, `graphql.parse`, `graphql.is_valid`, `graphql.schema_is_valid` and `graphql.parse_and_verify` |
 | Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
-| Time | `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns` and RFC 3339 layouts for `time.parse_ns` |
+| Tokens | `io.jwt.decode`, `io.jwt.decode_verify`, `io.jwt.verify_hs256`, `io.jwt.verify_hs384`, `io.jwt.verify_hs512`, `io.jwt.verify_eddsa`, `io.jwt.encode_sign`, `io.jwt.encode_sign_raw` |
+| Digests | `crypto.md5`, `crypto.sha1`, `crypto.sha256`, `crypto.hmac.md5`, `crypto.hmac.sha1`, `crypto.hmac.sha256`, `crypto.hmac.sha512`, `crypto.hmac.equal` |
+| Time | `time.now_ns`, `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns` and RFC 3339 layouts for `time.parse_ns` |
 | Regular expressions | `regex.match`, `regex.is_valid`, `regex.find_n`, `regex.find_all_string_submatch_n`, `regex.split`, `regex.replace`, `regex.template_match` |
 | Identifiers | `uuid.parse` for canonical, compact, wrapped and URN input. Versions 1 and 2 expose time, node and clock details |
 | URIs | `uri.parse` and `uri.is_valid` for absolute and relative references |
@@ -239,10 +258,23 @@ bytes and 32 captures. Named groups, Unicode properties and POSIX classes
 remain unsupported. Some unsupported syntax raises `UnsupportedRegex` and
 invalid patterns generally yield undefined, or false for `regex.is_valid`.
 
-Calendar operations use UTC. Supply an instant through input, or use
-`with time.now_ns as instant` for a scoped replacement. Unmocked calls to
-`time.now_ns` and `http.send` raise `UnmockedBuiltin`. Unsupported zones and
-layouts raise `UnsupportedTimeZone` and `UnsupportedTimeLayout`. Network
+`io.jwt.decode` reads unverified data. The `verify_*` functions check signatures
+only. For claim checks use `io.jwt.decode_verify` and require a true first
+element. Pin `alg`, `iss` and `aud` using trusted policy data. Use `secret` for
+HS256, HS384 or HS512, or `cert` for an Ed25519 PEM public key, JWK or JWK
+set encoded as a string. A rejected signature or claim returns
+`[false, {}, {}]`. Require `exp` in the policy if the token must expire.
+The evaluator checks up to eight token layers. RSA, ECDSA, encrypted
+tokens and X.509 certificates remain unsupported. Signing uses octet or
+Ed25519 JWKs. MD5 and SHA-1 are included for legacy compatibility only.
+
+Calendar operations use UTC. The library reads `time.now_ns()` from
+`Options.now_ns` unless a scoped `with` replaces the call. JWT validation
+uses the explicit `time` constraint or the same host timestamp for `exp`
+and `nbf`. These claims are in seconds, both time sources in nanoseconds.
+Missing required time and unmocked calls to `http.send` raise
+`UnmockedBuiltin`. The example CLI provides the current timestamp.
+Unsupported zones and layouts raise `UnsupportedTimeZone` and `UnsupportedTimeLayout`. Network
 expansion is limited to 65,536 addresses and the remaining evaluation budget.
 
 The engine does not yet support arbitrary query expressions,
@@ -274,8 +306,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,163 of 2,538 cases in OPA 1.23.0, including 1,945 decision cases and
-218 expected errors. Another 351 are rejected and 24 are outside the adapter.
+2,249 of 2,538 cases in OPA 1.23.0, including 2,012 decision cases and
+237 expected errors. Another 265 are rejected and 24 are outside the adapter.
 
 ## Website
 

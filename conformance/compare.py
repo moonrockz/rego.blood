@@ -1,5 +1,6 @@
 """Compare public CLI results with OPA. No runtime dependency for the Blood library."""
 
+import base64
 import json
 from pathlib import Path
 import subprocess
@@ -247,9 +248,63 @@ def main(binary, root):
             compare(binary, policy, f"data.schema.{rule}", path)
             count += 1
 
+    # The fixture is signed independently with an ephemeral Ed25519 key.
+    # Only its public key and a fixed evaluation instant ship with the tests.
+    example = EXAMPLES / "token"
+    request = json.loads((example / "request.json").read_text())
+    trust = json.loads((example / "data.json").read_text())["trust"]
+    public = trust["public_key"]
+    jwk = dict(kty="OKP", crv="Ed25519", x=base64.urlsafe_b64encode(
+        base64.b64decode(public.splitlines()[1])[-32:]).decode().rstrip("="))
+    data_path = root / "trust.json"
+    for certificate in (public, json.dumps(jwk), json.dumps({"keys": [jwk]})):
+        for instant in (1749999999, 1750000000, 1750000059, 1750000060):
+            data_path.write_text(json.dumps({"trust": dict(public_key=certificate, now_ns=instant * 10**9)}))
+            path.write_text(json.dumps(request))
+            compare(binary, example / "gate.rego", "data.launch.allow", path, data_path)
+            count += 1
+    unsigned, signature = request["token"].rsplit(".", 1)
+    altered = ("A" if signature[0] != "A" else "B") + signature[1:]
+    for changes in ({"release": "other"}, {"token": f"{unsigned}.{altered}"}, {"token": "invalid"}):
+        path.write_text(json.dumps(request | changes))
+        compare(binary, example / "gate.rego", "data.launch.allow", path, example / "data.json")
+        count += 1
+
+    policy.write_text("""package tokens
+        signed := io.jwt.encode_sign({"typ": "JWT", "alg": input.alg}, input.claims,
+            {"kty": "oct", "k": base64url.encode_no_pad(input.secret)})
+        decoded := io.jwt.decode(signed)
+        verified := io.jwt.decode_verify(signed, input.constraints)
+    """)
+    for alg in ("HS256", "HS384", "HS512"):
+        secret = "example-" * 8
+        constraints = dict(alg=alg, iss="issuer", aud="client", secret=secret, time=1500000000)
+        claims = dict(sub="航天", exp=2, nbf=1.5, aud=["other", "client"], iss="issuer")
+        for changes in ({}, {"secret": "different"}, {"alg": "EdDSA"}, {"aud": "unknown"},
+                        {"iss": "other"}, {"time": 1499999999}, {"time": 2000000000}):
+            path.write_text(json.dumps(dict(alg=alg, claims=claims, secret=secret,
+                                            constraints=constraints | changes)))
+            for rule in (("signed", "decoded", "verified") if not changes else ("verified",)):
+                compare(binary, policy, f"data.tokens.{rule}", path)
+                count += 1
+
+    policy.write_text("""package digest
+        result := [crypto.md5(input.text), crypto.sha1(input.text), crypto.sha256(input.text),
+            crypto.hmac.md5(input.text, input.key), crypto.hmac.sha1(input.text, input.key),
+            crypto.hmac.sha256(input.text, input.key), crypto.hmac.sha512(input.text, input.key),
+            crypto.hmac.equal(input.text, input.key)]
+    """)
+    for text, key in (("", ""), ("abc", "ABC"), ("å月", "🌙"), ("a" * 127, "z" * 200)):
+        path.write_text(json.dumps(dict(text=text, key=key)))
+        compare(binary, policy, "data.digest.result", path)
+        count += 1
+
     # Each of these is undefined in default mode. Strict mode must identify
     # the same failure at the same source line in both evaluators.
-    errors = (("count(input)", 12), ("array.reverse(input)", {}),
+    errors = (("io.jwt.decode(input)", "bad"), ("io.jwt.decode(input)", "e30.e30"),
+              ("io.jwt.decode_verify(input, {})", "e30.e30."),
+              ('io.jwt.verify_hs256(input, "demo")', "one.two"),
+              ("crypto.sha256(input)", 0), ("count(input)", 12), ("array.reverse(input)", {}),
               ("object.keys(input)", "bad"), ("1 / input", 0),
               ("substring(input, -1, 1)", "é"), ("numbers.range(input, 5)", 1.2),
               ("graphql.parse_query(input)", '{ f(x: "é") alias: { } }'),

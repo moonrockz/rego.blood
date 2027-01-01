@@ -1,0 +1,178 @@
+namespace rego
+
+priv fn jwt_json(op: str, source: str) -> std.json.Value fails { Error } {
+    let value = std.json.Value.parse(source) ?? fail bad_call(op, "invalid JWK")
+    if !value.is_object() { fail bad_call(op, "expected a JWK object") }
+    check_document(value, 0)?
+    value
+}
+
+priv fn jwt_key_bytes(op: str, key: std.json.Value, name: str) -> Vec<u8> fails { Error } {
+    let raw = jwt_field(key, name)
+    if raw.is_empty() { fail bad_call(op, "missing JWK field '$name'") }
+    decode64(raw, true) ?? fail bad_call(op, "invalid JWK field '$name'")
+}
+
+priv fn jwt_ed_key(op: str, key: std.json.Value) -> [u8; 32] fails { Error } {
+    if jwt_field(key, "kty") != "OKP" || jwt_field(key, "crv") != "Ed25519" { fail .UnsupportedJwt("Expected an Ed25519 key") }
+    let x = jwt_key_bytes(op, key, "x")?
+    if x.len() != 32 { fail bad_call(op, "invalid Ed25519 public key length") }
+    let public = [0u8; 32]
+    for i in 0..32 { public[i] = x[i] }
+    public
+}
+
+// RFC 8410 Ed25519 SubjectPublicKeyInfo has a fixed AlgorithmIdentifier
+// and a 32-byte BIT STRING. Reject other DER types and trailing data.
+priv fn jwt_ed_pem(op: str, pem: str) -> [u8; 32] fails { Error } {
+    let begin = "-----BEGIN PUBLIC KEY-----"
+    let end = "-----END PUBLIC KEY-----"
+    if !pem.starts_with(begin) || !pem.ends_with(end) || pem.len() < begin.len() + end.len() {
+        fail .UnsupportedJwt("Expected Ed25519 PUBLIC KEY or JWK")
+    }
+    let bytes = decode64(pem[begin.len()..pem.len() - end.len()], false) ?? fail bad_call(op, "invalid public key encoding")
+    let prefix = std.enc.hex_decode_vec("302a300506032b6570032100") ?? fail .Format
+    if bytes.len() != prefix.len() + 32 { fail .UnsupportedJwt("Expected Ed25519 PUBLIC KEY") }
+    for i in 0..prefix.len() { if bytes[i] != prefix[i] { fail .UnsupportedJwt("Expected Ed25519 PUBLIC KEY") } }
+    let public = [0u8; 32]
+    for i in 0..32 { public[i] = bytes[prefix.len() + i] }
+    public
+}
+
+// Charge the fixed public-key work per attempted key in addition to the
+// message length. A large key set must not turn one lookup into unbounded work.
+priv fn jwt_ed_cost(mut remaining: u64) fails { Error } {
+    if remaining < 1024 { fail .Limit }
+    remaining -= 1024
+}
+
+priv fn jwt_verify_ed(op: str, key: str, kid: str, data: Vec<u8>, tag: Vec<u8>, mut remaining: u64) -> bool fails { Error } {
+    let pem = std.text.trim(key)
+    if pem.starts_with("-----") {
+        let public = jwt_ed_pem(op, pem)?
+        jwt_ed_cost(mut remaining)?
+        return std.crypto.ed25519_verify_bytes(public, data.view_of(), tag.view_of()) == .Valid
+    }
+    let jwk = jwt_json(op, key)?
+    let candidates: Vec<std.json.Value> = [jwk.clone()]
+    if (try jwk.get("keys")).ok() is .Some(keys) {
+        if !keys.is_array() { fail bad_call(op, "expected a JWK set") }
+        candidates = members(keys)
+    }
+    for candidate in candidates {
+        spend(mut remaining)?
+        if !kid.is_empty() && candidate.get_view("kid").is_some() && jwt_field(candidate, "kid") != kid { continue }
+        if candidate.get_view("alg").is_some() && jwt_field(candidate, "alg") != "EdDSA" { continue }
+        if jwt_field(candidate, "kty") != "OKP" || jwt_field(candidate, "crv") != "Ed25519" { continue }
+        let public = jwt_ed_key(op, candidate)?
+        jwt_ed_cost(mut remaining)?
+        crypto_cost(data.len(), mut remaining)?
+        if std.crypto.ed25519_verify_bytes(public, data.view_of(), tag.view_of()) == .Valid { return true }
+    }
+    false
+}
+
+priv fn jwt_verify(op: str, parts: Vec<str>, key: str, alg: str, kid: str, mut remaining: u64) -> bool fails { Error } {
+    crypto_cost(key.len(), mut remaining)?
+    let data = std.bytes.of_str("${parts[0]}.${parts[1]}")
+    let tag = jwt_part(op, parts[2], "signature")?
+    if alg == "EdDSA" { return jwt_verify_ed(op, key, kid, data, tag, mut remaining)? }
+    let secret = std.bytes.of_str(key)
+    match alg {
+        "HS256" => std.crypto.hmac_sha256_verify(secret.view_of(), data.view_of(), tag.view_of()),
+        "HS384" => std.crypto.hmac_sha384_verify(secret.view_of(), data.view_of(), tag.view_of()),
+        "HS512" => std.crypto.hmac_sha512_verify(secret.view_of(), data.view_of(), tag.view_of()),
+        _ => fail .UnsupportedJwt(alg.clone()),
+    }
+}
+
+priv fn jwt_sign(op: str, alg: str, key: std.json.Value, message: str) -> str fails { Error } {
+    let data = std.bytes.of_str(message)
+    if key.get_view("alg").is_some() && jwt_field(key, "alg") != alg { fail bad_call(op, "JWK algorithm mismatch") }
+    if alg == "EdDSA" {
+        let public = jwt_ed_key(op, key)?
+        let seed = jwt_key_bytes(op, key, "d")?
+        if seed.len() != 32 { fail bad_call(op, "invalid Ed25519 seed length") }
+        if !std.crypto.ct_eq(public, std.crypto.ed25519_public_slice(seed.view_of())) {
+            fail bad_call(op, "Ed25519 public key does not match seed")
+        }
+        return std.enc.base64_str(std.crypto.ed25519_sign_slice(seed.view_of(), data.view_of()), .UrlNoPad)
+    }
+    if jwt_field(key, "kty") != "oct" { fail bad_call(op, "expected an octet key") }
+    let secret = jwt_key_bytes(op, key, "k")?
+    match alg {
+        "HS256" => std.enc.base64_str(std.crypto.hmac_sha256(secret.view_of(), data.view_of()), .UrlNoPad),
+        "HS384" => std.enc.base64_str(std.crypto.hmac_sha384(secret.view_of(), data.view_of()), .UrlNoPad),
+        "HS512" => std.enc.base64_str(std.crypto.hmac_sha512(secret.view_of(), data.view_of()), .UrlNoPad),
+        _ => fail .UnsupportedJwt(alg.clone()),
+    }
+}
+
+priv fn jwt_serialize(value: std.json.Value, mut remaining: u64) -> str fails { Error } {
+    let text = ""
+    write_json(mut text, value, JsonStyle {}, 0, mut remaining)?
+    text
+}
+
+priv fn jwt_encode(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> std.json.Value fails { Error } {
+    let raw = op == "io.jwt.encode_sign_raw"
+    for i in 0..3 { require_type(op, args, i, if raw { "string" } else { "object" })? }
+    let header = if raw { args[0].as_str() ?? fail .Format } else { jwt_serialize(args[0], mut remaining)? }
+    let payload = if raw { args[1].as_str() ?? fail .Format } else { jwt_serialize(args[1], mut remaining)? }
+    crypto_cost(header.len() + payload.len(), mut remaining)?
+    let key = args[2].clone()
+    if raw {
+        let source = args[2].as_str() ?? fail .Format
+        crypto_cost(source.len(), mut remaining)?
+        key = jwt_json(op, source)?
+    }
+    if (try key.get("keys")).ok() is .Some(keys) {
+        key = keys.at(0) ?? fail bad_call(op, "no keys found in JWK set")
+    }
+    let problem = "missing or invalid 'alg' header: "
+    if header.is_empty() { fail bad_call(op, "${problem}cannot parse JSON: cannot parse empty string") }
+    let missing = "${problem}jwsbb: header \"alg\" not found"
+    if !std.text.trim(header).starts_with("{") { fail bad_call(op, missing) }
+    let doc = std.json.Value.parse(header) ?? fail bad_call(op, "${problem}cannot parse JSON")
+    check_document(doc, 0)?
+    let alg = (doc.get("alg") ?? .Null).as_str() ?? fail bad_call(op, missing)
+    match alg {
+        "HS256" | "HS384" | "HS512" | "EdDSA" => (),
+        "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "ES512" | "PS256" | "PS384" | "PS512" => fail .UnsupportedJwt(alg.clone()),
+        _ => fail bad_call(op, "unknown JWS algorithm: $alg"),
+    }
+    let typ = (doc.get("typ") ?? .Null).as_str() ?? "JWT"
+    if raw && typ == "JWT" && (try std.json.Value.parse(payload)).is_err() { fail bad_call(op, "type is JWT but payload is not JSON") }
+    let left = std.enc.base64_str(std.bytes.of_str(header).view_of(), .UrlNoPad)
+    let right = std.enc.base64_str(std.bytes.of_str(payload).view_of(), .UrlNoPad)
+    let body = "$left.$right"
+    if alg == "EdDSA" { jwt_ed_cost(mut remaining)? }
+    crypto_cost(jwt_field(key, "k").len(), mut remaining)?
+    let signature = jwt_sign(op, alg, key, body)?
+    string("$body.$signature")
+}
+
+priv fn jwt_op(op: str, args: Vec<std.json.Value>, now_ns: Option<i64>, mut remaining: u64) -> std.json.Value fails { Error } {
+    if op == "io.jwt.encode_sign" || op == "io.jwt.encode_sign_raw" { return jwt_encode(op, args, mut remaining)? }
+    require_type(op, args, 0, "string")?
+    let token = args[0].as_str() ?? fail .Format
+    if op == "io.jwt.decode" { return jwt_decode(op, token, mut remaining)? }
+    if op == "io.jwt.decode_verify" {
+        require_type(op, args, 1, "object")?
+        return jwt_validate(op, token, args[1], now_ns, mut remaining)?
+    }
+    require_type(op, args, 1, "string")?
+    let key = args[1].as_str() ?? fail .Format
+    let parts = jwt_parts(op, token, mut remaining)?
+    let kid = ""
+    let alg = match op {
+        "io.jwt.verify_hs256" => "HS256", "io.jwt.verify_hs384" => "HS384", "io.jwt.verify_hs512" => "HS512",
+        "io.jwt.verify_eddsa" => {
+            let header = jwt_object(op, jwt_text(op, parts[0], "header")?, true, mut remaining)?
+            kid = jwt_field(header, "kid")
+            "EdDSA"
+        },
+        _ => fail .Format,
+    }
+    boolean(jwt_verify(op, parts, key, alg, kid, mut remaining)?)
+}

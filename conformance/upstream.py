@@ -115,7 +115,12 @@ def evaluate(binary, root, case):
         if key == "input" and key not in case:
             args.append("--no-input")
             continue
-        doc.write_text(canonical(case.get(key, default), source=True))
+        # OPA's optional data map uses an empty store for both null and
+        # absent data. Explicit null input remains a real input value.
+        value = case.get(key, default)
+        if key == "data" and value is None:
+            value = {}
+        doc.write_text(canonical(value, source=True))
         args.append(doc)
     for index, extra in enumerate(modules[1:], 1):
         path = root / f"test-{index}.rego"

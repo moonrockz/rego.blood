@@ -2,6 +2,11 @@ namespace rego
 
 priv fn builtin_arity(name: str) -> Option<u64> {
     match name {
+        "io.jwt.decode" => .Some(1),
+        "io.jwt.decode_verify" | "io.jwt.verify_hs256" | "io.jwt.verify_hs384" | "io.jwt.verify_hs512" | "io.jwt.verify_eddsa" => .Some(2),
+        "io.jwt.encode_sign" | "io.jwt.encode_sign_raw" => .Some(3),
+        "crypto.md5" | "crypto.sha1" | "crypto.sha256" => .Some(1),
+        "crypto.hmac.equal" | "crypto.hmac.md5" | "crypto.hmac.sha1" | "crypto.hmac.sha256" | "crypto.hmac.sha512" => .Some(2),
         "graphql.parse_query" | "graphql.parse_schema" | "graphql.schema_is_valid" => .Some(1),
         "graphql.parse" | "graphql.is_valid" | "graphql.parse_and_verify" => .Some(2),
         "lt" | "gt" | "lte" | "gte" | "equal" | "neq" => .Some(2),

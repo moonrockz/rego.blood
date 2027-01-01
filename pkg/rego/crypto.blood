@@ -1,0 +1,59 @@
+namespace rego
+
+// Bound the work even for calls with a single long operand. Charge one
+// step per 64-byte block before allocating or hashing the input.
+priv fn crypto_cost(size: u64, mut remaining: u64) fails { Error } {
+    let blocks = 1 + size / 64
+    if blocks > remaining { fail .Limit }
+    remaining -= blocks
+}
+
+// Legacy OPA compatibility only. Blood has a one-shot MD5 primitive but
+// no MD5 HMAC wrapper, so use the 64-byte RFC 2104 construction here.
+priv fn legacy_hmac_md5(message: Vec<u8>, key: Vec<u8>) -> str {
+    let pad = [0u8; 64]
+    if key.len() > 64 {
+        let digest = std.crypto.md5(key.view_of())
+        for i in 0..16 { pad[i] = digest[i] }
+    } else {
+        for i in 0..key.len() { pad[i] = key[i] }
+    }
+    let inner: Vec<u8> = []
+    let outer: Vec<u8> = []
+    for i in 0..64 {
+        inner.push(pad[i] ^ 0x36)
+        outer.push(pad[i] ^ 0x5c)
+    }
+    for b in message { inner.push(b) }
+    let hash = std.crypto.md5(inner.view_of())
+    for i in 0..16 { outer.push(hash[i]) }
+    std.enc.hex_str(std.crypto.md5(outer.view_of()))
+}
+
+priv fn crypto_digest(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> std.json.Value fails { Error } {
+    for i in 0..args.len() { require_type(op, args, i, "string")? }
+    let text = args[0].as_str() ?? fail .Format
+    let secret = if args.len() > 1 { args[1].as_str() ?? fail .Format } else { "" }
+    crypto_cost(text.len() + secret.len(), mut remaining)?
+    let data = std.bytes.of_str(text)
+    let key = std.bytes.of_str(secret)
+    if op == "crypto.hmac.equal" {
+        return boolean(std.crypto.ct_eq(data.view_of(), key.view_of()))
+    }
+    let hex = match op {
+        "crypto.md5" => std.enc.hex_str(std.crypto.md5(data.view_of())),
+        "crypto.sha1" => std.enc.hex_str(std.crypto.sha1(data.view_of())),
+        "crypto.sha256" => std.enc.hex_str(std.crypto.sha256(data.view_of())),
+        "crypto.hmac.md5" => legacy_hmac_md5(data, key),
+        "crypto.hmac.sha1" => std.enc.hex_str(std.crypto.hmac_sha1(key.view_of(), data.view_of())),
+        "crypto.hmac.sha256" => std.enc.hex_str(std.crypto.hmac_sha256(key.view_of(), data.view_of())),
+        "crypto.hmac.sha512" => std.enc.hex_str(std.crypto.hmac_sha512(key.view_of(), data.view_of())),
+        _ => fail .Format,
+    }
+    string(hex)
+}
+
+priv fn crypto_call(op: str, args: Vec<std.json.Value>, now_ns: Option<i64>, mut remaining: u64) -> std.json.Value fails { Error } {
+    if op.starts_with("io.jwt.") { return jwt_op(op, args, now_ns, mut remaining)? }
+    crypto_digest(op, args, mut remaining)?
+}

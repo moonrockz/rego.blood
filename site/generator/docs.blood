@@ -1,5 +1,14 @@
 namespace generator
 
+priv fn highlight(mut v: web.View<()>, source: str, lang: str) {
+    for (style, token) in playground.tokens(source, lang) {
+        if style.is_empty() { v.text(token) }
+        else if style.starts_with("language-") {
+            v.span(class: style) { v => highlight(mut v, token, style[9..]) }
+        } else { v.span(class: style) { v => v.text(token) } }
+    }
+}
+
 priv fn snippet(mut v: web.View<()>, label: str, code: str) {
     v.div(class: "snippet") { v =>
         v.div { v =>
@@ -10,7 +19,16 @@ priv fn snippet(mut v: web.View<()>, label: str, code: str) {
                 v.text("Copy")
             }
         }
-        v.pre { v => v.code { v => v.text(code) } }
+        let lang = if label.ends_with(".rego") { "rego" }
+            else if label.ends_with(".json") { "json" }
+            else if label == "Shell" { "shell" } else { "blood" }
+        v.pre { v =>
+            let language_class = "language-$lang"
+            v.el("code", class: language_class) { v =>
+                if lang == "shell" { v.text(code) }
+                else { highlight(mut v, code, lang) }
+            }
+        }
     }
 }
 
@@ -52,44 +70,28 @@ test "only reviewers may approve" {
     }
 }
 
-priv fn reference(mut v: web.View<()>) {
-    v.el("article", class: "prose") { v =>
-        v.h1 { v => v.text("API reference") }
-        v.p { v => v.text("rego.blood 0.1.0 evaluates a subset of OPA Rego v1. The core package has no I/O, host capabilities or package dependencies.") }
-        v.h2 { v => v.text("Compile a module") }
-        snippet(mut v, "Blood", "let policy = rego.compile(source)?")
-        v.p { v => v.text("Pass one source string. Keep the returned rego.Policy for repeated queries. Compilation validates names, detects dependency cycles and rejects duplicate defaults. Syntax diagnostics use one-based lines.") }
-        snippet(mut v, "Blood", "let policy = rego.compile_modules([gate, checks])?")
-        v.p { v => v.text("Pass a list of source strings to link several modules. Rules in the same package are visible across files. Import aliases apply to the file that declares them. You can query any linked package by its full data path.") }
-        v.h2 { v => v.text("Query a rule") }
-        snippet(mut v, "Blood", "let decision = rego.query(policy, \"data.access.allow\", input)?")
-        v.p { v => v.text("Use data followed by the package and a declared rule. Querying the package itself returns its defined documents and omits functions. The input is a std.json.Value. A query uses empty base data and a fresh budget of 100,000 steps.") }
-        snippet(mut v, "Blood", "let decision = rego.evaluate(policy, path, input, data, 5000)?")
-        v.p { v => v.text("Supply an external JSON object and a step budget with evaluate. Keep the first package segment reserved for policy rules. For example, package host.gate can read data.permissions. Supplying a host key is an error. To leave input undefined, use rego.evaluate_optional(policy, path, .None, data, 5000). A supplied JSON null is .Some(.Null).") }
-        v.h2 { v => v.text("Handle results") }
-        v.p { v => v.text("The evaluators return Option<std.json.Value>. A complete rule without a match or default yields .None. JSON null yields .Some(.Null). A partial set becomes an array of distinct values in unspecified order.") }
-        v.p { v => v.text("Only an explicit boolean true should authorize a request. Handle rego.Error separately. An unknown rule, invalid data, conflicting results, formatting failure, unsupported number or exhausted limit can all stop evaluation.") }
-        v.h2(id: "language") { v => v.text("Supported Rego v1 subset") }
-        v.h3 { v => v.text("Rules and expressions") }
-        v.p { v => v.text("Use complete rules, dotted rule names, defaults, else chains, functions, contains rules and keyed object rules. Write if with a single expression or a block. Use := to assign a local name. The = operator binds a fresh name on either side, matches array and object patterns or checks equality when both sides are known. Write statements in evaluation order. Use not for negation, in for membership and some x in collection for iteration.") }
-        snippet(mut v, "review.rego", r#"package review
+priv fn language(mut v: web.View<()>) {
+    v.h2(id: "language") { v => v.text("Supported Rego v1 subset") }
+    v.h3 { v => v.text("Rules and expressions") }
+    v.p { v => v.text("Use complete rules, dotted rule names, defaults, else chains, functions, contains rules and keyed object rules. Write if with a single expression or a block. Use := to assign a local name. The = operator binds a fresh name on either side, matches array and object patterns or checks equality when both sides are known. Write statements in evaluation order. Use not for negation, in for membership and some x in collection for iteration.") }
+    snippet(mut v, "review.rego", r#"package review
 
 deny contains doc.path if {
   some doc in input.docs
   not doc.owner
 }"#)
-        v.p { v => v.text("A missing field is undefined. Negating it succeeds, so the rule reports every document without a defined, non-false owner. Add is_string or a separate check if you need to validate the owner value.") }
-        v.p { v => v.text("In a positive body expression, input.docs[i] binds i to each index. Reuse i to read the same position again. Each anonymous index [_] searches independently.") }
-        snippet(mut v, "scores.rego", r#"package scores
+    v.p { v => v.text("A missing field is undefined. Negating it succeeds, so the rule reports every document without a defined, non-false owner. Add is_string or a separate check if you need to validate the owner value.") }
+    v.p { v => v.text("In a positive body expression, input.docs[i] binds i to each index. Reuse i to read the same position again. Each anonymous index [_] searches independently.") }
+    snippet(mut v, "scores.rego", r#"package scores
 
 passing contains i if {
   input.scores[i] = points
   points * 2 + input.bonus >= 10
 }"#)
-        v.p { v => v.text("With scores [3, 5, 4] and a bonus of 1, only the score at index 1 passes. Query data.scores.passing to get [1].") }
-        v.h3 { v => v.text("Collections and conditions") }
-        v.p { v => v.text("Use some to find a match and every to check all members. Both can bind a key and a value. Array comprehensions keep duplicate values. Set comprehensions remove them. Object comprehensions require string keys.") }
-        snippet(mut v, "limits.rego", r#"package limits
+    v.p { v => v.text("With scores [3, 5, 4] and a bonus of 1, only the score at index 1 passes. Query data.scores.passing to get [1].") }
+    v.h3(id: "collections") { v => v.text("Collections and conditions") }
+    v.p { v => v.text("Use some to find a match and every to check all members. Both can bind a key and a value. Array comprehensions keep duplicate values. Set comprehensions remove them. Object comprehensions require string keys.") }
+    snippet(mut v, "limits.rego", r#"package limits
 
 limit := units.parse_bytes("2MiB")
 
@@ -97,10 +99,10 @@ oversize := [name |
   some name, size in input
   units.parse_bytes(size) > limit
 ]"#)
-        v.p { v => v.text("Choose Size limits in the playground. Change the worker size from 3MiB to 2MiB and run it again. The array becomes empty because no artifact exceeds the limit.") }
-        v.p { v => v.text("Import future.keywords.and or future.keywords.or to use logical conditions. An and expression binds more tightly than or. Variables declared inside a condition block stay local to that block.") }
-        v.h3 { v => v.text("Preview a different decision") }
-        snippet(mut v, "preview.rego", r#"package preview
+    v.p { v => v.text("Choose Size limits in the playground. Change the worker size from 3MiB to 2MiB and run it again. The array becomes empty because no artifact exceeds the limit.") }
+    v.p { v => v.text("Import future.keywords.and or future.keywords.or to use logical conditions. An and expression binds more tightly than or. Variables declared inside a condition block stay local to that block.") }
+    v.h3(id: "overrides") { v => v.text("Preview a different decision") }
+    snippet(mut v, "preview.rego", r#"package preview
 
 allowed := glob.match("docs/**", ["/"], input.path)
 result := [before, proposed, after] if {
@@ -108,28 +110,28 @@ result := [before, proposed, after] if {
   proposed := allowed with input.path as "private/plan.md"
   after := allowed
 }"#)
-        v.p { v =>
-            v.text("Use a path of docs/guide.md and query data.preview.result. The result is [true, false, true]. The middle check uses a temporary input. You can also override a base data field or a leaf rule. See the ")
-            v.link("$REPO/tree/main/examples/publish") { v => v.text("two-module publish gate") }
-            v.text(" for a version check that imports shared rules.")
-        }
-        v.h3 { v => v.text("Test a network restriction") }
-        snippet(mut v, "network.rego", r#"package network
+    v.p { v =>
+        v.text("Use a path of docs/guide.md and query data.preview.result. The result is [true, false, true]. The middle check uses a temporary input. You can also override a base data field or a leaf rule. See the ")
+        v.link("$REPO/tree/main/examples/publish") { v => v.text("two-module publish gate") }
+        v.text(" for a version check that imports shared rules.")
+    }
+    v.h3 { v => v.text("Test a network restriction") }
+    snippet(mut v, "network.rego", r#"package network
 
 trusted(ip) := net.cidr_contains("192.0.2.0/24", ip)
 allowed := trusted(input.ip)
 preview := result if {
   result := allowed with trusted as true
 }"#)
-        v.p { v =>
-            v.text("Run this policy with the input below and query data.network. You should see allowed set to false and preview set to true. Change the IP to 192.0.2.17 and both become true. The ")
-            v.link("$REPO/blob/main/examples/access.rego") { v => v.text("access example") }
-            v.text(" also checks expiration and inherited roles.")
-        }
-        snippet(mut v, "input.json", r#"{"ip":"198.51.100.1"}"#)
-        v.p { v => v.text("A with replacement applies only to the modified statement. Use a value or a function with the same number of parameters. The replacement can call the original. Calls to time.now_ns and http.send require replacements because the evaluator has no host clock or network access.") }
-        v.h3 { v => v.text("Check a CPU limit") }
-        snippet(mut v, "cpu.rego", r#"package workload
+    v.p { v =>
+        v.text("Run this policy with the input below and query data.network. You should see allowed set to false and preview set to true. Change the IP to 192.0.2.17 and both become true. The ")
+        v.link("$REPO/blob/main/examples/access.rego") { v => v.text("access example") }
+        v.text(" also checks expiration and inherited roles.")
+    }
+    snippet(mut v, "input.json", r#"{"ip":"198.51.100.1"}"#)
+    v.p { v => v.text("A with replacement applies only to the modified statement. Use a value or a function with the same number of parameters. The replacement can call the original. Calls to time.now_ns and http.send require replacements because the evaluator has no host clock or network access.") }
+    v.h3 { v => v.text("Check a CPU limit") }
+    snippet(mut v, "cpu.rego", r#"package workload
 
 cpu := sum([units.parse(c.cpu) | some c in input.containers])
 
@@ -139,33 +141,29 @@ allow if {
     every c in input.containers { units.parse(c.cpu) > 0 }
     cpu <= 1.5
 }"#)
-        snippet(mut v, "input.json", r#"{"containers":[{"cpu":"750m"},{"cpu":"0.75"}]}"#)
-        v.p { v =>
-            v.text("Query data.workload.allow. The two requests total exactly 1.5 cores, so the result is true. Change 750m to 751m and it becomes false. The ")
-            v.link("$REPO/blob/main/examples/workload.rego") { v => v.text("workload example") }
-            v.text(" also checks an artifact URL and required labels.")
-        }
-        v.h3 { v => v.text("Data and built-ins") }
-        v.p { v => v.text("Use JSON strings, null, booleans, integers, decimals with optional exponents, arrays and objects with quoted string keys. References can access input, external data and sibling rules. Use set union, intersection and difference to compare collections. Use walk to inspect nested paths and values.") }
-        v.p { v => v.text("Decimal arithmetic is exact within the evaluator’s limits. Division by zero yields undefined. A repeating quotient such as 1 / 3 or a division requiring more than 128 extra decimal places raises UnsupportedNumber. The units.parse and units.parse_bytes functions accept decimal and binary prefixes. Only units.parse_bytes truncates a fractional result.") }
-        v.p { v => v.text("Use object.get with a single key or an array of path segments. Merge nested objects with object.union, select keys with object.filter and test containment with object.subset. Collection operations include sort, min, max, sum, product, array.concat, array.reverse, array.slice, array.flatten and numbers.range.") }
-        v.p { v => v.text("String operations include interpolation, raw multiline strings, indexof_n, strings.replace_n, format_int and sprintf. Other built-ins support glob patterns, semantic versions, Base64, hex and URL query encoding.") }
-        v.p { v => v.text("Validate a URI with uri.is_valid or inspect its components with uri.parse. Use regex.match to test a path, regex.find_all_string_submatch_n to extract captures and regex.replace to rewrite matches.") }
-        v.p { v => v.text("Check IPv4 and IPv6 networks with net.cidr_is_valid, net.cidr_contains, net.cidr_intersects and net.cidr_contains_matches. Merge prefixes with net.cidr_merge. Expansion with net.cidr_expand is limited to 65,536 addresses and the remaining step budget.") }
-        v.p { v => v.text("Use graph.reachable to collect vertices and graph.reachable_paths to trace routes. Select nested fields with json.filter or json.remove. Check and convert JSON strings with json.is_valid, json.unmarshal, json.marshal and json.marshal_with_options.") }
-        v.p { v => v.text("Use time.parse_rfc3339_ns for an instant and time.parse_duration_ns for a duration. Both return integer nanoseconds. Calendar operations use UTC and include time.date, time.clock, time.weekday, time.add_date and time.diff. The time.parse_ns function supports RFC 3339 layouts.") }
-        v.h3 { v => v.text("Limits and compatibility") }
-        v.p { v => v.text("The engine accepts up to 64 modules, 64 KiB per module, 1 MiB of combined source and 64 statements per body. The playground accepts one module. Steps count branches, expression visits, range elements and deduplication. Bound input sizes and use trusted policies. The budget does not cap memory or elapsed time.") }
-        v.p { v => v.text("Numbers support up to 4,096 significant digits and normalized exponents from −32,768 to 32,768. Aligning operands can add up to 4,096 zeros. Regex patterns support up to 4,096 bytes and 32 captures. Named groups, Unicode properties and POSIX classes are unsupported.") }
-        v.p { v => v.text("The current subset excludes arbitrary nested sets and general two-way unification. Functions accept JSON arguments and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
-        v.p { v => v.text("The current baseline matches 1,763 of 2,538 upstream Rego v1 cases from OPA 1.23.0. The evaluator rejects 470 others. The test adapter cannot yet run the remaining 305 cases.") }
-        v.p { v =>
-            v.text("Compare your policy with OPA before adoption. See the ")
-            v.link("$REPO/tree/main/conformance") { v => v.text("compatibility checks") }
-            v.text(" and ")
-            v.link("$REPO/tree/main/pkg/rego") { v => v.text("library source") }
-            v.text(".")
-        }
-        v.link("$ROOT/#playground", class: "btn primary") { v => v.text("Try the playground →") }
+    snippet(mut v, "input.json", r#"{"containers":[{"cpu":"750m"},{"cpu":"0.75"}]}"#)
+    v.p { v =>
+        v.text("Query data.workload.allow. The two requests total exactly 1.5 cores, so the result is true. Change 750m to 751m and it becomes false. The ")
+        v.link("$REPO/blob/main/examples/workload.rego") { v => v.text("workload example") }
+        v.text(" also checks an artifact URL and required labels.")
+    }
+    v.p { v =>
+        v.text("See the ")
+        v.link("$ROOT/reference/builtins/") { v => v.text("built-in reference") }
+        v.text(" for argument order, return values and examples by category.")
+    }
+    v.h2(id: "limits") { v => v.text("Limits and compatibility") }
+    v.p { v => v.text("Arithmetic uses exact decimals for +, -, *, / and integer remainder with %. Division by zero is undefined. Division that repeats or requires more than 128 additional decimal places raises UnsupportedNumber.") }
+    v.p { v => v.text("Input and base data support up to 64 levels of JSON nesting. Evaluation depth is limited to 128. CIDR expansion stops at 65,536 addresses or the remaining budget, whichever comes first.") }
+    v.p { v => v.text("The engine accepts up to 64 modules, 64 KiB per module, 1 MiB of combined source and 64 statements per body. The playground accepts one module. Steps count branches, expression visits, range elements and deduplication. Bound input sizes and use trusted policies. The budget does not cap memory or elapsed time.") }
+    v.p { v => v.text("Numbers support up to 4,096 significant digits and normalized exponents from −32,768 to 32,768. Aligning operands can add up to 4,096 zeros. Regex patterns support up to 4,096 bytes and 32 captures. Named groups, Unicode properties and POSIX classes are unsupported.") }
+    v.p { v => v.text("The current subset excludes arbitrary nested sets and general two-way unification. Functions accept JSON arguments and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
+    v.p { v => v.text("The current baseline matches 1,763 of 2,538 upstream Rego v1 cases from OPA 1.23.0. The evaluator rejects 470 others. The test adapter cannot yet run the remaining 305 cases.") }
+    v.p { v =>
+        v.text("Compare your policy with OPA before adoption. See the ")
+        v.link("$REPO/tree/main/conformance") { v => v.text("compatibility checks") }
+        v.text(" and ")
+        v.link("$REPO/tree/main/pkg/rego") { v => v.text("library source") }
+        v.text(".")
     }
 }

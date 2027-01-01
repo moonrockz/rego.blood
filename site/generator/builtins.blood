@@ -1,0 +1,264 @@
+namespace generator
+
+priv struct Topic {
+    id: str
+    title: str
+    entries: Vec<(str, str)>
+    example: str
+    result: str
+}
+
+priv fn builtins(mut v: web.View<()>) {
+    let groups = topics()
+    let links: Vec<(str, str)> = []
+    for group in groups { links.push((group.id.clone(), group.title.clone())) }
+    v.div(class: "manual") { v =>
+        contents(mut v, "Rego built-ins", links, "← API reference", "$ROOT/reference/")
+        v.el("article", class: "prose") { v =>
+            v.h1 { v => v.text("Rego built-ins") }
+            v.p { v =>
+                v.text("These functions run inside a Rego policy. Each example is a complete module. Copy one into the ")
+                v.link("$ROOT/#playground") { v => v.text("playground") }
+                v.text(" and query ")
+                v.code { v => v.text("data.demo.result") }
+                v.text(" with any valid JSON input. The comment shows the expected JSON result.")
+            }
+            v.p { v =>
+                v.text("Missing operands and most type mismatches yield undefined. Some operations can raise a ")
+                v.link("$ROOT/reference/#errors") { v => v.text("rego.Error") }
+                v.text(". See the ")
+                v.link("$ROOT/reference/#limits") { v => v.text("engine limits") }
+                v.text(" before using large inputs.")
+            }
+            for group in groups {
+                v.h2(id: group.id) { v => v.text(group.title) }
+                v.el("dl", class: "definitions builtin-list") { v =>
+                    for (call, meaning) in group.entries {
+                        let name = call.split("(")[0].clone()
+                        v.el("dt", id: name) { v =>
+                            v.link("#$name") { v =>
+                                v.code(class: "builtin") { v => highlight(mut v, call, "rego") }
+                            }
+                        }
+                        v.el("dd") { v => v.text(meaning) }
+                    }
+                }
+                snippet(mut v, "${group.id}.rego", "package demo\n\n${group.example}\n# ${group.result}")
+            }
+            v.link("$ROOT/reference/", class: "btn primary") { v => v.text("Back to the API reference") }
+        }
+    }
+}
+
+priv fn topics() -> Vec<Topic> {
+    [
+        Topic {
+            id: "types", title: "Types and comparisons"
+            entries: [
+                ("type_name(value)", "Return the type as a string, including set, array and null."),
+                ("is_array(value)", "Test for an ordered array."),
+                ("is_set(value)", "Test for a set before JSON export."),
+                ("is_object(value)", "Test for a key/value object."),
+                ("is_boolean(value)", "Test for true or false."),
+                ("is_null(value)", "Test for a defined null value."),
+                ("is_number(value)", "Test for an integer or decimal."),
+                ("is_string(value)", "Test for a string."),
+                ("equal(a, b)", "Compare values with ==. Numbers compare by value across decimal scales."),
+                ("neq(a, b)", "Return a != b."),
+                ("lt(a, b)", "Return a < b."),
+                ("lte(a, b)", "Return a <= b."),
+                ("gt(a, b)", "Return a > b."),
+                ("gte(a, b)", "Return a >= b.")
+            ]
+            example: "result := [type_name({1, 2}), is_null(null), equal(3, 3.0)]"
+            result: r#"["set", true, true]"#
+        },
+        Topic {
+            id: "numbers", title: "Numbers and units"
+            entries: [
+                ("to_number(value)", "Convert a numeric string, number, boolean or null. True yields 1, false and null yield 0."),
+                ("abs(n)", "Return the absolute value."),
+                ("ceil(n)", "Round up to an integer."),
+                ("floor(n)", "Round down to an integer."),
+                ("round(n)", "Round to the nearest integer, with ties away from zero."),
+                ("sum(values)", "Add the numbers in an array or set. An empty collection yields 0."),
+                ("product(values)", "Multiply the numbers in an array or set. An empty collection yields 1."),
+                ("numbers.range(start, end)", "Build an inclusive array of integers, ascending or descending."),
+                ("numbers.range_step(start, end, step)", "Move toward end by a positive integer step, stopping before crossing it."),
+                ("units.parse(text)", "Parse decimal or binary quantities. The lowercase m suffix means thousandths."),
+                ("units.parse_bytes(text)", "Convert a quantity such as 1.5MiB to bytes and truncate any fractional byte.")
+            ]
+            example: r#"result := [units.parse("750m") + 0.75, units.parse_bytes("1.5KiB")]"#
+            result: "[1.5, 1536]"
+        },
+        Topic {
+            id: "bits", title: "Bitwise operations"
+            entries: [
+                ("bits.and(a, b)", "Keep bits set in both integers."),
+                ("bits.or(a, b)", "Keep bits set in either integer."),
+                ("bits.xor(a, b)", "Keep bits set in exactly one integer."),
+                ("bits.negate(n)", "Return the bitwise complement of the signed integer."),
+                ("bits.lsh(n, count)", "Shift left by a nonnegative number of bits."),
+                ("bits.rsh(n, count)", "Shift right while preserving the sign.")
+            ]
+            example: "result := bits.and(5, bits.lsh(1, 2)) != 0"
+            result: "true"
+        },
+        Topic {
+            id: "arrays", title: "Arrays and sets"
+            entries: [
+                ("count(value)", "Count array items, set members, object keys or Unicode characters in a string."),
+                ("sort(values)", "Return an array ordered by Rego value."),
+                ("min(values)", "Return the least value. Empty input yields undefined."),
+                ("max(values)", "Return the greatest value. Empty input yields undefined."),
+                ("array.concat(a, b)", "Append array b to array a."),
+                ("array.slice(items, start, end)", "Return the slice from start up to, but excluding, end. Bounds clamp to the array."),
+                ("array.reverse(items)", "Return the array in reverse order."),
+                ("array.flatten(items)", "Remove one level of nested arrays."),
+                ("set()", "Create an empty set. The literal {} creates an empty object."),
+                ("union(sets)", "Combine a literal set of sets. Use a | b for two sets."),
+                ("intersection(sets)", "Keep members common to every set in a literal set of sets. Use a & b for two sets.")
+            ]
+            example: r#"required := {"team", "service"}
+result := sort(required - {"team"})"#
+            result: r#"["service"]"#
+        },
+        Topic {
+            id: "objects", title: "Objects and traversal"
+            entries: [
+                ("object.get(obj, key, fallback)", "Look up a key or an array of path segments. A missing path yields the fallback. An explicit null stays null."),
+                ("object.keys(obj)", "Return the set of keys."),
+                ("object.filter(obj, keys)", "Keep the selected top-level fields."),
+                ("object.remove(obj, keys)", "Drop the selected top-level fields."),
+                ("object.union(a, b)", "Merge recursively. A conflicting leaf in b wins."),
+                ("object.union_n(objects)", "Merge an array of objects from left to right."),
+                ("object.subset(a, b)", "Test whether a contains b. For arrays, b must occur as a contiguous sequence."),
+                ("walk(doc, [path, value])", "Bind each path and value, including the root at []. Use a pattern to select just the nodes you need.")
+            ]
+            example: r#"doc := {"rows": [{"id": 7}, {"id": 8}]}
+result := [id | walk(doc, [["rows", _, "id"], id])]"#
+            result: "[7, 8]"
+        },
+        Topic {
+            id: "strings", title: "Strings and formatting"
+            entries: [
+                ("startswith(text, prefix)", "Test for a literal prefix."),
+                ("endswith(text, suffix)", "Test for a literal suffix."),
+                ("contains(text, part)", "Test for a substring. The contains keyword in a rule head builds a set."),
+                ("strings.any_prefix_match(texts, prefixes)", "Test whether any text starts with any prefix."),
+                ("strings.any_suffix_match(texts, suffixes)", "Test whether any text ends with any suffix."),
+                ("strings.count(text, part)", "Count non-overlapping occurrences."),
+                ("indexof(text, part)", "Find the first character index, or −1 if absent."),
+                ("indexof_n(text, part)", "Return all starting indices, including overlapping matches."),
+                ("substring(text, start, length)", "Read characters from a zero-based index. A negative length reads to the end."),
+                ("split(text, separator)", "Return an array of parts. An empty separator splits characters."),
+                ("strings.split_n(text, separator, n)", "Keep the first n parts. A negative n selects from the end."),
+                ("concat(separator, values)", "Join strings with the separator."),
+                ("replace(text, old, new)", "Replace occurrences of a literal substring."),
+                ("strings.replace_n(mapping, text)", "Apply a replacement object in one pass. Inserted text is never rescanned."),
+                ("upper(text)", "Convert to uppercase."),
+                ("lower(text)", "Convert to lowercase."),
+                ("strings.reverse(text)", "Reverse the characters."),
+                ("trim_space(text)", "Remove surrounding whitespace."),
+                ("trim(text, chars)", "Remove characters in chars from both ends."),
+                ("trim_left(text, chars)", "Remove matching leading characters."),
+                ("trim_right(text, chars)", "Remove matching trailing characters."),
+                ("trim_prefix(text, prefix)", "Remove one exact prefix if present."),
+                ("trim_suffix(text, suffix)", "Remove one exact suffix if present."),
+                ("format_int(n, base)", "Format the integer part in base 2, 8, 10 or 16."),
+                ("sprintf(format, args)", "Format an array with %s, %d, %x, %X, %v, %f or %%. Floating-point formatting uses binary64 rounding and up to 18 decimal places.")
+            ]
+            example: r#"result := sprintf("%s-%03d", [lower("Lander"), 7])"#
+            result: r#""lander-007""#
+        },
+        Topic {
+            id: "patterns", title: "Patterns and versions"
+            entries: [
+                ("regex.is_valid(pattern)", "Check whether the pattern parses."),
+                ("regex.match(pattern, text)", "Search for a match. Use ^ and $ to anchor the whole string."),
+                ("regex.find_n(pattern, text, n)", "Return up to n matches. Use −1 for all matches."),
+                ("regex.find_all_string_submatch_n(pattern, text, n)", "Return rows containing each match followed by its numbered captures."),
+                ("regex.split(pattern, text)", "Split at pattern matches."),
+                ("regex.replace(text, pattern, replacement)", "Replace matches in text. Refer to numbered captures with $1, $2 and so on."),
+                ("regex.template_match(template, text, start, end)", "Match a template whose embedded expressions use the given delimiters."),
+                ("glob.match(pattern, delimiters, text)", "Match a glob. A single star respects delimiters and a double star can cross them. Use [] for a dot delimiter or null for none."),
+                ("semver.is_valid(version)", "Check semantic version syntax."),
+                ("semver.compare(a, b)", "Return −1, 0 or 1 according to semantic version precedence.")
+            ]
+            example: r#"result := regex.find_all_string_submatch_n("v([0-9]+)", "v12", -1)"#
+            result: r#"[["v12", "12"]]"#
+        },
+        Topic {
+            id: "json", title: "JSON and encoding"
+            entries: [
+                ("json.is_valid(text)", "Check JSON syntax."),
+                ("json.unmarshal(text)", "Parse JSON text into a value."),
+                ("json.marshal(value)", "Encode a value as JSON text."),
+                ("json.marshal_with_options(value, options)", "Encode JSON with pretty, indent and prefix options."),
+                ("json.pointer_escape(segment)", "Escape ~ and / in one JSON Pointer segment."),
+                ("json.filter(doc, paths)", "Keep nested fields selected by JSON Pointers or arrays of path segments."),
+                ("json.remove(doc, paths)", "Remove nested fields selected by paths."),
+                ("base64.encode(text)", "Encode text with the standard Base64 alphabet."),
+                ("base64.decode(text)", "Decode a standard Base64 string."),
+                ("base64.is_valid(text)", "Check standard Base64 syntax and padding."),
+                ("base64url.encode(text)", "Encode with the URL-safe alphabet and padding."),
+                ("base64url.encode_no_pad(text)", "Encode with the URL-safe alphabet and omit padding."),
+                ("base64url.decode(text)", "Decode a URL-safe string with or without padding."),
+                ("hex.encode(text)", "Encode UTF-8 bytes as hexadecimal."),
+                ("hex.decode(text)", "Decode hexadecimal into text.")
+            ]
+            example: r#"doc := {"job": {"id": 42, "owner": "ops"}}
+result := json.filter(doc, ["/job/id"])"#
+            result: r#"{"job": {"id": 42}}"#
+        },
+        Topic {
+            id: "urls", title: "URIs and queries"
+            entries: [
+                ("uri.is_valid(text)", "Check a nonempty absolute or relative URI reference."),
+                ("uri.parse(text)", "Return the available scheme, hostname, port, path, raw_path, raw_query and fragment fields. Empty fields are omitted."),
+                ("urlquery.encode(text)", "Escape a query component, encoding spaces as +."),
+                ("urlquery.decode(text)", "Decode one escaped query component."),
+                ("urlquery.encode_object(obj)", "Encode query parameters from an object."),
+                ("urlquery.decode_object(text)", "Group repeated query parameters into arrays of strings.")
+            ]
+            example: r#"url := uri.parse("https://example.org/?tag=a&tag=b")
+result := urlquery.decode_object(url.raw_query)"#
+            result: r#"{"tag": ["a", "b"]}"#
+        },
+        Topic {
+            id: "networks", title: "Networks and graphs"
+            entries: [
+                ("net.cidr_is_valid(text)", "Check an IPv4 or IPv6 prefix."),
+                ("net.cidr_contains(prefix, address)", "Test whether the prefix contains an address or another prefix."),
+                ("net.cidr_intersects(a, b)", "Test whether the two prefixes overlap."),
+                ("net.cidr_contains_matches(prefixes, addresses)", "Return a set of matching key or index pairs for the two collections."),
+                ("net.cidr_merge(prefixes)", "Return a set of canonical prefixes, combining adjacent siblings and removing covered ranges."),
+                ("net.cidr_expand(prefix)", "Return the set of addresses in a prefix, subject to the expansion limit and step budget."),
+                ("graph.reachable(graph, initial)", "Follow edges from the starting vertices and return the reachable set. Use string keys and arrays of neighbors."),
+                ("graph.reachable_paths(graph, initial)", "Return a set of paths. Each branch stops at a leaf, missing neighbor or cycle.")
+            ]
+            example: r#"roles := {"admin": ["reader"], "reader": []}
+result := "reader" in graph.reachable(roles, ["admin"])"#
+            result: "true"
+        },
+        Topic {
+            id: "time", title: "Time and overrides"
+            entries: [
+                ("time.parse_rfc3339_ns(text)", "Parse an RFC 3339 instant as nanoseconds since the Unix epoch."),
+                ("time.parse_ns(layout, text)", "Parse an instant with a supported RFC 3339 layout."),
+                ("time.parse_duration_ns(text)", "Convert a duration such as 1h30m to nanoseconds."),
+                ("time.date(ns)", "Return [year, month, day] in UTC."),
+                ("time.clock(ns)", "Return [hour, minute, second] in UTC."),
+                ("time.weekday(ns)", "Return the English weekday name in UTC."),
+                ("time.add_date(ns, years, months, days)", "Shift a UTC calendar date and return nanoseconds."),
+                ("time.diff(a, b)", "Return the difference in years, months, days, hours, minutes and seconds."),
+                ("time.now_ns()", "Requires a with replacement. The evaluator has no host clock."),
+                ("http.send(request)", "Requires a with replacement. The evaluator makes no HTTP requests.")
+            ]
+            example: r#"result := time.date(now) if {
+    now := time.now_ns() with time.now_ns as 0
+}"#
+            result: "[1970, 1, 1]"
+        },
+    ]
+}

@@ -1,7 +1,8 @@
 # rego.blood site
 
 [Blood Web](https://github.com/anomalyco/blood-web/tree/e0bcb2ca9cf91076653179434d17bd2b7ecc718e)
-renders the [home page](generator/main.blood), [guides](generator/docs.blood)
+renders the [home page](generator/main.blood), [quickstart](generator/docs.blood),
+[API reference](generator/api.blood), [built-in catalog](generator/builtins.blood)
 and 404 page as static HTML. The home page also mounts the [policy playground](playground/app.blood).
 The same Blood code draws the initial result at build time and runs the
 interactive examples in a browser WebAssembly module. Input stays local.
@@ -26,6 +27,18 @@ workspace members must live inside the workspace. Edit [the original](../pkg/reg
 and rerun the build. The lock file pins the framework and its dependencies.
 
 ## Check an edit
+
+After building, run `python3 site/test_reference.py` from the repository root.
+The Pages workflow runs the same check. It compares rendered signatures, errors
+and built-in names against the library and checks highlights, links and copy
+text. A temporary Blood project runs the published tests, compiles the Rego
+samples and checks each built-in example against its JSON result comment.
+
+Add built-ins to the relevant topic in [the catalog](generator/builtins.blood).
+Each topic supplies a rule named `result` in the generated `demo` package.
+The [tokenizer](playground/highlight.blood) is shared by the static guides
+and playground presets. Render token text through Blood Web so that HTML
+characters in policies stay escaped.
 
 - Choose Launch check. Change fuel from 72 to 90 and run the policy. The
   decision should change from false to true. Reset restores the initial result.

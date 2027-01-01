@@ -127,6 +127,7 @@ priv fn page(mut site: web.build.Site, route: str, title: str, description: str,
                 "/" => home(mut v, assets.wasm, assets.mark),
                 "/start/" => start(mut v),
                 "/reference/" => reference(mut v),
+                "/reference/builtins/" => builtins(mut v),
                 _ => {
                     v.h1 { v => v.text("Page not found") }
                     v.link("$ROOT/") { v => v.text("Back to rego.blood") }
@@ -152,6 +153,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     page(mut site, "/", "rego.blood — Rego policies in pure Blood", "Evaluate a subset of OPA Rego v1 in Blood. Try an authorization or review policy in the browser.", assets)
     page(mut site, "/start/", "Quickstart · rego.blood", "Install rego.blood, run a policy and test the result in a Blood package.", assets)
     page(mut site, "/reference/", "API reference · rego.blood", "Query paths, JSON values, evaluation limits and supported Rego v1 syntax.", assets)
+    page(mut site, "/reference/builtins/", "Rego built-ins · rego.blood", "Find Rego built-in arguments, results and runnable policy examples by category.", assets)
     page(mut site, "/404.html", "Page not found · rego.blood", "Return to the rego.blood documentation.", assets)
     let report = site.build()?
     std.sys.Stdio.write_out(report.format_table())?

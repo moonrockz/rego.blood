@@ -11,6 +11,7 @@
   <a href="https://moonrockz.github.io/rego.blood/start/">Quickstart</a> ·
   <a href="https://moonrockz.github.io/rego.blood/#playground">Playground</a> ·
   <a href="https://moonrockz.github.io/rego.blood/reference/">API reference</a> ·
+  <a href="https://moonrockz.github.io/rego.blood/reference/builtins/">Rego built-ins</a> ·
   <a href="docs/assets/brand/">Brand kit</a>
 </p>
 

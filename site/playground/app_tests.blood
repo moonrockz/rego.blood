@@ -34,3 +34,28 @@ test "invalid input, missing paths and syntax errors clear the previous answer" 
     assert t.state().status == "error"
     assert t.state().output.contains("Line")
 }
+
+test "highlighting preserves source and separates Rego comments, strings and operators" {
+    let source = r##"package demo
+# review café & <tags>
+ok if {
+    some user_name in input.users
+    regex.match(`^a#b`, user_name)
+    user_name != "a\"#b"
+    input.cpu <= 1.25e-3
+}"##
+    let joined = ""
+    let seen: Map<str, str> = Map.new()
+    for (style, token) in tokens(source, "rego") {
+        joined.push(token)
+        seen.insert(token.clone(), style.clone())
+    }
+    assert joined == source
+    assert seen.get("# review café & <tags>")? == "comment"
+    assert seen.get("some")? == "keyword"
+    assert seen.get("match")? == "call"
+    assert seen.get("user_name")? == ""
+    assert seen.get("`^a#b`")? == "literal"
+    assert seen.get("1.25e-3")? == "constant"
+    assert seen.get("<=")? == "operator"
+}

@@ -1,19 +1,37 @@
 namespace rego
 
-// A generated function works on i32 handles, not raw pointers. Handle 0
-// is undefined, 1 is false, 2 is true, and all other handles are truthy.
-// The box belongs to one request and is discarded even after a retry.
+// Handles 0, 1 and 2 represent undefined, false and true. Other handles
+// are truthy. A frame lives for one decision, including all nested loops.
 priv struct DirectFrame {
     values: Vec<std.json.Value>
+    terms: Map<u64, Ground> = Map.new()
+    scans: Vec<DirectScan> = []
+    builders: Vec<DirectBuilder> = []
+    state: Evaluation
     retry: bool = false
 }
 
-priv fn slot(mut frame: DirectFrame, move v: std.json.Value) -> u32 {
+priv struct DirectScan {
+    domain: u64
+    mark: u64
+    fields: Vec<str> = []
+}
+
+priv struct DirectBuilder {
+    kind: u32
+    values: Vec<std.json.Value> = []
+    terms: Map<u64, Ground> = Map.new()
+    missing: bool = false
+}
+
+priv fn slot(mut frame: DirectFrame, move v: std.json.Value, move term: Option<Ground> = .None) -> u32 {
     if v.as_bool() is .Some(b) { return if b { 2 } else { 1 } }
     if immediate(v) is .Some(n) { return n.to_u32() }
-    let id = frame.values.len().to_u32()
+    let id = frame.values.len()
+    if id >= INT_TAG { frame.retry = true; return 0 }
+    if term is .Some(t) && (v.is_array() || v.is_object()) { frame.terms.insert(id, t.clone()) }
     frame.values.push(v)
-    id
+    id.to_u32()
 }
 
 priv fn slot_value(frame: DirectFrame, id: u32) -> std.json.Value {
@@ -21,43 +39,182 @@ priv fn slot_value(frame: DirectFrame, id: u32) -> std.json.Value {
     frame.values[id.to_u64()].clone()
 }
 
-priv fn operand(frame: DirectFrame, op: u32, a: u32, b: u32) -> Option<std.json.Value> fails { Error } {
-    if op == 1 || op == 2 {
-        if a.to_u64() >= INT_TAG { return .None }
+priv fn direct_apply(mut frame: DirectFrame, op: str, args: Vec<std.json.Value>, types: Map<u64, Ground>) -> u32 fails { Error } {
+    let out: Option<Ground> = .None
+    let result = provide { RsaSigner.Disabled } {
+        apply_values(op, args, types, mut frame.state, mut out)?
+    }
+    let .Some(v) = result else { return 0 }
+    if out.is_none() && set_operation(op) && v.is_array() {
+        let term = sorted_set_term(v, mut frame.state.remaining)?
+        return slot(mut frame, term.value.clone(), .Some(term))
+    }
+    slot(mut frame, v.clone(), move out)
+}
+
+priv fn operand(mut frame: DirectFrame, op: u32, a: u32, b: u32) -> u32 fails { Error } {
+    if a == 0 || b == 0 { return 0 }
+    let types: Map<u64, Ground> = Map.new()
+    if frame.terms.lookup(a.to_u64()) is .Some(t) { types.insert(0, t.clone()) }
+    if frame.terms.lookup(b.to_u64()) is .Some(t) { types.insert(1, t.clone()) }
+    if types.is_empty() && (op == 1 || op == 2) {
+        if a.to_u64() >= INT_TAG { return 0 }
         let left = frame.values[a.to_u64()]
         let key = slot_value(frame, b)
-        if op == 2 && left.is_object() && key.is_number() { return lookup(left, string(key.encode())) }
-        return lookup(left, key)
+        if op == 2 && left.is_object() && key.is_number() { key = string(key.encode()) }
+        let v = lookup(left, key) ?? return 0
+        return slot(mut frame, move v)
     }
-    let args: Vec<std.json.Value> = [slot_value(frame, a), slot_value(frame, b)]
-    // Only pure built-ins with no additional budget charges are admitted.
-    let remaining = 0u64
-    builtin(DIRECT_OPS[op.to_u64()], args, mut remaining)?
+    let args: Vec<std.json.Value> = [slot_value(frame, a)]
+    if b != std.u32.MAX { args.push(slot_value(frame, b)) }
+    if op == 0 {
+        let order = if types.is_empty() { compare(args[0], args[1]) } else {
+            let terms = term_children(args, types, mut frame.state.remaining)?
+            ground_order(terms[0], terms[1])
+        }
+        return match order { .Less => 1, .Equal => 2, .Greater => 3 }
+    }
+    direct_apply(mut frame, DIRECT_OPS[op.to_u64()], args, types)?
+}
+
+// Only the results copied to a builder survive an iteration. Rewind both
+// the JSON and the parallel Rego metadata before reusing any slot.
+priv fn rewind_scan(mut frame: DirectFrame, mark: u64) fails { Error } {
+    while frame.values.len() > mark {
+        let _ = frame.values.pop() ?? fail .Format
+        if !frame.terms.is_empty() { let _ = frame.terms.remove(frame.values.len()) }
+    }
+}
+
+priv fn scan_value(mut frame: DirectFrame, op: u32, a: u32, b: u32) -> u32 fails { Error } {
+    if op == D_OPEN {
+        if a == 0 || a.to_u64() >= INT_TAG { return 0 }
+        let domain = frame.values[a.to_u64()]
+        if !domain.is_array() && !domain.is_object() { return 0 }
+        let fields: Vec<str> = []
+        if b == 1 && domain.is_object() { fields = sorted_keys(domain) }
+        frame.scans.push(DirectScan { domain: a.to_u64(), mark: frame.values.len(), fields })
+        return 2
+    }
+    let last = frame.scans.len() - 1
+    let id = frame.scans[last].domain
+    let mark = frame.scans[last].mark
+    if op != D_KEY { rewind_scan(mut frame, mark)? }
+    if op == D_CLOSE {
+        let _ = frame.scans.pop() ?? fail .Format
+        return 0
+    }
+    let pos = a.to_u64()
+    let domain = frame.values[id]
+    if pos >= domain.len() { return 0 }
+    if op == D_ITEM {
+        if frame.state.remaining < b.to_u64() { fail .Limit }
+        frame.state.remaining -= b.to_u64()
+    }
+    if frame.terms.lookup(id) is .Some(t) {
+        if op == D_KEY && !t.as_set && !domain.is_object() { return slot(mut frame, std.json.Value.from_u64(pos)) }
+        let child = if op == D_KEY && domain.is_object() { field_term(t, pos) } else { t.children[pos].clone() }
+        return slot(mut frame, child.value.clone(), .Some(child))
+    }
+    let item = if op == D_KEY {
+        if domain.is_object() { string(frame.scans[last].fields[pos]) } else { std.json.Value.from_u64(pos) }
+    } else if !frame.scans[last].fields.is_empty() {
+        domain.get(frame.scans[last].fields[pos]) ?? fail .Format
+    } else {
+        match domain {
+            .Object { values, .. } => values.get(pos).clone(),
+            .List { items } => items.get(pos).clone(),
+            _ => fail .Format,
+        }
+    }
+    slot(mut frame, move item)
+}
+
+
+// Literals and call arguments propagate undefined. Generated comprehension
+// guards skip undefined heads before pushing. Set/object comprehensions and
+// complete rules must compare distinct solutions, including their types.
+priv fn push_direct(mut frame: DirectFrame, id: u32) fails { Error } {
+    let row = frame.builders.pop() ?? fail .Format
+    if id == 0 { row.missing = true }
+    else {
+        let v = slot_value(frame, id)
+        let term = (try frame.terms.get(id.to_u64())).ok()
+        let duplicate = false
+        if row.kind == D_SET || row.kind == D_OBJECT || row.kind == D_SINGLE {
+            for i in 0..row.values.len() {
+                spend(mut frame.state.remaining)?
+                if compare(row.values[i], v) != .Equal { continue }
+                if term.is_some() || row.terms.contains(i) {
+                    let current = term ?? json_ground(v, mut frame.state.remaining, 0)?
+                    let prior = row.terms.get(i) ?? json_ground(row.values[i], mut frame.state.remaining, 0)?
+                    if ground_order(prior, current) != .Equal { continue }
+                }
+                duplicate = true
+                break
+            }
+        }
+        if !duplicate {
+            if row.kind == D_SINGLE && !row.values.is_empty() { fail .Format }
+            if term is .Some(t) { row.terms.insert(row.values.len(), t.clone()) }
+            row.values.push(v)
+        }
+    }
+    frame.builders.push(row)
+}
+
+priv fn finish_direct(mut frame: DirectFrame) -> u32 fails { Error } {
+    let row = frame.builders.pop() ?? fail .Format
+    if row.missing { return 0 }
+    if row.kind >= D_ARGS {
+        return direct_apply(mut frame, DIRECT_OPS[(row.kind - D_ARGS).to_u64()], row.values, row.terms)?
+    }
+    if row.kind == D_SINGLE {
+        if row.values.is_empty() { return 0 }
+        return slot(mut frame, row.values[0].clone(), (try row.terms.get(0)).ok())
+    }
+    if row.kind == D_OBJECT || row.kind == D_LITERAL {
+        let typed: Option<Ground> = .None
+        let v = pair_result(row.values, row.terms, mut frame.state, mut typed)?
+        return slot(mut frame, move v, move typed)
+    }
+    if row.kind == D_ARRAY && row.terms.is_empty() { return slot(mut frame, array(row.values)) }
+    // sorted_set_term charges for the root as well as its JSON children.
+    if row.kind == D_SET && row.terms.is_empty() { spend(mut frame.state.remaining)? }
+    let items = term_children(row.values, row.terms, mut frame.state.remaining)?
+    let term = sequence_term(items, row.kind == D_SET)
+    slot(mut frame, term.value.clone(), .Some(term))
+}
+
+priv fn direct_op(mut frame: DirectFrame, op: u32, a: u32, b: u32) -> u32 fails { Error } {
+    if frame.retry { return 0 }
+    if op < D_OPEN { return operand(mut frame, op, a, b)? }
+    if op <= D_CLOSE { return scan_value(mut frame, op, a, b)? }
+    if op == D_BEGIN { frame.builders.push(DirectBuilder { kind: a }) }
+    else if op == D_PUSH { push_direct(mut frame, a)? }
+    else if op == D_FINISH { return finish_direct(mut frame)? }
+    else if op == D_CHARGE {
+        if frame.state.remaining < a.to_u64() { fail .Limit }
+        frame.state.remaining -= a.to_u64()
+    } else { fail .Format }
+    0
 }
 
 // Private to the linked engine. The final module exposes only OPA's ABI.
 @export("direct_value")
 pub fn direct_value(handle: u64, op: u32, a: u32, b: u32) -> u32 {
-    if a == 0 || b == 0 { return 0 }
     let frame = std.hot.box_take<DirectFrame>(handle)
-    let id = 0u32
-    if op == 0 {
-        id = match compare(slot_value(frame, a), slot_value(frame, b)) {
-            .Less => 1, .Equal => 2, .Greater => 3,
-        }
-    } else {
-        match try operand(frame, op, a, b) {
-            .Ok(.Some(v)) => id = slot(mut frame, v.clone()),
-            .Ok(.None) => (),
-            .Err(_) => frame.retry = true,
-        }
+    let id = match try direct_op(mut frame, op, a, b) {
+        .Ok(value) => value,
+        .Err(_) => { frame.retry = true; 0u32 },
     }
     std.hot.box_put(handle, move frame)
     id
 }
 
 priv fn run_direct(pool: Vec<std.json.Value>, index: u32, state: Evaluation) -> Option<Decision> needs { Abi } {
-    let frame = DirectFrame { values: pool.clone() }
+    let scratch = Evaluation { input: .None, data: .Null, remaining: state.remaining, options: state.options }
+    let frame = DirectFrame { values: pool.clone(), state: scratch }
     frame.values[3] = state.data.clone()
     let input = if state.input is .Some(v) { slot(mut frame, v.clone()) } else { 0u32 }
     let handle = std.hot.box_new(move frame)
@@ -65,5 +222,5 @@ priv fn run_direct(pool: Vec<std.json.Value>, index: u32, state: Evaluation) -> 
     let done = std.hot.box_into_inner<DirectFrame>(handle)
     if done.retry || id == std.u32.MAX { return .None }
     let value: Option<std.json.Value> = if id == 0 { .None } else { .Some(slot_value(done, id)) }
-    .Some(Decision { value, typed: .None })
+    .Some(Decision { value, typed: (try done.terms.get(id.to_u64())).ok() })
 }

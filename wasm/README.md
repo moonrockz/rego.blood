@@ -47,13 +47,14 @@ before bundling with a newer checkout.
 ### Direct Wasm generation
 
 Use `--explain` to print the compilation choice for each entrypoint. For
-example, bundle two decisions from the [shipping fixture](tests/direct.rego).
+example, bundle three decisions from the [shipping fixture](tests/direct.rego).
 
 ```sh
-node wasm/bundle.mjs --explain -e shipping/charge -e shipping/tags \
+node wasm/bundle.mjs --explain -e shipping/charge -e shipping/tags -e shipping/conflict \
   -o policy.wasm wasm/tests/direct.rego
 # shipping/charge wasm
-# shipping/tags plan
+# shipping/tags wasm
+# shipping/conflict plan
 ```
 
 The [code generator](codegen.blood) emits a private Wasm function for
@@ -64,12 +65,27 @@ subtraction and multiplication. A result outside that range takes the
 exact-number path. [Blood helpers](direct.blood) handle dynamic lookups,
 membership, selected built-ins, decimals and structured values.
 
-Generation covers complete rules with a single chain of clauses. Iteration,
-comprehensions, independent clauses, partial rules, overrides and host calls
-use the plan. The compiler bounds inlining and code size and selects the
-metered plan when it cannot prove the decision fits the step budget.
-Typed Rego inputs or data that require collection metadata also use the
-plan at evaluation time. Entry IDs and SDK calls are the same either way.
+The compiler emits Wasm loops for `some`, unbound indexes, `every` and
+nested comprehensions. Guards skip failed rows. Arrays preserve order and
+duplicates, sets deduplicate by Rego value, and objects check computed keys
+for conflicts. Multiple `contains` or keyed clauses can contribute to one
+collection. The runtime keeps nested sets distinct from arrays and reuses
+temporary value slots between rows.
+
+For example, [the workload policy](../examples/workload.rego) builds a set
+of present labels, checks each container and sums CPU requests. Both
+`workload/allow` and `workload/missing` compile directly. The compiler
+also handles the [gate](../examples/gate.rego) and [review](../examples/reviews.rego)
+examples.
+
+The compiler bounds inlining and code size. Independent complete clauses,
+nested rule trees, overrides and host calls still use the plan. Typed Rego
+input or base data that requires collection metadata also uses the plan.
+Each generated loop charges for the work in its body. When a conservative
+charge exceeds the budget or a collection has conflicting results, the
+runtime retries the decision with the plan for precise metering and error
+reporting. Only side-effect-free decisions qualify for this retry. Entry
+IDs and SDK calls are the same either way.
 
 Use `--plan-only` to build a reference artifact for debugging. Both builds
 include the execution plan, so direct generation can increase file size.
@@ -164,8 +180,12 @@ fixture compares compiled metadata, functions, comprehensions, nested
 entrypoints and overrides against OPA in fresh instances. The suite also
 checks deterministic output and rejection of malformed plans. The shipping
 fixture exercises generated and plan-backed entrypoints together. Its npm
-tests compare ten generated functions against OPA and a plan-only build
+tests compare eleven generated functions against OPA and a plan-only build
 and verify that small integer arithmetic executes without a runtime call.
+The [collection tests](tests/collections.test.mjs) disable fallback for
+successful decisions, exercise nested loops and computed keys, and compare
+the repository examples with native OPA. They also check budget boundaries,
+conflicting values and a scan longer than the value handle range.
 
 ## Measure startup and repeated evaluations
 

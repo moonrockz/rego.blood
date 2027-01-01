@@ -20,7 +20,17 @@ public class PolicyTest {
                 var builder = OpaPolicy.builder().withPolicy(Path.of(file))
                     .addBuiltins(OpaBuiltin.from("http.send", (instance, request) -> request.get("url")));
                 if (!compiler) builder = builder.disableCompiler();
-                if (file.endsWith("direct.wasm") || file.endsWith("direct-opa.wasm")) {
+                if (file.endsWith("collections.wasm") || file.endsWith("collections-opa.wasm")) {
+                    var policy = builder.build().data("{\"allowed\":[\"ops\"]}");
+                    String input = "{\"rows\":[{\"name\":\"a\",\"active\":true,\"roles\":[\"ops\",\"ops\"]}]}";
+                    check(policy, "collections/approved", input, "[{\"result\":true}]");
+                    check(policy, "collections/covered", input, "[{\"result\":true}]");
+                    check(policy, "collections/covered", "{\"rows\":[{\"roles\":[]}]}", "[{\"result\":false}]");
+                    check(policy, "collections/report", input,
+                        "[{\"result\":{\"pairs\":[[\"a\",\"ops\"],[\"a\",\"ops\"]],\"roles\":[[\"ops\"]],\"counts\":{\"a\":2},\"seen\":1}}]");
+                    check(policy, "collections/even", "{\"items\":[1,2,2,4]}", "[{\"result\":[4,4,8]}]");
+                    check(policy, "collections/lookup", "{\"limits\":{\"a\":1}}", "[{\"result\":{\"a\":1}}]");
+                } else if (file.endsWith("direct.wasm") || file.endsWith("direct-opa.wasm")) {
                     var policy = builder.build();
                     check(policy, "shipping/charge", "{\"units\":13,\"rate\":7,\"fee\":1,\"discount\":2}", "[{\"result\":90}]");
                     check(policy, "shipping/charge", "{\"units\":16383,\"rate\":2,\"fee\":1,\"discount\":2}", "[{\"result\":32765}]");

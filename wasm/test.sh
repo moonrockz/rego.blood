@@ -17,6 +17,11 @@ build_pair direct direct-opa -e shipping/allow -e shipping/class -e shipping/cha
     -e shipping/same -e shipping/different -e shipping/less -e shipping/ratio \
     -e shipping/selected -e shipping/name -e shipping/size -e shipping/tags \
     -e shipping/conflict tests/direct.rego
+build_pair collections collections-opa -e collections/approved -e collections/safe \
+    -e collections/covered -e collections/even -e collections/unique -e collections/lookup \
+    -e collections/by_name -e collections/active -e collections/report -e collections/owners \
+    -e collections/built -e collections/typed -e collections/filtered -e collections/single \
+    -e collections/indexed tests/collections.rego
 node bundle.mjs -e host/calls -e host/fallback -e host/typed -e host/empty -e host/long -e host/redirected \
     --builtin test.redirect=1 --builtin test.zero=0 --builtin test.one=1 --builtin test.two=2 \
     --builtin test.three=3 --builtin test.four=4 --budget 1000 -o target/host.wasm tests/host.rego
@@ -30,4 +35,5 @@ while read -r hash path; do
     fi
     echo "$hash  $file" | sha256sum --check --status
 done < tests/jars.sha256
-java -Xss8m -cp 'target/jars/*' tests/PolicyTest.java target/policy.wasm target/opa.wasm target/direct.wasm target/direct-opa.wasm
+java -Xss8m -cp 'target/jars/*' tests/PolicyTest.java target/policy.wasm target/opa.wasm target/direct.wasm target/direct-opa.wasm \
+    target/collections.wasm target/collections-opa.wasm

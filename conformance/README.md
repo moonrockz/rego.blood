@@ -14,6 +14,10 @@ output, source removal, compile errors and malformed plans. The
 [code generation tests](../wasm/tests/direct.test.mjs) compare generated
 functions with both the plan evaluator and OPA, verify mixed dispatch
 and run integer arithmetic in isolation with a trapping helper.
+The [collection tests](../wasm/tests/collections.test.mjs) exercise nested
+iteration, array, object and set comprehensions, multi-clause partial rules,
+conflicts and step budgets. They verify direct execution by disabling the
+fallback and check the gate, review and workload decisions against native OPA.
 These checks are separate from the native case totals below.
 
 - [compare.py](compare.py) runs 1,440 decisions through both the Blood CLI and

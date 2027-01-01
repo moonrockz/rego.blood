@@ -9,8 +9,8 @@ import { helperIndex, link } from "../link.mjs";
 const bytes = name => readFileSync("target/" + name + ".wasm");
 const engine = bytes("engine");
 const modules = [readFileSync("tests/direct.rego", "utf8")];
-const direct = ["allow", "class", "charge", "same", "different", "less", "ratio", "selected", "name", "size"];
-const entrypoints = [...direct, "tags", "conflict"].map(key => "shipping/" + key);
+const direct = ["allow", "class", "charge", "same", "different", "less", "ratio", "selected", "name", "size", "tags"];
+const entrypoints = [...direct, "conflict"].map(key => "shipping/" + key);
 const args = entrypoints.flatMap(key => ["-e", key]);
 const data = { roles: ["pilot", "dev"], limits: { west: 100, east: 1 } };
 
@@ -37,6 +37,7 @@ test("both the generated body and the plan can execute within one module", () =>
   const id = direct.indexOf("charge");
   code.set(id, Buffer.from([0, 0, 0x0b])); // no locals; unreachable; end
   const policy = sdk.loadPolicySync(link(engine, plan, 2 << 20, code));
+  assert.deepEqual(policy.evaluate({ a: 42 }, "shipping/conflict"), [{ result: 42 }]);
   assert.deepEqual(policy.evaluate({ items: ["x", "x"] }, "shipping/tags"), [{ result: ["x"] }]);
   assert.deepEqual(policy.evaluate({ units: 50 }, "shipping/class"), [{ result: "regular" }]);
   assert.throws(() => policy.evaluate({}, id), WebAssembly.RuntimeError);

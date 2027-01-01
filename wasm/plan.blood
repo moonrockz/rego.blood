@@ -7,15 +7,35 @@ namespace rego
 priv const PLAN_VERSION: u32 = 0x02424752
 
 // The compiler emits direct comparisons against the order returned by
-// operation zero. The remaining operations consume one or two JSON values.
-priv const DIRECT_OPS: [str; 21] = [
+// operation zero. Other built-ins use the same IDs in the compiler and engine.
+priv const DIRECT_OPS: [str; 40] = [
     "compare", "index", "data-index", "in", "startswith", "endswith", "contains",
     "+", "-", "*", "/", "%", "count", "is_null", "is_boolean", "is_string",
-    "is_number", "is_array", "is_object", "type_name", "abs"
+    "is_number", "is_array", "is_object", "type_name", "abs",
+    "keys", "is_set", "object.get", "object.keys", "sum", "sort", "min", "max",
+    "sprintf", "units.parse", "regex.match", "uri.parse", "set-index", "#member",
+    "union", "intersection", "&", "|", "concat"
 ]
 
-// Each function has at most 512 expression steps. Slot handles stay far
-// below bit 16. Encode signed 15-bit integers in 0x10000..0x17fff so even
+// Private operations on request-local iterators and nested result builders.
+priv const D_OPEN: u32 = 64
+priv const D_ITEM: u32 = 65
+priv const D_KEY: u32 = 66
+priv const D_CLOSE: u32 = 67
+priv const D_BEGIN: u32 = 68
+priv const D_PUSH: u32 = 69
+priv const D_FINISH: u32 = 70
+priv const D_CHARGE: u32 = 71
+
+priv const D_ARRAY: u32 = 1
+priv const D_SET: u32 = 2
+priv const D_OBJECT: u32 = 3
+priv const D_SINGLE: u32 = 4
+priv const D_LITERAL: u32 = 5
+priv const D_ARGS: u32 = 128
+
+// Each iteration rewinds its temporary slots before the next one.
+// Encode signed 15-bit integers in 0x10000..0x17fff so even
 // a product fits exactly in an i32 before the result range check.
 priv const INT_TAG: u64 = 65536
 priv const INT_ZERO: u64 = 81920

@@ -218,3 +218,14 @@ test("reject unknown entrypoints, bad arities and invalid policies before writin
     assert.notEqual(run.status, 0, run.stderr);
   }
 });
+
+test("generated collections retain nested set and computed key types in both ABI paths", () => {
+  const h = host("collections");
+  const input = { key: [1], value: false };
+  const expected = '{{"result": [false, {"sub": false}, {false, 42}, {[1]: false}]}}';
+  const result = h.evaluate("collections/built", h.json(input));
+  assert.equal(h.dump(result), expected);
+  assert.equal(h.fast("collections/built", JSON.stringify(input), 1), expected);
+  assert.equal(h.fast("collections/unique", '{"items":[2,1,2]}', 1), '{{"result": {1, 2}}}');
+  assert.equal(h.fast("collections/unique", '{"items":[]}', 1), '{{"result": set()}}');
+});

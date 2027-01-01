@@ -93,9 +93,11 @@ priv fn home(mut v: web.View<()>, wasm: str, mark: str) {
         v.mount(playground.app(), src: wasm, boot: .Eager)
         v.el("noscript") { v => v.text("Enable JavaScript for the playground or run the CLI in Quickstart.") }
         v.p(class: "hint") { v =>
-            v.text("Edit the policy or input, then run the query. Random examples use a fixed seed. See the ")
-            v.link("$ROOT/reference/#language") { v => v.text("supported Rego v1 subset") }
-            v.text(".")
+            v.text("Try a path or a ")
+            v.link("$ROOT/reference/#query-expressions") { v => v.text("Rego query") }
+            v.text(" such as ")
+            v.code { v => v.text("some k, v in input") }
+            v.text(" to see bindings. Random examples use a fixed seed.")
         }
     }
 }
@@ -152,7 +154,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let assets = Assets { css, wasm, mark }
     page(mut site, "/", "rego.blood — Rego policies in pure Blood", "Evaluate a subset of OPA Rego v1 in Blood. Try an authorization or review policy in the browser.", assets)
     page(mut site, "/start/", "Quickstart · rego.blood", "Install rego.blood, run a policy and test the result in a Blood package.", assets)
-    page(mut site, "/reference/", "API reference · rego.blood", "Query paths, JSON values, evaluation limits and supported Rego v1 syntax.", assets)
+    page(mut site, "/reference/", "API reference · rego.blood", "Query expressions, variable bindings, JSON values, evaluation limits and supported Rego v1 syntax.", assets)
     page(mut site, "/reference/builtins/", "Rego built-ins · rego.blood", "Find Rego built-in arguments, results and runnable policy examples by category.", assets)
     page(mut site, "/404.html", "Page not found · rego.blood", "Return to the rego.blood documentation.", assets)
     let report = site.build()?

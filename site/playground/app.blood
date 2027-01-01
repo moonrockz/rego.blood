@@ -104,6 +104,7 @@ priv fn evaluate(mut s: State) {
     let data = std.json.object().finish()
     let options = rego.Options { random_seed: .Some([0u8; 16]) }
     let result = rego.evaluate_with_options(policy, s.path.trim(), .Some(input), data, options) catch {
+        rego.Error.Invalid { line, message } => { s.output = "Query line $line — $message"; return },
         rego.Error.UnknownRule(_) => { s.output = "Unknown rule. Use data.${policy.package_name}.<rule>."; return },
         error => { s.output = "$error"; return },
     }
@@ -181,7 +182,9 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
         v.div(class: "results") { v =>
             v.el("label", class: "query") { v =>
                 v.text("Query")
-                v.field("path", "Query path", s.path, attrs: [("spellcheck", "false"), ("maxlength", "256")]) { move text => .Path(move text) }
+                v.field("path", "Rego query", s.path, kind: .Area,
+                    attrs: [("rows", "2"), ("spellcheck", "false"), ("autocapitalize", "off"), ("maxlength", "8192")]
+                ) { move text => .Path(move text) }
             }
             v.div(class: "answer", role: "status") { v =>
                 v.text("Result")

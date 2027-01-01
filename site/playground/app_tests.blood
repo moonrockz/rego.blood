@@ -74,3 +74,17 @@ test "playground random calls are repeatable and test delays stay disabled" {
     assert t.state().status == "error"
     assert t.state().output.contains("UnmockedBuiltin")
 }
+
+test "multiline queries show matching variables and report query diagnostics" {
+    let t = web.TestApp.new(app(), ())?
+    assert t.input("path", "some k, v in input\nk == \"role\"")
+    assert t.click("run")
+    assert t.state().output == r#"[{"expressions":[true,true],"bindings":{"k":"role","v":"admin"}}]"#
+    assert t.input("path", "true\nunbound")
+    assert t.click("run")
+    assert t.state().status == "error"
+    assert t.state().output.contains("Query line 2")
+    assert t.input("path", "not data.access.allow")
+    assert t.click("run")
+    assert t.state().output == "undefined"
+}

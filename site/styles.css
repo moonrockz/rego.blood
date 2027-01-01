@@ -72,11 +72,11 @@ h2 { font-size:clamp(25px,2.3vw,32px) }
 .symbol { color:#ff7c9b; font-weight:600 }
 .pane+.pane .symbol { color:#69dbd4 }
 .editor,.syntax { width:100%; min-height:245px; resize:vertical; display:block; padding:18px 26px; border:0; margin:0; background:transparent; font:14px/1.75 var(--mono); tab-size:2; color:#e9eeff }
-.editor:focus-visible,.query input:focus-visible { outline:2px solid #7baaff; outline-offset:-3px }
+.editor:focus-visible,.query textarea:focus-visible { outline:2px solid #7baaff; outline-offset:-3px }
 .results { border-top:var(--rule); align-items:stretch; font-size:13px; font-weight:700; color:#c1cae3; background:#172035 }
 .results>* { padding:18px 26px; gap:18px; min-width:0 }
-.query input,.answer output { font:14px/1.6 var(--mono) }
-.query input { background:#0d1426; border:1px solid #35415a; padding:7px 11px; border-radius:7px; flex:1; min-width:0; color:#e9eeff }
+.query textarea,.answer output { font:14px/1.6 var(--mono) }
+.query textarea { resize:vertical; min-height:3.3em; background:#0d1426; border:1px solid #35415a; padding:7px 11px; border-radius:7px; flex:1; min-width:0; color:#e9eeff }
 .answer output { white-space:pre-wrap; overflow-wrap:anywhere; max-height:140px; overflow:auto }
 .done { color:#62e6be }
 .error { color:#ff91a8 }

@@ -32,8 +32,12 @@ priv fn builtins(mut v: web.View<()>) {
             }
             for group in groups {
                 v.h2(id: group.id) { v => v.text(group.title) }
-                if group.id == "jwt" || group.id == "crypto" || group.id == "aws" {
+                if group.id == "jwt" || group.id == "rsa" || group.id == "crypto" || group.id == "aws" {
                     v.p { v => v.text("Experimental. Blood’s cryptography is unaudited. Use test data only. Keep real keys and tokens out of the playground and do not use these functions for production authentication.") }
+                }
+                if group.id == "rsa" {
+                    v.p { v => v.text("Supply cert as text containing a PEM public key, a PEM X.509 certificate, a JWK or a JWK set. The evaluator only extracts the RSA key from a certificate. It does not validate the certificate or its chain. Supported moduli span 1,024 to 4,096 bits. Key size and the number of attempted keys affect the evaluation budget.") }
+                    v.p { v => v.text("These six functions verify signatures only. Use io.jwt.decode_verify to check claims and pin the algorithm. For PSS, the signature checks detect the salt length automatically. The combined check requires a salt the same size as the digest. RSA signing is unsupported.") }
                 }
                 v.el("dl", class: "definitions builtin-list") { v =>
                     for (call, meaning) in group.entries {
@@ -234,11 +238,11 @@ result := [graphql.is_valid("{ release(id: 7) }", schema),
             id: "jwt", title: "JSON Web Tokens"
             entries: [
                 ("io.jwt.decode(token)", "Return [header, claims, signatureHex] without verifying authenticity. Never authorize from this result. Nested JWTs unwrap up to eight layers."),
-                ("io.jwt.decode_verify(token, constraints)", "Return [true, header, claims] on success or [false, {}, {}] for a failed signature or claim. Use secret for HMAC or cert for an Ed25519 public key. Pin alg, iss and aud. The time constraint is Unix nanoseconds and overrides Options.now_ns. Token exp and nbf use seconds. Missing required time raises UnmockedBuiltin."),
+                ("io.jwt.decode_verify(token, constraints)", "Return [true, header, claims] on success or [false, {}, {}] for a failed signature or claim. Use secret for HMAC or cert for an Ed25519 or RSA public key. Pin alg, iss and aud. The time constraint is Unix nanoseconds and overrides Options.now_ns. Token exp and nbf use seconds. Missing required time raises UnmockedBuiltin."),
                 ("io.jwt.verify_hs256(token, secret)", "Check the HMAC-SHA-256 signature only. Use decode_verify for claim checks."),
                 ("io.jwt.verify_hs384(token, secret)", "Check the HMAC-SHA-384 signature only."),
                 ("io.jwt.verify_hs512(token, secret)", "Check the HMAC-SHA-512 signature only."),
-                ("io.jwt.verify_eddsa(token, cert)", "Check the Ed25519 signature with a PEM public key, JWK or JWK set supplied as text. X.509 certificates, RSA and ECDSA remain unsupported."),
+                ("io.jwt.verify_eddsa(token, cert)", "Check the Ed25519 signature with a PEM public key, JWK or JWK set supplied as text. Ed25519 certificates and ECDSA remain unsupported."),
                 ("io.jwt.encode_sign(header, payload, key)", "Serialize objects with sorted keys and sign with an octet or Ed25519 private JWK. Supported algorithms are HS256, HS384, HS512 and EdDSA."),
                 ("io.jwt.encode_sign_raw(header, payload, key)", "Sign the supplied header and payload strings exactly as written, including whitespace. Supply the JWK as JSON text.")
             ]
@@ -251,6 +255,44 @@ valid_at(t) := io.jwt.decode_verify(token, {
 })[0]
 result := [valid_at(59000000000), valid_at(60000000000)]"#
             result: "[true, false]"
+        },
+        Topic {
+            id: "rsa", title: "RSA token verification"
+            entries: [
+                ("io.jwt.verify_rs256(token, cert)", "Verify an RSA PKCS#1 v1.5 signature with SHA-256."),
+                ("io.jwt.verify_rs384(token, cert)", "Verify an RSA PKCS#1 v1.5 signature with SHA-384."),
+                ("io.jwt.verify_rs512(token, cert)", "Verify an RSA PKCS#1 v1.5 signature with SHA-512."),
+                ("io.jwt.verify_ps256(token, cert)", "Verify an RSA PSS signature with SHA-256."),
+                ("io.jwt.verify_ps384(token, cert)", "Verify an RSA PSS signature with SHA-384."),
+                ("io.jwt.verify_ps512(token, cert)", "Verify an RSA PSS signature with SHA-512.")
+            ]
+            example: r#"# Disposable public key and a PS256 token signed with OpenSSL
+modulus := concat("", [
+    "4wJH0w-5214Ml6bMoXOPpFvUo9jBe-uhSA3qeKkSUXmnAzxspsKe9zAncL",
+    "-fOnJ6GNKRWAuxmKNIOJUFoelzw_ClOLdDdeCi63K4crWZoxt4SKzjDqBb",
+    "IrrJB1uP4kcvbxwxM9_iMX9MC-6aGQLi_b6RJYWFAOm2KC8V9eMwqNoABI",
+    "Fk_96dLTBWvAdjcAnxIHXBiSrPIMObjTpn_5W-fAHbGRnstBF_DQuky-Ua",
+    "j39vK6Rr3r5CM_sF8YQ_ipDrqkg50DRdI9JvrCDHTY0Sw1J2_GLu8wLXeK",
+    "3fhdrJZadWRfSR8j4gxxam45km280jmgFFb9qenBhS99w_w3Vbnw"
+])
+key := json.marshal({"kty": "RSA", "n": modulus, "e": "AQAB"})
+token := concat("", [
+    "eyJhbGciOiJQUzI1NiIsImtpZCI6ImxhdW5jaCJ9.eyJpc3MiOiJzYW1wb",
+    "GUiLCJhdWQiOiJsYW5kZXIiLCJleHAiOjEwfQ.c1SzeVmvUrmir8R9-Ao1",
+    "Kv0N-lZr1ZvykDjf5hj41WlZgx89YBLMiFdUJ-HikMkvw_EphjcY3p2Zgh",
+    "1rNZhmLaNuCakz4OvA-X5blV1xsLEvhVgzR9tVTI2_3oDGEyWmWxmm5oeQ",
+    "IKcQG6ForHEmUzot9zlqEJqzgvHYZj9Xq_drnQwaNf1-eUmmgUCcUxnrNZ",
+    "lRq1yd4tTFAh4xCMSsMQhBqCyKdaL2eK7in75395dE9IAP4Nl5ujwJ7-UU",
+    "LX-1nnkzIp0KDXe3eVS8zcAQ_X-y5XO4vzOsa8WfmJub4yc-B1A3qatQRC",
+    "5HnQp5KU5kTjRbdFGxLxKkRLxwzoXDaQ"
+])
+valid_at(t) := io.jwt.decode_verify(token, {
+    "alg": "PS256", "cert": key, "iss": "sample",
+    "aud": "lander", "time": t
+})[0]
+result := [io.jwt.verify_ps256(token, key),
+           valid_at(9000000000), valid_at(10000000000)]"#
+            result: "[true, true, false]"
         },
         Topic {
             id: "aws", title: "AWS request signing"

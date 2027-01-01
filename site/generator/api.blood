@@ -249,7 +249,7 @@ priv fn errors(mut v: web.View<()>) {
         ("UnsupportedSchema(str)", "Check the named JSON Schema keyword. References, format checks, tuple items and schema combinators are unavailable."),
         ("UnsupportedRegex", "Simplify the pattern to the supported regex syntax. Many malformed patterns instead produce undefined."),
         ("UnsupportedTemplate(str)", "Use field paths, range, if, with, else or len. Pipelines and named templates are unavailable."),
-        ("UnsupportedX509(str)", "Check the key type, signature parameters or extension OID. Parsing does not establish certificate trust."),
+        ("UnsupportedX509(str)", "Check the key type, signature parameters or extension OID. Private-key parsing supports unencrypted two-prime RSA and Ed25519. Parsing does not establish certificate trust."),
         ("UnsupportedJwt(str)", "Check the token algorithm and key format. Verification supports HMAC, Ed25519, RSA and ECDSA. Signing supports HMAC and Ed25519."),
         ("UnmockedBuiltin(str)", "Supply Options.now_ns or an explicit JWT time constraint for time checks. Use a scoped with replacement for http.send, time.now_ns or net.lookup_ip_addr."),
         ("UnsupportedTimeZone(str)", "Supply UTC or a name in IANA tzdata 2026f. The host-specific Local zone is unavailable."),

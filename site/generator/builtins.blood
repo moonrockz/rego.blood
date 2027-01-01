@@ -35,6 +35,10 @@ priv fn builtins(mut v: web.View<()>) {
                 if group.id == "jwt" || group.id == "ecdsa" || group.id == "rsa" || group.id == "crypto" || group.id == "aws" {
                     v.p { v => v.text("Experimental. Blood’s cryptography is unaudited. Use test data only. Keep real keys and tokens out of the playground and do not use these functions for production authentication.") }
                 }
+                if group.id == "private-keys" {
+                    v.p { v => v.text("Experimental. These functions return private key material. Use disposable test keys only. Keep real keys out of the playground, policies and logs.") }
+                    v.p { v => v.text("Use PEM or base64 PEM for unencrypted two-prime RSA (PKCS #1 or PKCS #8) and Ed25519 (PKCS #8). Each input is limited to 1 MiB and 64 PEM blocks.") }
+                }
                 if group.id == "ecdsa" {
                     v.p { v => v.text("Supply cert as text containing a PEM public key, a PEM X.509 certificate, a JWK or a JWK set. PEM keys must use uncompressed points. Establish trust separately. The evaluator extracts the public key without validating the certificate chain.") }
                     v.p { v => v.text("The verify functions check signatures only. Use io.jwt.decode_verify to check claims and pin the algorithm. This example checks the same token before and at its expiration time.") }
@@ -400,6 +404,23 @@ config := {
 signed := providers.aws.sign_req(request, config, 0)
 result := signed.headers["x-amz-date"]"#
             result: r#""19700101T000000Z""#
+        },
+        Topic {
+            id: "private-keys", title: "Private keys and TLS pairs"
+            entries: [
+                ("crypto.parse_private_keys(text)", "Read private keys in bundle order. Empty input returns null. Nonempty text without any private keys returns an empty array."),
+                ("crypto.x509.parse_rsa_private_key(text)", "Return the first private key as a JWK, including its private fields. Also accepts Ed25519. Empty input raises a built-in error."),
+                ("crypto.x509.parse_keypair(cert, key)", "Match a key to the leaf certificate. Both arguments also accept base64 DER. The result includes Certificate, Leaf and PrivateKey. Validate certificate trust separately.")
+            ]
+            example: r#"# An all-zero Ed25519 test seed in a PKCS #8 envelope
+pem := concat("\n", [
+    "-----BEGIN PRIVATE KEY-----",
+    "MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "-----END PRIVATE KEY-----"
+])
+first := crypto.x509.parse_rsa_private_key(pem)
+result := [count(crypto.parse_private_keys(pem)), first.kty, first.crv]"#
+            result: r#"[1, "OKP", "Ed25519"]"#
         },
         Topic {
             id: "certificates", title: "X.509 certificates and requests"

@@ -1,0 +1,8 @@
+Package {
+    name: "rego"
+    caps: []
+    ffi: Ffi {
+        symbols: ["compile_policy", "emit", "reject"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

@@ -41,7 +41,7 @@ class Reader {
   rest() { return this.bytes.subarray(this.pos); }
 }
 
-export function link(engine, config, heapSize) {
+export function link(engine, plan, heapSize) {
   const file = new Reader(engine.subarray(8));
   const sections = new Map();
   while (file.rest().length) {
@@ -84,7 +84,7 @@ export function link(engine, config, heapSize) {
   sections.set(7, concat(leb(visible.length), ...visible));
 
   const body = [
-    [1, 1, 0x7f], // one local for the temporary configuration pointer
+    [1, 1, 0x7f], // one local for the temporary plan pointer
     [0x3f, 0], constant(pages), [0x49, 0x04, 0x40], // if memory.size < pages
     constant(pages), [0x3f, 0, 0x6b, 0x40, 0, 0x1a, 0x0b], // grow by the difference
   ];
@@ -102,13 +102,13 @@ export function link(engine, config, heapSize) {
     assert.equal(data.byte(), 0x0b);
     initialize(constant(offset), data.vector());
   }
-  // Allocate only the actual payload size. initialize() links the policy
+  // Allocate only the actual payload size. initialize() loads the plan
   // once and releases this temporary buffer before reserving SDK storage.
-  body.push(call("__wasm_call_ctors"), constant(config.length), constant(16),
+  body.push(call("__wasm_call_ctors"), constant(plan.length), constant(16),
             call("blood_alloc"), [0x21, 0], // local.set 0
             [0x20, 0, 0x45, 0x04, 0x40, 0x00, 0x0b]); // trap on null
-  initialize([0x20, 0], config);
-  body.push([0x20, 0], constant(config.length), constant(heapSize), call("initialize"));
+  initialize([0x20, 0], plan);
+  body.push([0x20, 0], constant(plan.length), constant(heapSize), call("initialize"));
   sections.set(12, leb(segments.length));
   sections.set(11, concat(leb(segments.length), ...segments));
   append(10, sized(concat(...body, [0x0b])));

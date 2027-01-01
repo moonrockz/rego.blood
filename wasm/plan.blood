@@ -1,0 +1,7 @@
+namespace rego
+
+// Internal wire format shared by the two targets built from this checkout.
+// RGB followed by a version byte. All integers are little-endian. Strings
+// and sequences have u32 byte and element counts, respectively. Only the
+// validated rules survive linking, without parser state or type-checker data.
+priv const PLAN_VERSION: u32 = 0x01424752

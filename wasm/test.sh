@@ -3,15 +3,20 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ./build.sh
 npm ci --ignore-scripts --no-audit --no-fund
-entries=(-e deploy/allow -e deploy/echo -e deploy/missing -e deploy/roles -e deploy/response -e deploy/decision)
-files=(tests/policy.rego tests/helpers.rego)
-node bundle.mjs "${entries[@]}" -o target/policy.wasm "${files[@]}"
-opa build -t wasm "${entries[@]}" -o target/opa.tar.gz "${files[@]}"
-tar -xOf target/opa.tar.gz /policy.wasm >target/opa.wasm
+build_pair() {
+    local output=$1 reference=$2
+    shift 2
+    node bundle.mjs -o "target/$output.wasm" "$@"
+    opa build -t wasm -o "target/$reference.tar.gz" "$@"
+    tar -xOf "target/$reference.tar.gz" /policy.wasm >"target/$reference.wasm"
+}
+build_pair policy opa -e deploy/allow -e deploy/echo -e deploy/missing -e deploy/roles \
+    -e deploy/response -e deploy/decision tests/policy.rego tests/helpers.rego
+build_pair plan plan-opa -e plan/summary -e plan/by_id/dev -e plan/level tests/plan.rego
 node bundle.mjs -e host/calls -e host/fallback -e host/typed -e host/empty -e host/long -e host/redirected \
     --builtin test.redirect=1 --builtin test.zero=0 --builtin test.one=1 --builtin test.two=2 \
     --builtin test.three=3 --builtin test.four=4 --budget 1000 -o target/host.wasm tests/host.rego
-node --test tests/abi.test.mjs
+node --test tests/*.test.mjs
 
 mkdir -p target/jars
 while read -r hash path; do

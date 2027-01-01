@@ -1,0 +1,117 @@
+namespace rego
+
+// Read only plans produced by the matching bundler. The plan is part of
+// the trusted Wasm artifact. Requests never reach this loader.
+priv fn plan_count(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let n = (r.u32_le() ?? fail .Format).to_u64()
+    if n > r.remaining() { fail .Format }
+    n
+}
+
+priv fn plan_text(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = plan_count(mut r)?
+    std.text.from_utf8_slice(r.take(n) ?? fail .Format) ?? fail .Format
+}
+
+priv fn plan_names(mut r: std.bytes.Reader) -> Vec<str> fails { Error } {
+    let names: Vec<str> = []
+    let n = plan_count(mut r)?
+    for _ in 0..n { names.push(plan_text(mut r)?) }
+    names
+}
+
+priv fn plan_set(mut r: std.bytes.Reader) -> Set<str> fails { Error } {
+    let names: Set<str> = Set.new()
+    let n = plan_count(mut r)?
+    for _ in 0..n { let _ = names.insert(plan_text(mut r)?) }
+    names
+}
+
+priv fn plan_args(mut r: std.bytes.Reader, depth: u64) -> Vec<Expr> fails { Error } {
+    let args: Vec<Expr> = []
+    let n = plan_count(mut r)?
+    for _ in 0..n { args.push(plan_expr(mut r, depth + 1)?) }
+    args
+}
+
+priv fn plan_expr(mut r: std.bytes.Reader, depth: u64) -> Expr fails { Error } {
+    if depth > 256 { fail .Limit }
+    match r.u8() ?? fail .Format {
+        0 => .Literal(std.json.Value.parse(plan_text(mut r)?) ?? fail .Format),
+        1 => .Name(plan_text(mut r)?),
+        2 => .Qualified(plan_text(mut r)?),
+        3 => .Apply(plan_text(mut r)?, plan_args(mut r, depth)?),
+        4 => .Query(plan_text(mut r)?, plan_args(mut r, depth)?, plan_steps(mut r, depth + 1)?, plan_names(mut r)?),
+        5 => .Object(plan_names(mut r)?, plan_args(mut r, depth)?),
+        6 => .Array(plan_args(mut r, depth)?),
+        _ => fail .Format,
+    }
+}
+
+priv fn plan_steps(mut r: std.bytes.Reader, depth: u64) -> Vec<Step> fails { Error } {
+    if depth > 256 { fail .Limit }
+    let steps: Vec<Step> = []
+    let n = plan_count(mut r)?
+    for _ in 0..n {
+        let step: Step = match r.u8() ?? fail .Format {
+            0 => .At(r.u64_le() ?? fail .Format),
+            1 => .Declare(plan_names(mut r)?),
+            2 => .Modified(plan_steps(mut r, depth + 1)?, plan_args(mut r, depth)?),
+            3 => .Unify(plan_expr(mut r, depth + 1)?, plan_expr(mut r, depth + 1)?),
+            4 => .Bind(plan_text(mut r)?, plan_expr(mut r, depth + 1)?),
+            5 => .Each(plan_text(mut r)?, plan_expr(mut r, depth + 1)?),
+            6 => .Check(r.bool() ?? fail .Format, plan_expr(mut r, depth + 1)?),
+            _ => fail .Format,
+        }
+        steps.push(step)
+    }
+    steps
+}
+
+priv fn plan_rule(mut r: std.bytes.Reader) -> Rule fails { Error } {
+    Rule {
+        name: plan_text(mut r)?,
+        line: r.u64_le() ?? fail .Format,
+        module_index: r.u64_le() ?? fail .Format,
+        fallback: r.bool() ?? fail .Format,
+        partial: r.bool() ?? fail .Format,
+        set_result: r.bool() ?? fail .Format,
+        keyed: r.bool() ?? fail .Format,
+        tree: r.bool() ?? fail .Format,
+        branch: r.bool() ?? fail .Format,
+        alternative: r.bool() ?? fail .Format,
+        params: plan_names(mut r)?,
+        head: plan_expr(mut r, 0)?,
+        body: plan_steps(mut r, 0)?
+    }
+}
+
+priv fn load_plan(bytes: [u8]) -> (Program, Tables) fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    if r.u32_le() != .Some(PLAN_VERSION) { fail .Format }
+    let budget = r.u64_le() ?? fail .Format
+    let policy = Policy {
+        package_name: plan_text(mut r)?, rules: [],
+        roots: plan_set(mut r)?, keyed: plan_set(mut r)?, trees: plan_set(mut r)?,
+        branches: plan_set(mut r)?, sets: plan_set(mut r)?
+    }
+    let builtins = std.json.object()
+    let hosts = plan_count(mut r)?
+    for _ in 0..hosts {
+        let name = plan_text(mut r)?
+        let id = (r.u32_le() ?? fail .Format).to_u64()
+        builtins.push(name, std.json.Value.from_u64(id))
+        policy.host_ids.insert(name, id)
+    }
+    let rules = plan_count(mut r)?
+    for _ in 0..rules { policy.rules.push(plan_rule(mut r)?) }
+    let names = std.json.object()
+    let entries: Vec<Expr> = []
+    let count = plan_count(mut r)?
+    for i in 0..count {
+        names.push(plan_text(mut r)?, std.json.Value.from_u64(i))
+        entries.push(plan_expr(mut r, 0)?)
+    }
+    if count == 0 || !r.is_empty() { fail .Format }
+    (Program { policy, entries, budget }, Tables { builtins: builtins.finish(), names: names.finish() })
+}

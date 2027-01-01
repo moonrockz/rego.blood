@@ -7,8 +7,11 @@ neither OPA nor Python.
 The separate [Wasm suite](../wasm/test.sh) builds the same two-module
 policy with Blood and `opa build -t wasm`. It compares the ABI and evaluates
 both artifacts in the npm and Java SDKs. The [ABI tests](../wasm/tests/abi.test.mjs)
-also exercise host callbacks, heap resets and typed values directly. These
-checks are separate from the native case totals below.
+also exercise host callbacks, heap resets and typed values directly.
+The [ahead-of-time compilation tests](../wasm/tests/plan.test.mjs) compare a
+second policy with OPA across fresh instances and check reproducible
+output, source removal, compile errors and malformed plans. These checks
+are separate from the native case totals below.
 
 - [compare.py](compare.py) runs 1,440 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,

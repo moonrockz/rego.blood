@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { compile } from "./compile.mjs";
 import { link } from "./link.mjs";
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
@@ -30,12 +31,11 @@ const modules = positionals.map(path => decoder.decode(readFileSync(path)));
 const heapMiB = Number(values["heap-size"]);
 if (!Number.isInteger(heapMiB) || heapMiB < 1 || heapMiB > 256)
   throw Error("expected an SDK heap size of 1 to 256 MiB");
-const config = Buffer.from(JSON.stringify({ modules, entrypoints, hosts, budget }));
-if (config.length > (3 << 20)) throw Error("policy configuration exceeds 3 MiB");
+const plan = compile({ modules, entrypoints, hosts, budget });
 const engine = readFileSync(new URL("target/engine.wasm", import.meta.url));
-const wasm = link(engine, config, heapMiB * 1024 * 1024);
+const wasm = link(engine, plan, heapMiB * 1024 * 1024);
 
-// Run exactly the start function consumers will run. Reject invalid policies
+// Check the final module and loader against the emitted plan
 // before writing, without ever evaluating a rule or invoking a host builtin.
 const memory = new WebAssembly.Memory({ initial: 1 });
 const env = { memory, opa_abort(ptr) {

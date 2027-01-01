@@ -196,17 +196,17 @@ static u32 edit(u32 op, Value *doc, Value *path, Value *value) {
 EXPORT(opa_value_add_path) u32 add_path(Value *d, Value *p, Value *v) { return edit(4, d, p, v); }
 EXPORT(opa_value_remove_path) u32 remove_path(Value *d, Value *p) { return edit(5, d, p, 0); }
 
-// Called by the linker and the generated start function only. The source
+// The start function loads a precompiled plan. The temporary input
 // buffer can be released as soon as Blood owns the compiled program.
 void retain(uint64_t handle, uint64_t discovery) {
     program = handle;
     tables = discovery;
 }
 
-EXPORT(initialize) void initialize(char *source, u32 n, u32 bytes) {
+EXPORT(initialize) void initialize(char *plan, u32 n, u32 bytes) {
     if (program) fatal("policy already initialized");
-    dispatch(0, 0, 0, source, n, "", 0, "", 0);
-    blood_free(source, n);
+    dispatch(0, 0, 0, plan, n, "", 0, "", 0);
+    blood_free(plan, n);
     if (!program) fatal(error);
     capacity = bytes;
     arena = cursor = blood_alloc(bytes, 16);

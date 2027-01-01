@@ -16,19 +16,35 @@ node wasm/bundle.mjs -e workload/allow -e workload/missing \
   -o policy.wasm examples/workload.rego
 ```
 
-The first step builds the shared engine. Repeat it when the Blood library
-or adapter changes. The second step embeds the modules, entrypoints and host function signatures,
-then instantiates the result to validate it. Repeat it for each policy. Pass all
-imported modules as additional file arguments. Use a slash-separated
-document path without `data/` for each `-e`. The first entrypoint has ID 0.
+Run the first command after installing or updating rego.blood. It builds
+the Blood compiler and runtime together. Run the second command for each
+policy. Pass imported modules as additional files and use slash-separated
+document paths without `data/` for each `-e`. The first entrypoint has ID 0.
 Pass `--budget 250000` to change the default 100,000 evaluation steps.
 
-**Reuse the loaded instance.** Its start function compiles and validates
-the embedded Rego source once, resolves every entrypoint and releases the
-temporary source buffer. The compiled policy and discovery tables live
-outside the SDK heap. Switching entrypoints, replacing base data and
-resetting the heap all reuse that policy. Each evaluation starts with
-fresh bindings, rule caches and a fresh step budget.
+### Ahead-of-time compilation
+
+The bundler runs [the Blood compiler](compiler.blood) to parse, link and
+type-check the modules, check variable safety and resolve the entrypoints.
+It writes a binary plan containing validated rules, expressions, ordered
+body steps, host IDs and document indexes. The bundler checks that the
+runtime can load the plan before writing the output. A rejected policy
+leaves the existing output file untouched.
+
+**Deploy only `policy.wasm`.** The start function [loads the plan](loader.blood)
+without parsing or compiling Rego source. The Blood evaluator executes
+the plan at query time. Policy rules still depend on the input, base data
+and host callbacks. The plan and discovery tables live outside the SDK heap.
+Switching entrypoints, replacing data and resetting the heap reuse the
+plan. Every decision gets fresh bindings, rule caches and a step budget.
+
+Source files and ordinary comments are omitted. Names, literal values,
+line numbers and metadata used by rules can still be visible in the
+artifact. Keep secrets out of policy source. The plan format is internal
+and versioned. Rebuild the compiler and runtime together with `wasm/build.sh`
+before bundling with a newer checkout.
+
+### Using the SDKs
 
 For example, in a Node project with `@open-policy-agent/opa-wasm@1.10.0`
 installed, load the output with the official npm SDK.
@@ -99,10 +115,10 @@ caching of time or randomness. Grant only the callbacks the policy needs.
 - Path updates take a nonempty array of string keys and copy the inserted
   value. Status 0 means success, 2 means a non-object parent, and 3 means
   an invalid path. Maximum path length is 48.
-- The module embeds readable source. The serialized configuration must
-  fit in 3 MiB. Compilation occurs at startup outside the evaluation step
-  budget. The [library limits](../README.md#supported-rego-subset) also
-  apply. Use trusted policies. The browser playground uses its own interface.
+- The build-time configuration, including all source modules, must fit
+  in 3 MiB of JSON. The [library limits](../README.md#supported-rego-subset)
+  also apply. Load trusted Wasm artifacts only. The browser playground
+  uses its own interface.
 
 ## Verify
 
@@ -113,16 +129,23 @@ It builds the same policy using Blood and OPA, checks their 26 exports,
 imports, version globals and discovery tables, then exercises both through
 the raw ABI, the npm SDK and the Java SDK in compiler and interpreter modes.
 Additional Blood tests cover custom callback arities, undefined host results,
-overrides, invalid policies, conflicts and budget exhaustion.
+overrides, invalid policies, conflicts and budget exhaustion. A second
+fixture compares compiled metadata, functions, comprehensions, nested
+entrypoints and overrides against OPA in fresh instances. The suite also
+checks deterministic output and rejection of malformed plans.
 
-## Measure repeated evaluations
+## Measure startup and repeated evaluations
 
-After `wasm/test.sh`, run `node wasm/bench.mjs` from the repository root
-with the paths to one or more copies of the test fixture. By default the
-script uses the current build. It checks alternating allow and deny
-decisions with the npm SDK and prints the initial, warm and final Wasm
-linear memory sizes in bytes. Timing is the median of five batches of
-10,000 decisions after warming up with 1,000 calls. It excludes module
-loading and compilation. The memory figures exclude the JavaScript host
-and compiled machine code. CI checks memory bounds and decision accuracy
-without a machine-dependent timing threshold.
+After `wasm/test.sh`, run `node wasm/bench.mjs` from the repository root.
+Pass one or more paths to builds of the two-module test fixture to
+compare them. The default is the current build.
+
+- `bytes` measures the Wasm file on disk. `medianLoadUs` measures 101 fresh
+  npm SDK instances after 10 warm-ups using the same WebAssembly.Module.
+  It includes memory allocation, module startup and SDK discovery. It
+  excludes reading the file and compiling Wasm to machine code.
+- `medianMs` measures five batches of 10,000 alternating allow and deny
+  decisions after 1,000 warm-up calls on a single instance.
+- `initial`, `warm` and `final` report Wasm linear memory in bytes, excluding
+  the JavaScript host and machine code. CI checks memory bounds and
+  decisions without a machine-dependent timing threshold.

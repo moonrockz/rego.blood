@@ -90,24 +90,6 @@ priv fn edit_document(doc: Ground, path: Vec<Ground>, pos: u64, value: Option<Gr
     object_term(pairs, false)?
 }
 
-priv fn entry(policy: Policy, name: str) -> Expr fails { Error } {
-    let path = "@${name.replace("/", ".")}"
-    let prefix = ""
-    for rule in policy.rules {
-        if !rule.params.is_empty() { continue }
-        if rule.name == path { return .Qualified(path) }
-        if rule.name.len() > prefix.len() && path.starts_with("${rule.name}.") && !policy.branches.contains(rule.name) {
-            prefix = rule.name.clone()
-        }
-    }
-    if prefix.is_empty() { fail .UnknownRule(name.clone()) }
-    let expr = Expr.Qualified(prefix.clone())
-    for key in path[prefix.len() + 1..].clone().split(".") {
-        expr = .Apply("index", [expr, .Literal(string(key))])
-    }
-    expr
-}
-
 // Keep the validated policy and resolved documents together for the lifetime
 // of one Wasm instance. SDK heap checkpoints never own this Blood box.
 priv struct Program {
@@ -120,40 +102,6 @@ priv struct Program {
 priv struct Tables {
     builtins: std.json.Value
     names: std.json.Value
-}
-
-priv fn prepare(config: std.json.Value) -> (Program, Tables) fails { Error } {
-    let sources: Vec<str> = []
-    for source in members(config.get("modules") ?? fail .Format) {
-        sources.push(source.as_str() ?? fail .Format)
-    }
-    let hosts = config.get("hosts") ?? fail .Format
-    let arities: Map<str, u64> = Map.new()
-    for name in sorted_keys(hosts) {
-        let n = (whole_i64(hosts.get(name) ?? fail .Format) ?? fail .Format).to_u64()
-        if n > 4 || (builtin_arity(name) is .Some(expected) && expected != n) {
-            fail invalid(1, "Invalid host arity for $name")
-        }
-        arities.insert(name.clone(), n)
-    }
-    let policy = link_modules(sources, arities)?
-    // Type information is only needed to compile further query expressions.
-    // The SDK selects from a fixed set of document entrypoints.
-    policy.types = TypeChecker {}
-    let names = members(config.get("entrypoints") ?? fail .Format)
-    let entries: Vec<Expr> = []
-    let ids = std.json.object()
-    for name in names {
-        let path = name.as_str() ?? fail .Format
-        ids.push(path, std.json.Value.from_u64(entries.len()))
-        entries.push(entry(policy, path)?)
-    }
-    let table = std.json.object()
-    for name in policy.host_ids.keys_view() {
-        table.push(name.clone(), std.json.Value.from_u64(policy.host_ids.get(name) ?? fail .Format))
-    }
-    let budget = (whole_i64(config.get("budget") ?? fail .Format) ?? fail .Format).to_u64()
-    (Program { policy, entries, budget }, Tables { builtins: table.finish(), names: ids.finish() })
 }
 
 // Ordinary JSON needs no parallel tree of typed collections. Only Rego
@@ -209,15 +157,10 @@ priv fn publish_decision(op: u32, result: Decision) -> u32 needs { Abi } fails {
     Abi.publish(json, rego)
 }
 
-// Bridge operations 0–7 are link, JSON parse, Rego parse, context eval,
+// Bridge operations 0–7 are load, JSON parse, Rego parse, context eval,
 // add, remove, builtins and entrypoints. 8 and 9 evaluate to JSON or Rego.
 // Small return values are reserved for errors and path statuses.
 priv fn dispatch(op: u32, index: u32, handle: u64, a: str, b: str, c: str) -> u32 needs { Abi, RsaSigner, BuiltinHost } fails { Error } {
-    if op == 0 {
-        let (program, tables) = prepare(std.json.Value.parse(a) ?? fail .Format)?
-        Abi.retain(std.hot.box_new(move program), std.hot.box_new(move tables))
-        return 1
-    }
     if op == 6 || op == 7 {
         let tables = std.hot.box_take<Tables>(handle)
         let table = if op == 6 { tables.builtins.clone() } else { tables.names.clone() }
@@ -258,6 +201,11 @@ priv fn dispatch(op: u32, index: u32, handle: u64, a: str, b: str, c: str) -> u3
 
 @export("bridge")
 pub fn bridge(op: u32, index: u32, handle: u64, a: [u8], b: [u8], c: [u8]) -> u32 needs { Abi } {
+    if op == 0 {
+        let (program, tables) = load_plan(a) ?? return Abi.report("invalid compiled policy plan")
+        Abi.retain(std.hot.box_new(move program), std.hot.box_new(move tables))
+        return 1
+    }
     let x = std.text.from_utf8_slice(a) ?? return 1
     let y = std.text.from_utf8_slice(b) ?? return Abi.report("illegal utf-8")
     let z = std.text.from_utf8_slice(c) ?? return Abi.report("illegal utf-8")

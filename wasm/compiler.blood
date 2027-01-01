@@ -1,0 +1,156 @@
+namespace rego
+
+// This export lives only in the bundler's compiler. The host copies the
+// borrowed output before the call returns and the compiler is discarded.
+priv extern service CompilerOutput {
+    fn emit(plan: [u8]) = "emit"
+    fn reject(message: [u8]) = "reject"
+}
+
+@export("compile_policy")
+pub fn compile_policy(source: [u8]) needs { CompilerOutput } {
+    let text = std.text.from_utf8_slice(source) ?? return CompilerOutput.reject("Invalid UTF-8")
+    let config = std.json.Value.parse(text) ?? return CompilerOutput.reject("Invalid policy configuration")
+    let plan = compile_plan(config) catch { error => return CompilerOutput.reject("$error") }
+    CompilerOutput.emit(plan)
+}
+
+priv fn entry(policy: Policy, name: str) -> Expr fails { Error } {
+    let path = "@${name.replace("/", ".")}"
+    let prefix = ""
+    for rule in policy.rules {
+        if !rule.params.is_empty() { continue }
+        if rule.name == path { return .Qualified(path) }
+        if rule.name.len() > prefix.len() && path.starts_with("${rule.name}.") && !policy.branches.contains(rule.name) {
+            prefix = rule.name.clone()
+        }
+    }
+    if prefix.is_empty() { fail .UnknownRule(name.clone()) }
+    let expr = Expr.Qualified(prefix.clone())
+    for key in path[prefix.len() + 1..].clone().split(".") {
+        expr = .Apply("index", [expr, .Literal(string(key))])
+    }
+    expr
+}
+
+priv fn compile_plan(config: std.json.Value) -> Vec<u8> fails { Error } {
+    let sources: Vec<str> = []
+    for source in members(config.get("modules") ?? fail .Format) {
+        sources.push(source.as_str() ?? fail .Format)
+    }
+    let hosts = config.get("hosts") ?? fail .Format
+    let arities: Map<str, u64> = Map.new()
+    for name in sorted_keys(hosts) {
+        let n = (whole_i64(hosts.get(name) ?? fail .Format) ?? fail .Format).to_u64()
+        if n > 4 || (builtin_arity(name) is .Some(expected) && expected != n) {
+            fail invalid(1, "Invalid host arity for $name")
+        }
+        arities.insert(name.clone(), n)
+    }
+    let policy = link_modules(sources, arities)?
+    let names = members(config.get("entrypoints") ?? fail .Format)
+    let budget = (whole_i64(config.get("budget") ?? fail .Format) ?? fail .Format).to_u64()
+    let out: Vec<u8> = []
+    out.push_u32_le(PLAN_VERSION)
+    out.push_u64_le(budget)
+    write_text(mut out, policy.package_name)
+    write_set(mut out, policy.roots)
+    write_set(mut out, policy.keyed)
+    write_set(mut out, policy.trees)
+    write_set(mut out, policy.branches)
+    write_set(mut out, policy.sets)
+    let hosts_used: Vec<str> = []
+    for name in policy.host_ids.keys_view() { hosts_used.push(name.clone()) }
+    hosts_used.sort()
+    out.push_u32_le(hosts_used.len().to_u32())
+    for name in hosts_used {
+        write_text(mut out, name)
+        out.push_u32_le((policy.host_ids.get(name) ?? fail .Format).to_u32())
+    }
+    out.push_u32_le(policy.rules.len().to_u32())
+    for rule in policy.rules { write_rule(mut out, rule) }
+    out.push_u32_le(names.len().to_u32())
+    for name in names {
+        let path = name.as_str() ?? fail .Format
+        write_text(mut out, path)
+        write_expr(mut out, entry(policy, path)?)
+    }
+    out
+}
+
+priv fn write_text(mut out: Vec<u8>, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_bytes(s)
+}
+
+priv fn write_names(mut out: Vec<u8>, names: Vec<str>) {
+    out.push_u32_le(names.len().to_u32())
+    for name in names { write_text(mut out, name) }
+}
+
+priv fn write_set(mut out: Vec<u8>, names: Set<str>) {
+    let sorted: Vec<str> = []
+    for name in names.items_view() { sorted.push(name.clone()) }
+    sorted.sort()
+    write_names(mut out, sorted)
+}
+
+priv fn write_flag(mut out: Vec<u8>, flag: bool) { out.push(if flag { 1 } else { 0 }) }
+
+priv fn write_rule(mut out: Vec<u8>, rule: Rule) {
+    write_text(mut out, rule.name)
+    out.push_u64_le(rule.line)
+    out.push_u64_le(rule.module_index)
+    write_flag(mut out, rule.fallback)
+    write_flag(mut out, rule.partial)
+    write_flag(mut out, rule.set_result)
+    write_flag(mut out, rule.keyed)
+    write_flag(mut out, rule.tree)
+    write_flag(mut out, rule.branch)
+    write_flag(mut out, rule.alternative)
+    write_names(mut out, rule.params)
+    write_expr(mut out, rule.head)
+    write_steps(mut out, rule.body)
+}
+
+priv fn write_steps(mut out: Vec<u8>, body: Vec<Step>) {
+    out.push_u32_le(body.len().to_u32())
+    for step in body {
+        match step {
+            .At(line) => { out.push(0); out.push_u64_le(line) },
+            .Declare(names) => { out.push(1); write_names(mut out, names) },
+            .Modified(inner, changes) => {
+                out.push(2)
+                write_steps(mut out, inner)
+                write_args(mut out, changes)
+            },
+            .Unify(a, b) => { out.push(3); write_expr(mut out, a); write_expr(mut out, b) },
+            .Bind(name, expr) => { out.push(4); write_text(mut out, name); write_expr(mut out, expr) },
+            .Each(name, expr) => { out.push(5); write_text(mut out, name); write_expr(mut out, expr) },
+            .Check(negated, expr) => { out.push(6); write_flag(mut out, negated); write_expr(mut out, expr) },
+        }
+    }
+}
+
+priv fn write_args(mut out: Vec<u8>, args: Vec<Expr>) {
+    out.push_u32_le(args.len().to_u32())
+    for arg in args { write_expr(mut out, arg) }
+}
+
+priv fn write_expr(mut out: Vec<u8>, expr: Expr) {
+    match expr {
+        .Literal(value) => { out.push(0); write_text(mut out, value.encode()) },
+        .Name(name) => { out.push(1); write_text(mut out, name) },
+        .Qualified(name) => { out.push(2); write_text(mut out, name) },
+        .Apply(op, args) => { out.push(3); write_text(mut out, op); write_args(mut out, args) },
+        .Query(kind, args, body, locals) => {
+            out.push(4)
+            write_text(mut out, kind)
+            write_args(mut out, args)
+            write_steps(mut out, body)
+            write_names(mut out, locals)
+        },
+        .Object(fields, args) => { out.push(5); write_names(mut out, fields); write_args(mut out, args) },
+        .Array(args) => { out.push(6); write_args(mut out, args) },
+    }
+}

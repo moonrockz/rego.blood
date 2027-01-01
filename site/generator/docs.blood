@@ -44,7 +44,7 @@ priv fn start(mut v: web.View<()>) {
             v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
             v.text(" and Git. Create a library package or skip the first two lines in an existing project. The revision below includes the Rego features in the reference.")
         }
-        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev fe554da58aa5193efc29c890dcb63f0ad05de29c --path pkg/rego")
+        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev f0bcd6992110cfcd86926be59efac386adeb973c --path pkg/rego")
         v.p { v => v.text("Commit package.blood and package.lock together. The evaluator needs no host capabilities. Your app decides where the policy and JSON come from.") }
         v.h2 { v => v.text("2. Test a decision") }
         v.p { v => v.text("Save this test beside package.blood. Change the namespace if your package has a different name.") }
@@ -190,13 +190,13 @@ allow if {
         v.text(" for argument order, return values and examples by category.")
     }
     v.h2(id: "limits") { v => v.text("Limits and compatibility") }
-    v.p { v => v.text("Arithmetic uses exact decimals for +, -, *, / and integer remainder with %. Division by zero is undefined. Division that repeats or requires more than 128 additional decimal places raises UnsupportedNumber.") }
+    v.p { v => v.text("Arithmetic uses exact decimals for +, − and *, with integer remainder for %. Division by zero is undefined. Division preserves exact results through 128 extra decimal places. Longer or repeating quotients use 64 significant binary bits. Very precise terminating results and chained operations can differ from OPA.") }
     v.p { v => v.text("Input and base data support up to 64 levels of JSON nesting. Evaluation depth is limited to 128. CIDR expansion stops at 65,536 addresses or the remaining budget, whichever comes first.") }
     v.p { v => v.text("The engine accepts up to 64 modules, 64 KiB per module, 1 MiB of combined source and 64 statements per body. The playground accepts one module. Steps count branches, expression visits, range elements and deduplication. Bound input sizes and use trusted policies. The budget does not cap memory or elapsed time.") }
     v.p { v => v.text("Numbers support up to 4,096 significant digits and normalized exponents from −32,768 to 32,768. Aligning operands can add up to 4,096 zeros. Regex patterns support up to 4,096 bytes and 32 captures. Named groups, Unicode properties and POSIX classes are unsupported.") }
     v.p { v => v.text("The current subset excludes arbitrary nested sets and general two-way unification. Functions accept JSON values and sets and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
     v.p { v => v.text("GraphQL parsing charges one step per source byte and allows 24 levels of nesting below a root selection, value or type. Validation costs additional steps. Pass query text when using fragments. Introspection beyond __typename, some field merging rules and diagnostic messages remain incomplete.") }
-    v.p { v => v.text("The current baseline matches 2,500 of 2,538 upstream Rego v1 cases from OPA 1.23.0. This includes 2,235 decision cases and 265 expected errors. The evaluator rejects 38 others. The runner executes every case.") }
+    v.p { v => v.text("The current baseline matches 2,511 of 2,538 upstream Rego v1 cases from OPA 1.23.0. This includes 2,245 decision cases and 266 expected errors. The evaluator rejects 27 others. The runner executes every case.") }
     v.p { v =>
         v.text("Compare your policy with OPA before adoption. See the ")
         v.link("$REPO/tree/main/conformance") { v => v.text("compatibility checks") }

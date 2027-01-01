@@ -207,6 +207,30 @@ result := strings.render_template(pattern, {"jobs": ["build", "deploy"]})"#
             result: r#"[["v12", "12"]]"#
         },
         Topic {
+            id: "yaml", title: "YAML"
+            entries: [
+                ("yaml.is_valid(text)", "Check every document in a YAML stream. Unsupported features such as anchors, aliases and tags raise UnsupportedYaml."),
+                ("yaml.unmarshal(text)", "Read the first document after validating the stream. Supports block and flow collections, quoted and plain values, and multiline strings."),
+                ("yaml.marshal(value)", "Write a YAML document with sorted keys and a trailing newline. Reading and writing are limited to 1 MiB and 48 levels.")
+            ]
+            example: r#"jobs := yaml.unmarshal("jobs:\n  - build\n  - test\n")
+result := jobs.jobs"#
+            result: r#"["build", "test"]"#
+        },
+        Topic {
+            id: "metadata", title: "Rule metadata"
+            entries: [
+                ("rego.metadata.rule()", "Read the current rule’s METADATA annotation. Returns an empty object for a rule without one."),
+                ("rego.metadata.chain()", "Read path and annotation entries from the current rule outward through document, package and subpackages scopes across modules.")
+            ]
+            example: r#"# METADATA
+# title: Release gate
+# custom:
+#   owner: flight
+result := [rego.metadata.rule().title, rego.metadata.chain()[0].annotations.custom.owner]"#
+            result: r#"["Release gate", "flight"]"#
+        },
+        Topic {
             id: "json", title: "JSON and encoding"
             entries: [
                 ("json.is_valid(text)", "Check JSON syntax."),

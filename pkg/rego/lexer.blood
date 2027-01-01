@@ -10,6 +10,8 @@ priv struct Scanner {
     tokens: Vec<Token> = []
     notes: Vec<MetadataBlock> = []
     last_comment: u64 = 0
+    preserve_syntax: bool = false
+    comments: Vec<SourceComment> = []
 }
 
 /// String fragments are JSON tokens. Embedded expressions use the ordinary
@@ -21,7 +23,7 @@ priv fn quoted(source: str, mut s: Scanner, interpolate: bool, depth: u64) fails
     s.pos += 1
     let start = s.pos
     let line = s.line
-    if interpolate { s.tokens.push(Token { text: "@start", line }) }
+    if interpolate { s.tokens.push(Token { text: if raw && s.preserve_syntax { "@raw" } else { "@start" }, line }) }
     while s.pos < source.len() {
         let c = source.byte(s.pos)
         if c == delimiter || (interpolate && c == '{') {
@@ -70,7 +72,9 @@ priv fn scan_code(source: str, mut s: Scanner, depth: u64) fails { Error } {
         if std.text.is_ascii_space(b) { continue }
         if b == '#' {
             while s.pos < source.len() && source.byte(s.pos) != '\n' { s.pos += 1 }
-            if depth == 0 && braces == 0 && (s.tokens.is_empty() || s.tokens[s.tokens.len() - 1].line < s.line) {
+            if s.preserve_syntax {
+                s.comments.push(SourceComment { offset: start, row: s.line, text: source[start + 1..s.pos].clone() })
+            } else if depth == 0 && braces == 0 && (s.tokens.is_empty() || s.tokens[s.tokens.len() - 1].line < s.line) {
                 metadata_comment(mut s, source[start + 1..s.pos])
             }
             continue
@@ -118,6 +122,8 @@ priv struct Parser {
     tokens: Vec<Token>
     notes: Vec<MetadataBlock> = []
     metadata_calls: u64 = 0
+    preserve_syntax: bool = false
+    wildcard: u64 = 0
     pos: u64 = 0
     package_path: Vec<str> = []
     pipe_depth: u64 = 0

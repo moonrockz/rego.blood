@@ -1,0 +1,71 @@
+namespace rego
+
+priv fn syntax_quantifier(mut p: Parser, depth: u64, every: bool) -> std.json.Value fails { Error } {
+    let node = std.json.object()
+    let names: Vec<std.json.Value> = [syntax_term(mut p, depth)?]
+    while take(mut p, ",") { names.push(syntax_term(mut p, depth)?) }
+    if take(mut p, "in") {
+        if names.len() > 2 { fail invalid(line(p), "expected one or two variables") }
+        let domain = syntax_expr(mut p, depth)?
+        if every {
+            expect(mut p, "{")?
+            node.push("key", if names.len() == 2 { names[0].clone() } else { .Null })
+            node.push("value", names[names.len() - 1].clone())
+            node.push("domain", domain)
+            node.push("body", syntax_body(mut p, "}", depth + 1)?)
+            return node.finish()
+        }
+        let call: Vec<std.json.Value> = [syntax_operator(if names.len() == 2 { "#member" } else { "in" })]
+        for name in names { call.push(name.clone()) }
+        call.push(domain)
+        names = [syntax_node("call", array(call))]
+    } else {
+        if every { fail invalid(line(p), "expected in") }
+        for name in names {
+            if string_field(name, "type") != "var" { fail invalid(line(p), "expected variable") }
+        }
+    }
+    node.push("symbols", array(names))
+    node.finish()
+}
+
+priv fn syntax_statement(mut p: Parser, depth: u64, index: u64) -> std.json.Value fails { Error } {
+    if depth > 48 { fail .Limit }
+    let stmt = std.json.object()
+    stmt.push("index", std.json.Value.from_u64(index))
+    if keyword(mut p, "not") { stmt.push("negated", boolean(true)) }
+    if keyword(mut p, "some") { stmt.push("terms", syntax_quantifier(mut p, depth, false)?) }
+    else if keyword(mut p, "every") { stmt.push("terms", syntax_quantifier(mut p, depth, true)?) }
+    else {
+        let left = expression(mut p, depth)?
+        if take(mut p, ",") { left = pair_membership(mut p, left, depth)? }
+        let op = peek(p)
+        if take(mut p, "=") || take(mut p, ":=") {
+            left = .Apply(op, [left, expression(mut p, depth)?])
+        }
+        let term = syntax_value(left, depth)?
+        if string_field(term, "type") == "call" { stmt.push("terms", term.get("value") ?? fail .Format) }
+        else { stmt.push("terms", term) }
+    }
+    let changes: Vec<std.json.Value> = []
+    while keyword(mut p, "with") {
+        let change = std.json.object()
+        change.push("target", syntax_term(mut p, depth)?)
+        expect(mut p, "as")?
+        change.push("value", syntax_expr(mut p, depth)?)
+        changes.push(change.finish())
+    }
+    if !changes.is_empty() { stmt.push("with", array(changes)) }
+    stmt.finish()
+}
+
+priv fn syntax_body(mut p: Parser, end: str, depth: u64) -> std.json.Value fails { Error } {
+    let statements: Vec<std.json.Value> = []
+    loop {
+        statements.push(syntax_statement(mut p, depth, statements.len())?)
+        if take(mut p, end) { break }
+        if peek(p).is_empty() { fail invalid(p.tokens[p.pos - 1].line, "unexpected eof token: expected \\n or ; or $end") }
+        separator(mut p)?
+    }
+    array(statements)
+}

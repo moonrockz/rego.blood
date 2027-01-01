@@ -1,0 +1,193 @@
+namespace rego
+
+// Preserve source terms before name resolution, arity checks or lowering.
+// The compiler's infix parser carries syntax nodes as literal leaves.
+priv fn syntax_node(kind: str, move value: std.json.Value) -> std.json.Value {
+    let node = std.json.object()
+    node.push("type", string(kind))
+    node.push("value", value)
+    node.finish()
+}
+
+priv fn syntax_var(name: str) -> std.json.Value { syntax_node("var", string(name)) }
+priv fn syntax_string(name: str) -> std.json.Value { syntax_node("string", string(name)) }
+priv fn syntax_true() -> std.json.Value { syntax_node("boolean", boolean(true)) }
+
+priv fn syntax_operator(op: str) -> std.json.Value {
+    let name = match op {
+        "+" => "plus", "-" => "minus", "*" => "mul", "/" => "div", "%" => "rem",
+        "&" => "and", "|" => "or", "==" => "equal", "!=" => "neq",
+        "<" => "lt", ">" => "gt", "<=" => "lte", ">=" => "gte",
+        "=" => "eq", ":=" => "assign",
+        "in" | "#member" => "internal",
+        _ => op.clone(),
+    }
+    let path: Vec<std.json.Value> = [syntax_var(name)]
+    if op == "in" { path.push(syntax_string("member_2")) }
+    if op == "#member" { path.push(syntax_string("member_3")) }
+    syntax_node("ref", array(path))
+}
+
+priv fn syntax_value(expr: Expr, depth: u64) -> std.json.Value fails { Error } {
+    if depth > 48 { fail .Limit }
+    match expr {
+        .Literal(value) => value.clone(),
+        .Apply(op, args) => {
+            let call: Vec<std.json.Value> = [syntax_operator(op)]
+            for arg in args { call.push(syntax_value(arg, depth + 1)?) }
+            syntax_node("call", array(call))
+        },
+        _ => fail .Format,
+    }
+}
+
+priv fn syntax_expr(mut p: Parser, depth: u64) -> std.json.Value fails { Error } {
+    syntax_value(expression(mut p, depth)?, depth)?
+}
+
+priv fn syntax_literal(mut p: Parser, depth: u64) -> std.json.Value fails { Error } {
+    let .Literal(value) = atom(mut p, depth)? else { fail invalid(line(p), "expected literal") }
+    if value is .Null { return syntax_node("null", std.json.object().finish()) }
+    syntax_node(type_name(value), value.clone())
+}
+
+priv fn syntax_template(mut p: Parser, depth: u64, raw: bool) -> std.json.Value fails { Error } {
+    let parts: Vec<std.json.Value> = []
+    loop {
+        let chunk = syntax_literal(mut p, depth)?
+        if !string_field(chunk, "value").is_empty() { parts.push(chunk) }
+        if take(mut p, "@end") { break }
+        expect(mut p, "{")?
+        parts.push(syntax_statement(mut p, depth + 1, 0)?)
+        expect(mut p, "}")?
+    }
+    let value = std.json.object()
+    value.push("multi_line", boolean(raw))
+    value.push("parts", array(parts))
+    syntax_node("templatestring", value.finish())
+}
+
+priv fn syntax_args(mut p: Parser, depth: u64) -> Vec<std.json.Value> fails { Error } {
+    let args: Vec<std.json.Value> = []
+    while !take(mut p, ")") {
+        args.push(syntax_expr(mut p, depth + 1)?)
+        if take(mut p, ")") { break }
+        expect(mut p, ",")?
+    }
+    args
+}
+
+priv fn syntax_suffix(mut p: Parser, mut path: Vec<std.json.Value>, depth: u64) fails { Error } {
+    while line(p) == p.tokens[p.pos - 1].line {
+        if take(mut p, ".") {
+            if peek(p).is_empty() { fail invalid(p.tokens[p.pos - 1].line, "unexpected eof token: expected identifier") }
+            path.push(syntax_string(field_name(mut p)?))
+        } else if take(mut p, "[") {
+            path.push(syntax_expr(mut p, depth + 1)?)
+            expect(mut p, "]")?
+        } else { break }
+        if path.len() > 48 { fail .Limit }
+    }
+}
+
+priv fn syntax_term(mut p: Parser, depth: u64) -> std.json.Value fails { Error } {
+    if depth > 48 { fail .Limit }
+    let word = peek(p)
+    if word.is_empty() { fail invalid(p.tokens[p.pos - 1].line, "unexpected eof token") }
+    let base = if take(mut p, "(") {
+        let inner = expression(mut p, depth + 1)?
+        if take(mut p, ",") { inner = pair_membership(mut p, inner, depth + 1)? }
+        expect(mut p, ")")?
+        syntax_value(inner, depth + 1)?
+    } else if take(mut p, "[") { syntax_collection(mut p, depth, true)? }
+    else if take(mut p, "{") { syntax_collection(mut p, depth, false)? }
+    else if take(mut p, "@start") || take(mut p, "@raw") { syntax_template(mut p, depth, word == "@raw")? }
+    else if take(mut p, "_") {
+        let name = syntax_var("$$${p.wildcard}")
+        p.wildcard += 1
+        name
+    } else if word == "true" || word == "false" || word == "null" || word == "-" ||
+              word.byte(0) == '"' || std.text.is_ascii_digit(word.byte(0)) ||
+              (word == "." && !p.tokens[p.pos + 1].text.is_empty() && std.text.is_ascii_digit(p.tokens[p.pos + 1].text.byte(0))) {
+        syntax_literal(mut p, depth)?
+    } else if word == "contains" && p.tokens[p.pos + 1].text == "(" {
+        p.pos += 1
+        syntax_var(word)
+    } else { syntax_var(identifier(mut p)?) }
+    let path: Vec<std.json.Value> = [base]
+    syntax_suffix(mut p, mut path, depth)?
+    if line(p) == p.tokens[p.pos - 1].line && take(mut p, "(") {
+        let args = syntax_args(mut p, depth)?
+        if word == "set" && path.len() == 1 && args.is_empty() { return syntax_node("set", array([])) }
+        let terms: Vec<std.json.Value> = [syntax_node("ref", array(path))]
+        for arg in args { terms.push(arg.clone()) }
+        path = [syntax_node("call", array(terms))]
+        syntax_suffix(mut p, mut path, depth)?
+    }
+    if path.len() == 1 && word != "data" && word != "input" { return path[0].clone() }
+    syntax_node("ref", array(path))
+}
+
+// Sets and object pairs appear in Rego term order.
+priv fn syntax_rank(kind: str) -> u64 {
+    match kind {
+        "null" => 0, "boolean" => 1, "number" => 2, "string" => 3, "var" => 4,
+        "ref" => 5, "array" => 6, "object" => 7, "set" => 8,
+        "arraycomprehension" => 9, "objectcomprehension" => 10,
+        "setcomprehension" => 11, "call" => 12, _ => 13,
+    }
+}
+
+priv fn syntax_order(a: std.json.Value, b: std.json.Value) -> Ordering {
+    if a.is_array() && b.is_array() {
+        for i in 0..std.num.min(a.len(), b.len()) {
+            let order = syntax_order(a.at(i) ?? .Null, b.at(i) ?? .Null)
+            if order != .Equal { return order }
+        }
+        return a.len().cmp(b.len())
+    }
+    let left = syntax_rank(string_field(a, "type"))
+    let right = syntax_rank(string_field(b, "type"))
+    if left != right { return left.cmp(right) }
+    if left == 13 { return compare(a, b) }
+    syntax_order(a.get("value") ?? .Null, b.get("value") ?? .Null)
+}
+
+priv fn syntax_collection(mut p: Parser, depth: u64, list: bool) -> std.json.Value fails { Error } {
+    let end = if list { "]" } else { "}" }
+    if take(mut p, end) { return syntax_node(if list { "array" } else { "object" }, array([])) }
+    let first = syntax_value(projection(mut p, depth + 1)?, depth + 1)?
+    let object = !list && take(mut p, ":")
+    let kind = if list { "array" } else if object { "object" } else { "set" }
+    let value = if object { syntax_value(projection(mut p, depth + 1)?, depth + 1)? } else { std.json.Value.Null }
+    if take(mut p, "|") {
+        let result = std.json.object()
+        if object {
+            result.push("key", first)
+            result.push("value", value)
+        } else { result.push("term", first) }
+        result.push("body", syntax_body(mut p, end, depth + 1)?)
+        return syntax_node("${kind}comprehension", result.finish())
+    }
+    let items: Vec<std.json.Value> = [if object { array([first, value]) } else { first }]
+    while !take(mut p, end) {
+        expect(mut p, ",")?
+        if take(mut p, end) { break }
+        let item = syntax_expr(mut p, depth + 1)?
+        if object {
+            expect(mut p, ":")?
+            items.push(array([item, syntax_expr(mut p, depth + 1)?]))
+        } else { items.push(item) }
+    }
+    if !list { items.sort_by { a, b => syntax_order(a, b) } }
+    if kind == "set" {
+        let distinct: Vec<std.json.Value> = []
+        for item in items {
+            if distinct.is_empty() || syntax_order(distinct[distinct.len() - 1], item) != .Equal {
+                distinct.push(item.clone())
+            }
+        }
+        return syntax_node(kind, array(distinct))
+    }
+    syntax_node(kind, array(items))
+}

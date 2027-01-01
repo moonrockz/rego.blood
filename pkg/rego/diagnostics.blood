@@ -29,6 +29,7 @@ priv fn dispatch_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluati
         }
         return .Some(.Null)
     }
+    if op == "rego.parse_module" { return .Some(parse_module_builtin(args, mut state.remaining)?) }
     if op == "rand.intn" { return .Some(random_int(op, args, mut state)?) }
     let strict = state.options.strict_builtin_errors
     if op == "http.send" && strict { check_http_request(args)? }

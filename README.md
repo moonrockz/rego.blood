@@ -222,6 +222,7 @@ unsupported calls still return undefined or a library-specific error.
 | Networks | `net.lookup_ip_addr`, `net.cidr_is_valid`, `net.cidr_contains`, `net.cidr_intersects`, `net.cidr_contains_matches`, `net.cidr_merge` and `net.cidr_expand` for IPv4 and IPv6 |
 | JSON | `json.match_schema`, `json.verify_schema`, `json.filter`, `json.remove`, `json.patch`, `json.is_valid`, `json.marshal`, `json.marshal_with_options`, `json.unmarshal` |
 | YAML | `yaml.is_valid`, `yaml.unmarshal` and `yaml.marshal` |
+| Module inspection | `rego.parse_module(filename, source)` |
 | Annotations | `rego.metadata.rule()` and `rego.metadata.chain()` |
 | GraphQL | `graphql.parse_query`, `graphql.parse_schema`, `graphql.parse`, `graphql.is_valid`, `graphql.schema_is_valid` and `graphql.parse_and_verify` |
 | Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
@@ -282,6 +283,27 @@ and sets. A set member appears as its own key in `walk` paths. Functions
 used as mocks call the original built-ins within their bodies.
 Missing references and most built-in type
 mismatches yield undefined.
+
+Use `rego.parse_module(filename, source)` to inspect a Rego v1 module
+without loading its imports or executing its rules. The filename labels
+comments and diagnostics. Both arguments are strings. For example,
+this policy returns `["shipping", "allow"]`.
+
+```rego
+package demo
+
+tree := rego.parse_module("gate.rego", "package shipping\nallow if input.ready")
+result := [tree["package"].path[1].value, tree.rules[0].head.name]
+```
+
+The tree retains source references, calls, imports, rule bodies and comments.
+A parse error yields undefined by default and a diagnostic in strict mode.
+Parsing alone does not establish that the module will compile. Support is
+partial for future keywords, chained rule bodies and parser diagnostics.
+Source and filename each have a 64 KiB limit. Parsing costs one step per
+token and comment, plus byte charges for strings and repeated filenames.
+The combined token and comment charge is capped at 16,384. The usual
+document depth limit applies to the result.
 
 Place a `# METADATA` block before a package or rule. Inside a rule,
 `rego.metadata.rule()` returns its annotation or an empty object.
@@ -522,8 +544,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,532 of 2,538 cases in OPA 1.23.0, including 2,265 decision cases and
-267 expected errors. The evaluator rejects the other 6 cases. The runner skips none.
+2,534 of 2,538 cases in OPA 1.23.0, including 2,266 decision cases and
+268 expected errors. The evaluator rejects the other 4 cases. The runner skips none.
 
 ## Website
 

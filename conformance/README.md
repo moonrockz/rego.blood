@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 1,337 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 1,367 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -16,12 +16,15 @@ neither OPA nor Python.
   limits, URIs and label sets. The suite also compares mixed-family CIDR
   merging and 28 regex patterns applied to 11 texts each, checking captures,
   splitting and replacement. It checks UUID parsing, glob escaping, virtual
-  documents, nested reference heads, merged package data and 65 invalid operations
+  documents, nested reference heads, merged package data and 75 invalid operations
   in both default and strict modes. The suite compares 1,800 quotients
   in 45 batches, including signed fractions and scaled operands. YAML
   checks cover document streams, ambiguous scalars and round trips.
   Metadata tests check scope ordering across files, functions and nested
-  rule heads.
+  rule heads. Module inspection checks 20 complete syntax trees, including
+  comment locations, imports, generated bodies, references, operators,
+  comprehensions and calls that must remain unevaluated. Ten additional
+  cases compare invalid arguments and syntax in default and strict modes.
   The [GraphQL gateway](../examples/graphql.rego) checks read-only requests,
   including documents with mixed operations. The suite compares complete
   query and schema trees, validation from text and parsed objects, fragment
@@ -73,9 +76,9 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,532 | 2,265 decisions and 267 expected errors matched. |
+| Pass | 2,534 | 2,266 decisions and 268 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 6 | 5 decision cases and 1 error case stopped at an unsupported operation or other rejection. |
+| Rejected | 4 | Two decision cases require X.509 chain verification and two require RSA JWT signing. |
 | Outside the adapter | 0 | CI fails if any case is skipped. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 

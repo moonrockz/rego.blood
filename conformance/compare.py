@@ -919,11 +919,50 @@ nested.item := [rego.metadata.rule() | some x in [1, 2]; x == 2]
         compare(binary, policy, f"data.services.launch.{name}", path, path, modules=(parent, peer))
         count += 1
 
+    # Check the entire parse tree, including ordering, generated terms,
+    # comment locations and unresolved names. Parsing must never run a rule.
+    policy.write_text('package inspector\nresult := rego.parse_module("nested.rego", input)\n')
+    for source in (
+        'package shipping["checks"]',
+        'package p\nimport future.keywords.in\nimport input as ctx\nallow if ctx.admin',
+        'package p\np := true\nimport data.x\nq if x',
+        'package p\nr := [x | some i,x in input; i > 0]\ns := [2 | 1,2 in input]',
+        'package p\nr := {a | b, c}\ns := [x | some y; some i,x in input]',
+        'package p\nf(x) := 1 if true else := 3 if false else := 42',
+        'package team.demo\nimport rego.v1\nimport data.users as users\nallow if { users = true }',
+        '# METADATA\n# title: Gate\npackage p\nallow if input.role == "é" # note',
+        'package p\ndefault allow := false\nallow if { not input.denied; data.roles[input.id] }',
+        'package p\nf(x) = x + 2 * 3 if x > 0 else := 3',
+        'package p\ns contains y if some y in input\na[k] := v if some k, v in data.t',
+        'package p\nr := [input, data, null, set(), {2,1,2}, {"b":1,"a":2}, -1.25]',
+        'package p\nr := [v | some v; v in xs]\ns := {x | x := y[_]}\nt := {x:y | x = y}',
+        'package p\nok if { every x in xs { x }; every k,v in xs { k != v }; some x,y }',
+        'package p\nr if { y := count(input.foo); not b[_] with input as {}; a[_] = _ }',
+        'package p\nr if { x,y in data.p; a == b; contains(a, b); a <= b; 4 % 3 >= 1 }',
+        'package p\nr := [a | b, a & b, unknown(x), data.other.f(1).field]',
+        'package p\nr := $"Hello {input.name}!"\nx := `# not a comment`',
+        'package p\nr := http.send({})\ns := count(1,2,3)\nt := 1 / 0',
+        'package p\nr.x := 1\ns.a.b[k] := v if { input[k] = v }\nt.y if true',
+    ):
+        path.write_text(json.dumps(source))
+        compare(binary, policy, "data.inspector.result", path)
+        count += 1
+
     # Each of these is undefined in default mode. Strict mode must identify
     # the same failure at the same source line in both evaluators.
     sign = "providers.aws.sign_req(input.request, input.config, 0)"
     errors = tuple(('regex.globs_match(input, "a")', value)
                    for value in (1, "é]", "[a", "a**", "[z-a]", "[a-]", "a\\")) + (
+              ('rego.parse_module(input, "package p")', 4),
+              ('rego.parse_module("nested.rego", input)', False),
+              ('rego.parse_module("nested.rego", input)', ''),
+              ('rego.parse_module("nested.rego", input)', 'package foo.'),
+              ('rego.parse_module("nested.rego", input)', 'package'),
+              ('rego.parse_module("nested.rego", input)', 'missing'),
+              ('rego.parse_module("nested.rego", input)', 'package p\npackage q'),
+              ('rego.parse_module("nested.rego", input)', 'package p\nallow if {'),
+              ('rego.parse_module("nested.rego", input)', 'package p\nallow { true }'),
+              ('rego.parse_module("nested.rego", input)', 'package p\nallow if { true'),
               ("yaml.unmarshal(input)", "[1,2,3"),
               ("yaml.unmarshal(input)", "a: 1\n---\n\tb: 2\n"),
               ("yaml.unmarshal(input)", 12),

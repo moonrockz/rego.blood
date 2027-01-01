@@ -1696,6 +1696,8 @@ regometadatachain/test-regometadatachain-1.yaml#2
 regometadatachain/test-regometadatachain-1.yaml#3
 regometadatarule/test-regometadatarule-1.yaml#1
 regometadatarule/test-regometadatarule-1.yaml#2
+regoparsemodule/test-regoparsemodule-0320.yaml#1
+regoparsemodule/test-regoparsemodule-0321.yaml#1
 rendertemplate/rendertemplate.yaml#1
 rendertemplate/rendertemplate.yaml#2
 rendertemplate/rendertemplate.yaml#3

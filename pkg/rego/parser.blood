@@ -24,8 +24,31 @@ priv fn body(mut p: Parser, end: str, depth: u64) -> Vec<Step> fails { Error } {
     steps
 }
 
-// At the top level of a comprehension head, | separates the body.
-// Parentheses introduce a deeper expression where | is a set union.
+// A comma after the pipe can start the next collection element, as in
+// [a | b, c]. Skip nested commas and preserve pair membership and binders.
+priv fn collection_union(p: Parser) -> bool {
+    if peek(p) != "|" { return false }
+    let start = p.pos + 1
+    if p.tokens[start].text == "some" || p.tokens[start].text == "every" { return false }
+    let nesting = 0u64
+    let comma = false
+    for i in start..p.tokens.len() {
+        let text = p.tokens[i].text
+        if nesting == 0 {
+            if text == ";" || text == ":=" || text == "=" || text == "some" || text == "every" { return false }
+            if text == "in" && comma { return false }
+            if text == "," && comma { return true }
+            if text == "," { comma = true }
+        }
+        if text == "[" || text == "{" || text == "(" { nesting += 1 }
+        if text == "]" || text == "}" || text == ")" {
+            if nesting == 0 { break }
+            nesting -= 1
+        }
+    }
+    comma
+}
+
 priv fn projection(mut p: Parser, depth: u64) -> Expr fails { Error } {
     let prior = p.pipe_depth
     p.pipe_depth = depth
@@ -193,6 +216,7 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
 }
 
 priv fn term(mut p: Parser, depth: u64) -> Expr fails { Error } {
+    if p.preserve_syntax { return .Literal(syntax_term(mut p, depth)?) }
     if depth > 48 { fail invalid(line(p), "Expression nesting limit exceeded") }
     let expr = atom(mut p, depth)?
     let external = expr is .Apply(op, _) && op == "data-index"
@@ -233,7 +257,7 @@ priv fn arithmetic(mut p: Parser, depth: u64, product: bool) -> Expr fails { Err
 priv fn set_infix(mut p: Parser, depth: u64, intersection: bool) -> Expr fails { Error } {
     let left = if intersection { arithmetic(mut p, depth, false)? } else { set_infix(mut p, depth, true)? }
     let op = if intersection { "&" } else { "|" }
-    if !intersection && p.pipe_depth == depth && depth != 0 { return left }
+    if !intersection && p.pipe_depth == depth && depth != 0 && !collection_union(p) { return left }
     let level = depth
     while take(mut p, op) {
         level += 1
@@ -420,6 +444,23 @@ priv fn plain_statement(mut p: Parser, depth: u64) -> Step fails { Error } {
     .Check(negated, left)
 }
 
+priv fn object_condition(p: Parser) -> bool {
+    // A top-level colon distinguishes a braced object condition
+    // (including an object comprehension) from a statement body.
+    let nesting = 0u64
+    for i in p.pos..p.tokens.len() {
+        let text = p.tokens[i].text
+        if text == "}" && nesting == 0 { break }
+        if text == ":" && nesting == 0 { return true }
+        if text == "{" || text == "[" || text == "(" { nesting += 1 }
+        if text == "}" || text == "]" || text == ")" {
+            if nesting == 0 { break }
+            nesting -= 1
+        }
+    }
+    false
+}
+
 priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
     let fallback = keyword(mut p, "default")
     let name = path_name(mut p)?
@@ -480,21 +521,7 @@ priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
         let steps: Vec<Step> = []
         if !fallback && keyword(mut p, "if") {
             if take(mut p, "{") {
-                // A top-level colon distinguishes a braced object condition
-                // (including an object comprehension) from a statement body.
-                let nesting = 0u64
-                let object = false
-                for i in p.pos..p.tokens.len() {
-                    let text = p.tokens[i].text
-                    if text == "}" && nesting == 0 { break }
-                    if text == ":" && nesting == 0 { object = true; break }
-                    if text == "{" || text == "[" || text == "(" { nesting += 1 }
-                    if text == "}" || text == "]" || text == ")" {
-                        if nesting == 0 { break }
-                        nesting -= 1
-                    }
-                }
-                if object { steps = [.At(p.tokens[p.pos].line), .Check(false, braced(mut p, 0)?)] }
+                if object_condition(p) { steps = [.At(p.tokens[p.pos].line), .Check(false, braced(mut p, 0)?)] }
                 else { steps = body(mut p, "}", 0)? }
             }
             else { steps.push(.At(p.tokens[p.pos].line)); steps.push(statement(mut p, 0)?) }

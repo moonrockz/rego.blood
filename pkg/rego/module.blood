@@ -1,0 +1,188 @@
+namespace rego
+
+priv struct SourceComment { offset: u64, row: u64, text: str }
+
+priv fn syntax_comment(c: SourceComment, source: str, filename: str) -> std.json.Value {
+    let start = c.offset
+    while start > 0 && source.byte(start - 1) != '\n' { start -= 1 }
+    let location = std.json.object()
+    location.push("file", string(filename))
+    location.push("row", std.json.Value.from_u64(c.row))
+    location.push("col", std.json.Value.from_u64(1 + std.text.char_count(source[start..c.offset])))
+    let comment = std.json.object()
+    comment.push("Location", location.finish())
+    comment.push("Text", string(std.enc.base64_str(std.bytes.of_str(c.text).view_of(), .Standard)))
+    comment.finish()
+}
+
+priv fn syntax_generated() -> std.json.Value {
+    let statement = std.json.object()
+    statement.push("index", std.json.Value.from_u64(0))
+    statement.push("generated", boolean(true))
+    statement.push("terms", syntax_true())
+    array([statement.finish()])
+}
+
+priv struct SyntaxHead {
+    name: str
+    path: Vec<std.json.Value>
+    args: Vec<std.json.Value>
+    fallback: bool
+}
+
+priv fn syntax_rule(mut p: Parser, base: SyntaxHead, depth: u64) -> std.json.Value fails { Error } {
+    if depth > 32 { fail .Limit }
+    let row = p.tokens[p.pos - 1].line
+    let partial = keyword(mut p, "contains")
+    let assign = !partial && take(mut p, ":=")
+    let explicit = partial || assign || take(mut p, "=")
+    let value = if explicit { syntax_expr(mut p, 0)? } else { syntax_true() }
+    let guarded = keyword(mut p, "if")
+    if base.fallback && (!explicit || partial || guarded) { fail invalid(row, "invalid default rule") }
+    if partial && (!base.args.is_empty() || depth > 0) { fail invalid(row, "invalid contains rule") }
+    if !guarded && peek(p) == "{" { fail invalid(row, "`if` keyword is required before rule body") }
+    if !explicit && !guarded { fail invalid(row, "var cannot be used for rule name") }
+
+    let head = std.json.object()
+    let keyed = base.path.len() == 2 && base.args.is_empty() && !partial
+    if base.path.len() == 1 || (keyed && explicit) { head.push("name", string(base.name)) }
+    head.push("ref", array(base.path.clone()))
+    if !base.args.is_empty() { head.push("args", array(base.args.clone())) }
+    if assign { head.push("assign", boolean(true)) }
+    if partial { head.push("key", value) }
+    else {
+        if keyed && ((!guarded && explicit) || string_field(base.path[1], "type") != "string") {
+            head.push("key", base.path[1].clone())
+        }
+        head.push("value", value)
+    }
+    let rule = std.json.object()
+    if base.fallback { rule.push("default", boolean(true)) }
+    rule.push("head", head.finish())
+    let body = if !guarded { syntax_generated() }
+    else if take(mut p, "{") {
+        if peek(p) == "}" || object_condition(p) {
+            p.pos -= 1
+            array([syntax_statement(mut p, 0, 0)?])
+        } else { syntax_body(mut p, "}", 0)? }
+    } else { array([syntax_statement(mut p, 0, 0)?]) }
+    rule.push("body", body)
+    if !partial && !base.fallback && keyword(mut p, "else") {
+        rule.push("else", syntax_rule(mut p, base, depth + 1)?)
+    }
+    rule.finish()
+}
+
+priv fn syntax_import(mut p: Parser) -> std.json.Value fails { Error } {
+    let row = p.tokens[p.pos - 1].line
+    let root = identifier(mut p)?
+    if root != "data" && root != "input" && root != "rego" && root != "future" {
+        fail invalid(row, "unexpected import path")
+    }
+    let parts: Vec<std.json.Value> = [syntax_var(root)]
+    syntax_suffix(mut p, mut parts, 0)?
+    for i in 1..parts.len() {
+        if string_field(parts[i], "type") != "string" { fail invalid(line(p), "invalid import path") }
+    }
+    if root == "rego" {
+        if parts.len() != 2 || (string_field(parts[1], "value") != "v1" && string_field(parts[1], "value") != "v2") {
+            fail invalid(row, "invalid rego import")
+        }
+    }
+    if root == "future" {
+        if parts.len() < 2 || parts.len() > 3 || string_field(parts[1], "value") != "keywords" {
+            fail invalid(row, "invalid future import")
+        }
+        if parts.len() == 3 {
+            match string_field(parts[2], "value") {
+                "in" | "if" | "contains" | "every" | "and" | "or" | "not" => (),
+                _ => fail invalid(row, "unexpected keyword"),
+            }
+        }
+    }
+    if (root == "rego" || root == "future") && peek(p) == "as" { fail invalid(row, "invalid import alias") }
+    let item = std.json.object()
+    item.push("path", syntax_node("ref", array(parts)))
+    if take(mut p, "as") { item.push("alias", string(identifier(mut p)?)) }
+    item.finish()
+}
+
+priv fn syntax_module(mut p: Parser, move comments: Vec<std.json.Value>) -> std.json.Value fails { Error } {
+    if !take(mut p, "package") { fail invalid(line(p), "package expected") }
+    if peek(p).is_empty() { fail invalid(p.tokens[0].line, "unexpected eof token") }
+    let path: Vec<std.json.Value> = [syntax_var("data"), syntax_string(identifier(mut p)?)]
+    syntax_suffix(mut p, mut path, 0)?
+    for i in 2..path.len() {
+        if string_field(path[i], "type") != "string" { fail invalid(line(p), "package path must be ground") }
+    }
+    let package = std.json.object()
+    package.push("path", array(path))
+    let doc = std.json.object()
+    doc.push("package", package.finish())
+    separator(mut p)?
+    let imports: Vec<std.json.Value> = []
+    let rules: Vec<std.json.Value> = []
+    while !peek(p).is_empty() {
+        if keyword(mut p, "import") {
+            imports.push(syntax_import(mut p)?)
+            separator(mut p)?
+            continue
+        }
+        if peek(p) == "package" { fail invalid(line(p), "unexpected package") }
+        let fallback = keyword(mut p, "default")
+        let name = identifier(mut p)?
+        let reference: Vec<std.json.Value> = [syntax_var(name)]
+        syntax_suffix(mut p, mut reference, 0)?
+        let args: Vec<std.json.Value> = []
+        if take(mut p, "(") { args = syntax_args(mut p, 0)? }
+        rules.push(syntax_rule(mut p, SyntaxHead { name, path: reference, args, fallback }, 0)?)
+        separator(mut p)?
+    }
+    if !comments.is_empty() { doc.push("comments", array(comments)) }
+    if !imports.is_empty() { doc.push("imports", array(imports)) }
+    if !rules.is_empty() { doc.push("rules", array(rules)) }
+    doc.finish()
+}
+
+priv fn read_module_tree(filename: str, source: str, mut remaining: u64) -> std.json.Value fails { Error } {
+    if source.len() > 65536 || filename.len() > 65536 { fail .Limit }
+    charge_bytes(source.len() + filename.len(), mut remaining)?
+    let s = Scanner { preserve_syntax: true }
+    scan_code(source, mut s, 0)?
+    if s.tokens.is_empty() { fail bad_call("rego.parse_module", "$filename:0: rego_parse_error: empty module") }
+    // The filename is repeated in every comment location.
+    let cost = s.tokens.len() + s.comments.len() * (1 + filename.len() / 64)
+    if cost > remaining || cost > 16384 { fail .Limit }
+    remaining -= cost
+    s.tokens.push(Token { text: "", line: s.line + 1 })
+    let parser = Parser { tokens: s.tokens, preserve_syntax: true }
+    let comments: Vec<std.json.Value> = []
+    for c in s.comments { comments.push(syntax_comment(c, source, filename)) }
+    let tree = syntax_module(mut parser, comments)?
+    check_document(tree, 0)?
+    tree
+}
+
+priv fn parse_module_builtin(args: Vec<std.json.Value>, mut remaining: u64) -> std.json.Value fails { Error } {
+    let op = "rego.parse_module"
+    require_type(op, args, 0, "string")?
+    // OPA 1.23 reports operand 1 for either string check in topdown/parse.go.
+    if !args[1].is_str() { fail type_error(op, "operand 1 must be string but got ${type_name(args[1])}") }
+    let filename = args[0].as_str() ?? fail .Format
+    let source = args[1].as_str() ?? fail .Format
+    read_module_tree(filename, source, mut remaining) catch {
+        Error.Invalid { line, message } => {
+            let detail = "1 error occurred: $filename:$line: rego_parse_error: $message"
+            if message.starts_with("unexpected eof token") {
+                let lines = source.split("\n")
+                if line > 0 && line <= lines.len() {
+                    let text = std.text.trim_start(lines[line - 1])
+                    let n = std.text.char_count(text.trim())
+                    if n > 0 { detail.push("\n\t$text\n\t${std.text.repeat(" ", n - 1)}^") }
+                }
+            }
+            fail bad_call(op, detail)
+        },
+        error => fail error,
+    }
+}

@@ -1,0 +1,40 @@
+namespace rego
+
+test "module inspection preserves source syntax without running or resolving the inspected rules" {
+    let policy = compile(r#"package inspector
+        result := [m["package"].path[2].value, m.imports[0].alias,
+            m.rules[0].head.assign, m.rules[0].body[0].generated,
+            m.rules[1].body[0].terms[0].value[0].value,
+            m.comments[0].Location.file, base64.decode(m.comments[0].Text)] if {
+            rego.parse_module("ship.rego", input, m)
+        }"#)?
+    let source = string("package team.launch\nimport data.users as people\nr := http.send({}) # test\ns if { x := unknown(people) }")
+    assert (query(policy, "data.inspector.result", source)? ?? .Null).encode() ==
+        r#"["launch","people",true,true,"assign","ship.rego"," test"]"#
+}
+
+test "module parse errors are undefined by default and retain both source locations in strict mode" {
+    let policy = compile("package demo\nresult := rego.parse_module(\"nested.rego\", input)")?
+    let strict = Options { strict_builtin_errors: true }
+    let data = std.json.object().finish()
+    for source in ["", "package p.", "package p\nimport rego.v3", "package p\nimport future.keywords.bad", "package p\nallow { true }", "package p\nr if { true", "package p\ns := ["] {
+        let input = string(source)
+        assert query(policy, "data.demo.result", input)?.is_none()
+        let result = try evaluate_with_options(policy, "data.demo.result", .Some(input), data, strict)
+        let .Err(.Evaluation { code, message, line, .. }) = result else { fail Error.Format }
+        assert line == 2 && code == "eval_builtin_error"
+        assert message.contains("nested.rego:") && message.contains("rego_parse_error:")
+    }
+    assert (try query(policy, "data.demo.result", string(std.text.repeat(" ", 65537)))) is .Err(.Limit)
+    let low = Options { budget: 50 }
+    let large = string("package p\nr := [${std.text.repeat("1,", 60)}2]")
+    assert (try evaluate_with_options(policy, "data.demo.result", .Some(large), data, low)) is .Err(.Limit)
+}
+
+test "a pipe before the next element denotes union while a pair binder begins a comprehension" {
+    let policy = compile(r#"package demo
+        result := [{1} | {2}, [x | some i, x in input; i > 0], [2 | 1,2 in input]]
+    "#)?
+    let input = std.json.Value.parse("[1,2]")?
+    assert (query(policy, "data.demo.result", input)? ?? .Null).encode() == "[[1,2],[2],[2]]"
+}

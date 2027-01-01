@@ -61,8 +61,7 @@ priv fn pair_result(rows: Vec<std.json.Value>, types: Map<u64, Ground>, mut stat
     value
 }
 
-priv fn typed_filter(op: str, term: Ground, selection: std.json.Value, mut state: Evaluation, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
-    let wanted = if selection.is_object() { members(keys(selection)) } else { members(selection) }
+priv fn typed_filter(op: str, term: Ground, wanted: Vec<std.json.Value>, mut state: Evaluation, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
     let rows: Vec<std.json.Value> = []
     let types: Map<u64, Ground> = Map.new()
     for i in 0..term.children.len() {
@@ -90,14 +89,6 @@ priv fn walk_term(term: Ground, mut path: Vec<Ground>, mut rows: Vec<Ground>, mu
     }
 }
 
-priv fn ground_path(term: Ground, path: Vec<std.json.Value>, start: u64, fallback: Option<std.json.Value>, mut state: Evaluation, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
-    let current = term.clone()
-    for i in start..path.len() {
-        current = ground_lookup(current, path[i], false, mut state.remaining)? ?? return fallback.clone()
-    }
-    emit_term(current, mut output)
-}
-
 priv fn apply_values(op: str, values: Vec<std.json.Value>, types: Map<u64, Ground>, mut state: Evaluation, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
     if op == "uuid.rfc4122" { return .Some(random_uuid(values[0], types, mut state)?) }
     if op == "json.patch" {
@@ -110,7 +101,8 @@ priv fn apply_values(op: str, values: Vec<std.json.Value>, types: Map<u64, Groun
         }
         return emit_term(patched, mut output)
     }
-    if op == "#member" && types.lookup(2) is .Some(container) {
+    if op == "#member" && !types.is_empty() {
+        let container = types.get(2) ?? json_ground(values[2], mut state.remaining, 0)?
         let key = types.get(0) ?? json_ground(values[0], mut state.remaining, 0)?
         let value = types.get(1) ?? json_ground(values[1], mut state.remaining, 0)?
         if container.as_set && ground_order(key, value) != .Equal { return .Some(boolean(false)) }
@@ -121,17 +113,35 @@ priv fn apply_values(op: str, values: Vec<std.json.Value>, types: Map<u64, Groun
         if op == "set" || op == "#entry" {
             return emit_term(sequence_term(term_children(values, types, mut state.remaining)?, op == "set"), mut output)
         }
+        if op.starts_with("array.") || op == "object.union_n" {
+            for i in 0..values.len() {
+                if types.lookup(i) is .Some(arg) && arg.as_set {
+                    let expected = if i > 0 && op == "array.slice" { "number" } else { "array" }
+                    if state.options.strict_builtin_errors { fail type_error(op, "operand ${i + 1} must be $expected but got set") }
+                    return .None
+                }
+            }
+        }
+        if values[0].is_object() && (op == "object.remove" || op == "object.filter") && (values[1].is_object() || values[1].is_array()) {
+            let term = types.get(0) ?? json_ground(values[0], mut state.remaining, 0)?
+            let wanted = if values[1].is_object() { members(keys(values[1])) } else { members(values[1]) }
+            if types.lookup(1) is .Some(selector) && !selector.labels.is_empty() { wanted = selector.labels.clone() }
+            return typed_filter(op, term, wanted, mut state, mut output)?
+        }
+        if op == "object.get" && values[0].is_object() {
+            let term = types.get(0) ?? json_ground(values[0], mut state.remaining, 0)?
+            let path: Vec<std.json.Value> = [values[1].clone()]
+            if values[1].is_array() { path = members(values[1]) }
+            output = (try types.get(2)).ok()
+            let selected = select_term(mut state, term, path, 0, op, mut output)?
+            return .Some(selected ?? values[2].clone())
+        }
         if types.lookup(0) is .Some(t) {
             if op == "#walk" {
                 let rows: Vec<Ground> = []
                 let path: Vec<Ground> = []
                 walk_term(t, mut path, mut rows, mut state.remaining)?
                 return emit_term(sequence_term(rows, false), mut output)
-            }
-            if op == "object.get" && t.value.is_object() {
-                let path: Vec<std.json.Value> = [values[1].clone()]
-                if values[1].is_array() { path = members(values[1]) }
-                return ground_path(t, path, 0, .Some(values[2].clone()), mut state, mut output)?
             }
             if op == "index" || op == "data-index" {
                 if t.as_set {
@@ -149,13 +159,8 @@ priv fn apply_values(op: str, values: Vec<std.json.Value>, types: Map<u64, Groun
                 let item = ground_lookup(t, segment, set_key, mut state.remaining)? ?? return .None
                 return emit_term(item, mut output)
             }
-            if op == "keys" && t.as_set { return emit_term(sequence_term(t.children.clone(), false), mut output) }
             if op == "is_set" || op == "is_array" || op == "type_name" || op == "keys" || op == "object.keys" {
-                if (op == "keys" || op == "object.keys") && !t.labels.is_empty() { return .Some(array(t.labels.clone())) }
-                return select_leaf(mut state, t.value.clone(), t.as_set, [], 0, op, 0)?
-            }
-            if t.value.is_object() && (op == "object.remove" || op == "object.filter") && (values[1].is_object() || values[1].is_array()) {
-                return typed_filter(op, t, values[1], mut state, mut output)?
+                return select_term(mut state, t.clone(), [], 0, op, mut output)?
             }
             if op == "strings.replace_n" {
                 for key in t.labels {

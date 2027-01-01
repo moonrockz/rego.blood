@@ -116,7 +116,7 @@ priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, 
                 let indices: Vec<Expr> = []
                 let root = reference_root(args[0], mut indices)
                 if (policy.trees.contains(root) || policy.set_parents.contains(root)) && !state.overrides.contains(root) && !locals.values.contains(root) {
-                    return read_path(policy, mut state, locals, root, indices, op, args, depth + 1)?
+                    return read_path(policy, mut state, locals, root, indices, op, args, depth + 1, mut output)?
                 }
             }
             if expr is .Apply(op, _) && (op == "index" || op == "keys" || op == "object.keys" || op == "object.get") && !state.mocks.contains(op) {
@@ -329,31 +329,39 @@ priv fn read_entries(policy: Policy, mut state: Evaluation, locals: Bindings, op
     let fallback: Option<std.json.Value> = .None
     let path: Vec<std.json.Value> = [key.clone()]
     if op == "object.get" {
-        fallback = evaluate_expr(policy, mut state, locals, args[2], depth + 1)?
+        fallback = evaluate_term(policy, mut state, locals, args[2], depth + 1, mut output)?
         if fallback.is_none() { return .None }
         if key.is_array() { path = members(key) }
     }
-    if path.is_empty() { return .Some(pair_result(rows, types, mut state, mut output)?) }
+    if path.is_empty() {
+        output = .None
+        return .Some(pair_result(rows, types, mut state, mut output)?)
+    }
     for j in 0..rows.len() {
         tick(mut state, depth)?
         let row = rows[j]
         if compare(row.at(0) ?? .Null, path[0]) != .Equal { continue }
-        if types.lookup(j) is .Some(t) { return ground_path(t.children[1], path, 1, fallback, mut state, mut output)? }
+        if types.lookup(j) is .Some(t) {
+            let selected = select_term(mut state, t.children[1].clone(), path, 1, op, mut output)?
+            return if selected.is_some() { selected } else { fallback }
+        }
         let item = row.at(1) ?? fail .Format
         for i in 1..path.len() { item = lookup(item, path[i]) ?? return fallback }
+        output = .None
         return .Some(item)
     }
     fallback
 }
 
-priv fn document(policy: Policy, mut state: Evaluation, name: str, depth: u64, export_keys: bool = false) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+priv fn document(policy: Policy, mut state: Evaluation, name: str, depth: u64) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
     if state.overrides.lookup(name) is .Some(value) { return .Some(value.clone()) }
     let result = cached_result(policy, mut state, name, depth)?
     if policy.keyed.contains(name) && result is .Some(rows) {
-        if policy.trees.contains(name) { return project_tree(mut state, members(rows), [], "index", export_keys, depth)? }
         let term: Option<Ground> = .None
         let types = state.row_types.get(name) ?? Map.new()
-        let value = pair_result(members(rows), types, mut state, mut term)?
+        let value = if policy.trees.contains(name) {
+            project_tree(mut state, members(rows), types, [], "index", depth, mut term)? ?? fail .Format
+        } else { pair_result(members(rows), types, mut state, mut term)? }
         if term is .Some(t) { state.terms.insert(name.clone(), t.clone()) }
         return .Some(value)
     }
@@ -422,9 +430,22 @@ priv fn invoke(policy: Policy, mut state: Evaluation, name: str, args: Vec<std.j
     if answers.values.is_empty() && fallback is .Some(i) {
         solve(policy, mut state, policy.rules[i], 0, Bindings {}, mut answers, depth + 1)?
     }
-    if policy.trees.contains(name) { answers.values.sort_by { a, b => compare(a, b) } }
     if keyed {
-        if !answers.members.is_empty() && !policy.trees.contains(name) { state.row_types.insert(name.clone(), answers.members.clone()) }
+        if policy.trees.contains(name) {
+            // Keep each row's metadata attached while grouping equal prefixes.
+            let order: Vec<u64> = []
+            for i in 0..answers.values.len() { order.push(i) }
+            order.sort_by { a, b => compare(answers.values[a], answers.values[b]) }
+            let sorted: Vec<std.json.Value> = []
+            let sorted_types: Map<u64, Ground> = Map.new()
+            for i in order {
+                if answers.members.lookup(i) is .Some(row) { sorted_types.insert(sorted.len(), row.clone()) }
+                sorted.push(answers.values[i].clone())
+            }
+            answers.values = sorted
+            answers.members = sorted_types
+        }
+        if !answers.members.is_empty() { state.row_types.insert(name.clone(), answers.members.clone()) }
         return .Some(array(answers.values))
     }
     if !answers.partial {
@@ -447,7 +468,7 @@ priv fn package_document(policy: Policy, mut state: Evaluation) -> std.json.Valu
     let seen: Set<str> = Set.new()
     for rule in policy.rules {
         if !rule.params.is_empty() || rule.name.contains(".") || !seen.insert(rule.name.clone()) { continue }
-        if document(policy, mut state, rule.name, 1, true)? is .Some(value) {
+        if document(policy, mut state, rule.name, 1)? is .Some(value) {
             fields.push(if rule.name.starts_with("@") { rule.name[1..].clone() } else { rule.name.clone() })
             values.push(value.clone())
         }
@@ -513,7 +534,7 @@ priv fn run_query(policy: Policy, query: str, input: Option<std.json.Value>, dat
     let parent = ""
     let as_set = false
     for rule in policy.rules {
-        if rule.name == target { return document(policy, mut state, target, 0, true)? }
+        if rule.name == target { return document(policy, mut state, target, 0)? }
         if rule.params.is_empty() && rule.name.len() > parent.len() && target.starts_with("${rule.name}.") {
             if rule.head is .Apply(op, _) && op == "#entry" { continue }
             parent = rule.name.clone()
@@ -527,18 +548,30 @@ priv fn run_query(policy: Policy, query: str, input: Option<std.json.Value>, dat
     let fields = target[parent.len() + 1..].clone().split(".")
     if fields.contains("") { fail .UnknownRule(target.clone()) }
     let first = 0u64
+    let selected: Option<Ground> = .None
     let current = if policy.keyed.contains(parent) {
         let rows = cached_result(policy, mut state, parent, 0)? ?? return .None
         if policy.trees.contains(parent) {
             let path: Vec<std.json.Value> = []
             for field in fields { path.push(string(field)) }
-            return project_tree(mut state, members(rows), path, "index", true, 1)?
+            let types = state.row_types.get(parent) ?? Map.new()
+            let ignored: Option<Ground> = .None
+            return project_tree(mut state, members(rows), types, path, "index", 1, mut ignored)?
         }
         first = 1
         let types = state.row_types.get(parent) ?? Map.new()
+        read_entries(policy, mut state, Bindings {}, "index", members(rows), types, [.Name(parent.clone()), .Literal(string(fields[0]))], 1, mut selected)? ?? return .None
+    } else {
+        let value = document(policy, mut state, parent, 0)? ?? return .None
+        selected = (try state.terms.get(parent)).ok()
+        value
+    }
+    if selected is .Some(term) {
+        let path: Vec<std.json.Value> = []
+        for field in fields { path.push(string(field)) }
         let ignored: Option<Ground> = .None
-        read_entries(policy, mut state, Bindings {}, "index", members(rows), types, [.Name(parent.clone()), .Literal(string(fields[0]))], 1, mut ignored)? ?? return .None
-    } else { document(policy, mut state, parent, 0)? ?? return .None }
+        return select_term(mut state, term.clone(), path, first, "index", mut ignored)?
+    }
     for i in first..fields.len() {
         let field = fields[i]
         tick(mut state, 0)?

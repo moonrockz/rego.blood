@@ -1,0 +1,118 @@
+namespace rego
+
+// Rebuild the JSON projection from the selected terms. Matching children by
+// their JSON afterwards cannot distinguish a set from an equal-looking array.
+priv fn typed_array(op: str, args: Vec<std.json.Value>, types: Map<u64, Ground>, mut remaining: u64) -> Option<Ground> fails { Error } {
+    if !args[0].is_array() { return .None }
+    let first = types.get(0) ?? json_ground(args[0], mut remaining, 0)?
+    let items = first.children.clone()
+    match op {
+        "array.concat" => {
+            if !args[1].is_array() { return .None }
+            let second = types.get(1) ?? json_ground(args[1], mut remaining, 0)?
+            for item in second.children { items.push(item.clone()) }
+        },
+        "array.slice" => {
+            let start = whole_i64(args[1]) ?? return .None
+            let end = whole_i64(args[2]) ?? return .None
+            let (lo, hi) = slice_bounds(start, end, items.len())
+            return .Some(sequence_term(items.slice(lo, hi), false))
+        },
+        "array.reverse" => items.reverse(),
+        "array.flatten" => {
+            let result: Vec<Ground> = []
+            for item in items {
+                if item.value.is_array() && !item.as_set {
+                    for child in item.children { result.push(child.clone()) }
+                } else { result.push(item.clone()) }
+            }
+            return .Some(sequence_term(result, false))
+        },
+        "sort" | "min" | "max" => {
+            items.sort_by { a, b => ground_order(a, b) }
+            if op == "min" { return items.get_cloned(0) }
+            if op == "max" { return (try items.pop()).ok() }
+        },
+        _ => return .None,
+    }
+    .Some(sequence_term(items, false))
+}
+
+// Both operands have their children in Rego key order. Merge on the
+// original keys, recursively combining objects and replacing other leaves.
+priv fn merge_terms(left: Ground, right: Ground, mut state: Evaluation, depth: u64) -> Ground fails { Error } {
+    if depth > 64 { fail .Limit }
+    if !left.value.is_object() || !right.value.is_object() { return right.clone() }
+    let rows: Vec<std.json.Value> = []
+    let children: Vec<Ground> = []
+    let labels: Vec<std.json.Value> = []
+    let fields: Vec<str> = []
+    let i = 0u64
+    let j = 0u64
+    while i < left.children.len() || j < right.children.len() {
+        spend(mut state.remaining)?
+        let order = if i == left.children.len() { Ordering.Greater }
+            else if j == right.children.len() { Ordering.Less }
+            else { compare(field_key(left, i), field_key(right, j)) }
+        let key = if order == .Less { field_key(left, i) } else { field_key(right, j) }
+        let child = match order {
+            .Less => left.children[i].clone(),
+            .Greater => right.children[j].clone(),
+            .Equal => merge_terms(left.children[i], right.children[j], mut state, depth + 1)?,
+        }
+        if order != .Greater { i += 1 }
+        if order != .Less { j += 1 }
+        fields.push(key.as_str() ?? key.encode())
+        rows.push(array([key.clone(), child.value.clone()]))
+        labels.push(key)
+        children.push(child)
+    }
+    let value = object_pairs(rows, state.options.detailed_conflicts, true)?
+    Ground { value, labels, fields, children }
+}
+
+priv fn typed_union(op: str, args: Vec<std.json.Value>, types: Map<u64, Ground>, mut state: Evaluation) -> Option<Ground> fails { Error } {
+    if op == "object.union" {
+        if !args[0].is_object() || !args[1].is_object() { return .None }
+        let left = types.get(0) ?? json_ground(args[0], mut state.remaining, 0)?
+        let right = types.get(1) ?? json_ground(args[1], mut state.remaining, 0)?
+        return .Some(merge_terms(left, right, mut state, 0)?)
+    }
+    let groups = types.get(0) ?? return .None
+    if !groups.value.is_array() || groups.children.is_empty() { return .None }
+    for obj in groups.children { if !obj.value.is_object() { return .None } }
+    let result = groups.children[0].clone()
+    for i in 1..groups.children.len() {
+        result = merge_terms(result, groups.children[i], mut state, 0)?
+    }
+    .Some(result)
+}
+
+// Sets are sorted and unique by ground_order, including nested collections.
+priv fn combine_terms(op: str, groups: Vec<Ground>, mut remaining: u64) -> Ground fails { Error } {
+    let result: Vec<Ground> = []
+    let union = op == "union" || op == "|"
+    for n in 0..groups.len() {
+        spend(mut remaining)?
+        let group = groups[n]
+        if n == 0 { result = group.children.clone(); continue }
+        let merged: Vec<Ground> = []
+        let i = 0u64
+        let j = 0u64
+        while i < result.len() || j < group.children.len() {
+            spend(mut remaining)?
+            let order = if i == result.len() { Ordering.Greater }
+                else if j == group.children.len() { Ordering.Less }
+                else { ground_order(result[i], group.children[j]) }
+            match order {
+                .Less => if union || op == "set-minus" { merged.push(result[i].clone()) },
+                .Greater => if union { merged.push(group.children[j].clone()) },
+                .Equal => if op != "set-minus" { merged.push(result[i].clone()) },
+            }
+            if order != .Greater { i += 1 }
+            if order != .Less { j += 1 }
+        }
+        result = merged
+    }
+    sequence_term(result, true)
+}

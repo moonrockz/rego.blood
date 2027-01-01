@@ -1,7 +1,7 @@
 # OPA Rego v1 conformance
 
 The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/workflows/ci.yml)
-runs two checks against the public example CLI. The Blood library itself needs
+runs three checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
 - [compare.py](compare.py) runs 1,440 decisions through both the Blood CLI and
@@ -79,6 +79,15 @@ neither OPA nor Python.
   whitespace trimming. Address comparisons use numeric literals and
   scoped replacements so they never require external DNS.
   The strict checks compare the full error code, source line and message.
+- [typed_values.py](typed_values.py) compares 105 decisions outside the
+  pinned corpus. It checks access for a blocked user and an allowed user
+  after collection transformations, including a dynamic rule tree. The
+  same transformations also run with sets, empty sets, arrays, nested
+  collections and objects with numeric and boolean keys. Probes call
+  `type_name`, compare values and perform lookups inside Rego because the
+  JSON output of both `{1}` and `[1]` is `[1]`. The runner reports each
+  failing case with its policy. [Blood tests](../pkg/rego/typed_collections_tests.blood)
+  independently pin the access decisions and type checks without OPA.
 - [upstream.py](upstream.py) checks the original modules and expected results
   from the [OPA v1.23.0 corpus](https://github.com/open-policy-agent/opa/tree/7c0ba9de299900febb624e46c8255fdf97847b12/v1/test/cases/testdata/v1).
   It verifies a digest of the paths and file contents before testing.
@@ -178,6 +187,7 @@ work=$(mktemp -d)
 blood build eval.main --release -o "$work/eval"
 python3 conformance/test_decisions.py
 python3 conformance/compare.py "$work/eval"
+python3 conformance/typed_values.py "$work/eval"
 
 git clone --depth 1 --filter=blob:none --sparse --branch v1.23.0 \
   https://github.com/open-policy-agent/opa.git "$work/opa"
@@ -191,7 +201,7 @@ python3 -m venv "$work/venv"
 ## Extend coverage
 
 For behavior outside the pinned suite, add a comparison against OPA and a
-focused Blood test. Rebuild the CLI and rerun both suites. A new pass prompts review.
+focused Blood test. Rebuild the CLI and rerun all three suites. A new pass prompts review.
 After checking the report, repeat the last command with `--record` and commit
 the additional IDs with the implementation. Update the coverage counts here
 and in the site reference.

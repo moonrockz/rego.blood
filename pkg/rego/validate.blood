@@ -195,6 +195,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                     "count" | "sum" | "product" | "min" | "max" | "sort" | "is_set" | "type_name" |
                     "is_array" | "is_number" | "is_boolean" | "is_string" | "is_object" | "is_null" |
                     "==" | "!=" | "keys" => true,
+                    "object.get" => i == 2,
                     "#member" => true,
                     "&" | "|" => true,
                     "-" => true,

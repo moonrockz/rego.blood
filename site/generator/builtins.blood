@@ -144,7 +144,7 @@ priv fn topics() -> Vec<Topic> {
                 ("array.concat(a, b)", "Append array b to array a."),
                 ("array.slice(items, start, end)", "Return the slice from start up to, but excluding, end. Bounds clamp to the array."),
                 ("array.reverse(items)", "Return the array in reverse order."),
-                ("array.flatten(items)", "Remove one level of nested arrays."),
+                ("array.flatten(items)", "Remove one level of nested arrays. Each nested set stays a single set element."),
                 ("set()", "Create an empty set. The literal {} creates an empty object."),
                 ("union(sets)", "Combine a literal set of sets. Use a | b for two sets."),
                 ("intersection(sets)", "Keep members common to every set in a literal set of sets. Use a & b for two sets.")
@@ -160,7 +160,7 @@ result := sort(required - {"team"})"#
                 ("object.keys(obj)", "Return the set of keys."),
                 ("object.filter(obj, keys)", "Keep the selected top-level fields."),
                 ("object.remove(obj, keys)", "Drop the selected top-level fields."),
-                ("object.union(a, b)", "Merge recursively. A conflicting leaf in b wins."),
+                ("object.union(a, b)", "Merge recursively by Rego key. A conflicting leaf in b wins and keeps its type, including set membership."),
                 ("object.union_n(objects)", "Merge an array of objects from left to right."),
                 ("object.subset(a, b)", "Test whether a contains b. For arrays, b must occur as a contiguous sequence."),
                 ("walk(doc, [path, value])", "Bind each path and value, including the root at []. A set member is its own path segment. Use a pattern to select just the nodes you need.")

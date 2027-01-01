@@ -21,6 +21,12 @@ priv fn object_get(obj: std.json.Value, key: std.json.Value, fallback: std.json.
     .Some(current)
 }
 
+priv fn slice_bounds(start: i64, end: i64, size: u64) -> (u64, u64) {
+    let lo = std.num.clamp(start, 0, size.to_i64())
+    let hi = std.num.clamp(end, lo, size.to_i64())
+    (lo.to_u64(), hi.to_u64())
+}
+
 priv fn array_op(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> {
     if !args[0].is_array() { return .None }
     let items = members(args[0])
@@ -32,9 +38,8 @@ priv fn array_op(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> {
         "array.slice" => {
             let .Some(start) = whole_i64(args[1]) else { return .None }
             let .Some(end) = whole_i64(args[2]) else { return .None }
-            let lo = std.num.clamp(start, 0, items.len().to_i64())
-            let hi = std.num.clamp(end, lo, items.len().to_i64())
-            return .Some(array(items.slice(lo.to_u64(), hi.to_u64())))
+            let (lo, hi) = slice_bounds(start, end, items.len())
+            return .Some(array(items.slice(lo, hi)))
         },
         "array.flatten" => {
             let result: Vec<std.json.Value> = []
@@ -68,13 +73,14 @@ priv fn type_name(value: std.json.Value) -> str {
 }
 
 priv fn object_pairs(pairs: Vec<std.json.Value>, detailed: bool = false, export_keys: bool = false) -> std.json.Value fails { Error } {
+    let seen: Set<str> = Set.new()
     let names: Vec<str> = []
     let values: Vec<std.json.Value> = []
     for pair in pairs {
         let key = pair.at(0) ?? fail .Format
         if !key.is_str() && !export_keys { fail invalid(0, "Use a direct reference to a non-string key") }
         let field = key.as_str() ?? key.encode()
-        if names.contains(field) {
+        if !seen.insert(field.clone()) {
             if detailed {
                 let message = "object keys must be unique"
                 fail .Evaluation { code: "eval_conflict_error", message, module_index: 0, line: 0 }

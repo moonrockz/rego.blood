@@ -198,7 +198,7 @@ allow if {
     v.p { v => v.text("Numbers support up to 4,096 significant digits and normalized exponents from −32,768 to 32,768. Aligning operands can add up to 4,096 zeros. Regex patterns support up to 4,096 bytes and 32 captures. Named groups, Unicode properties and POSIX classes are unsupported.") }
     v.p { v => v.text("The current subset excludes arbitrary nested sets and general two-way unification. Functions accept JSON values and sets and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
     v.p { v => v.text("GraphQL parsing charges one step per source byte and allows 24 levels of nesting below a root selection, value or type. Validation costs additional steps. Pass query text when using fragments. Introspection beyond __typename, some field merging rules and diagnostic messages remain incomplete.") }
-    v.p { v => v.text("The native CLI matches all 2,538 pinned Rego v1 cases from OPA 1.23.0, including 2,270 decisions and 268 expected errors. Two cases use the native OpenSSL signer. The suite covers a subset of Rego behavior.") }
+    v.p { v => v.text("The native CLI matches all 2,538 pinned Rego v1 cases from OPA 1.23.0, including 2,270 decisions and 268 expected errors. Two cases use the native OpenSSL signer. Another 105 comparisons check typed keys, nested collections and access decisions after merges. These checks cover a subset of Rego behavior.") }
     v.p { v =>
         v.text("Compare your policy with OPA before adoption. See the ")
         v.link("$REPO/tree/main/conformance") { v => v.text("compatibility checks") }

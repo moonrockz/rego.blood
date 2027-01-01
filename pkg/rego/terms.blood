@@ -189,44 +189,44 @@ priv fn sorted_set_term(value: std.json.Value, mut remaining: u64) -> Ground fai
 }
 
 priv fn typed_builtin(op: str, values: Vec<std.json.Value>, types: Map<u64, Ground>, mut state: Evaluation, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
-    if op == "sort" && values[0].is_array() {
-        if types.lookup(0) is .Some(term) {
-            let children = term.children.clone()
-            children.sort_by { a, b => ground_order(a, b) }
-            return emit_term(sequence_term(children, false), mut output)
-        }
-    }
-    if op == "in" {
-        let container = (try types.get(1)).ok()
-        let item = (try types.get(0)).ok()
-        if container is .Some(term) {
-            let key = item ?? json_ground(values[0], mut state.remaining, 0)?
-            for child in term.children {
+    if types.is_empty() { return .None }
+    match op {
+        "array.reverse" | "array.concat" | "array.slice" | "array.flatten" | "sort" | "min" | "max" => {
+            let term = typed_array(op, values, types, mut state.remaining)? ?? return .None
+            return emit_term(term, mut output)
+        },
+        "object.union" | "object.union_n" => {
+            let term = typed_union(op, values, types, mut state)? ?? return .None
+            return emit_term(term, mut output)
+        },
+        "|" | "&" | "set-minus" | "union" | "intersection" => {
+            let groups = if op == "union" || op == "intersection" { (types.get(0) ?? fail .Format).children.clone() }
+                else { term_children(values, types, mut state.remaining)? }
+            return emit_term(combine_terms(op, groups, mut state.remaining)?, mut output)
+        },
+        "in" => {
+            let container = types.get(1) ?? json_ground(values[1], mut state.remaining, 0)?
+            let item = types.get(0) ?? json_ground(values[0], mut state.remaining, 0)?
+            for child in container.children {
                 spend(mut state.remaining)?
-                if ground_order(key, child) == .Equal { return .Some(boolean(true)) }
+                if ground_order(item, child) == .Equal { return .Some(boolean(true)) }
             }
             return .Some(boolean(false))
-        }
-        if item is .Some(t) && t.as_set { return .Some(boolean(false)) }
-    }
-    if op == "object.subset" && values[0].is_object() && values[1].is_object() {
-        let left = (try types.get(0)).ok()
-        let right = (try types.get(1)).ok()
-        if left.is_some() || right.is_some() {
-            let a = left ?? json_ground(values[0], mut state.remaining, 0)?
-            let b = right ?? json_ground(values[1], mut state.remaining, 0)?
-            return .Some(boolean(ground_subset(a, b, mut state.remaining)?))
-        }
+        },
+        "object.subset" | "set-subset" => {
+            if (values[0].is_object() && values[1].is_object()) || (values[0].is_array() && values[1].is_array()) {
+                let a = types.get(0) ?? json_ground(values[0], mut state.remaining, 0)?
+                let b = types.get(1) ?? json_ground(values[1], mut state.remaining, 0)?
+                return .Some(boolean(ground_subset(a, b, mut state.remaining)?))
+            }
+        },
+        _ => (),
     }
     if op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=" ||
         op == "equal" || op == "neq" || op == "lte" || op == "gte" || op == "lt" || op == "gt" {
-        let left = (try types.get(0)).ok()
-        let right = (try types.get(1)).ok()
-        if left.is_some() || right.is_some() {
-            let a = left ?? json_ground(values[0], mut state.remaining, 0)?
-            let b = right ?? json_ground(values[1], mut state.remaining, 0)?
-            return .Some(boolean(compare_result(op, ground_order(a, b))?))
-        }
+        let a = types.get(0) ?? json_ground(values[0], mut state.remaining, 0)?
+        let b = types.get(1) ?? json_ground(values[1], mut state.remaining, 0)?
+        return .Some(boolean(compare_result(op, ground_order(a, b))?))
     }
     .None
 }

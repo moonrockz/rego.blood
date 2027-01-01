@@ -265,8 +265,15 @@ For `{"ops":["Ada","Sue"],"qa":["Ali"]}`, `data.teams.roles.ops.members`
 returns `["Ada","Sue"]`. Query `data.teams.roles.ops.members.Sue` for
 membership by value. Static and dynamic heads can contribute to the same
 document. Unequal values at one path and attempts to extend a complete
-leaf raise conflicts. Direct references preserve typed keys and set
-membership. Aliasing a whole parent can lose the types of its nested fields.
+leaf raise conflicts. Dynamic rule trees retain nested sets and typed
+keys when assigned to locals or passed to collection operations.
+
+`object.union` and `object.union_n` merge by Rego key and preserve the
+type of the winning value. For example, if `blocked := {"bob"}`, then
+`object.union({}, {"users": blocked}).users["bob"]` returns `"bob"`.
+Array concatenation, slicing, reversal and flattening also preserve nested
+sets. Flattening removes one array level and leaves a set as one element.
+JSON export represents sets as arrays.
 
 Free indexes in a rule head enumerate results. For example, `answer := input[_]`
 returns undefined for an empty array and raises a conflict for different answers.
@@ -592,12 +599,15 @@ blood test --engine native
 blood test --release
 blood build eval.main --release -o /tmp/rego-eval
 python3 conformance/compare.py /tmp/rego-eval
+python3 conformance/typed_values.py /tmp/rego-eval
 ```
 
-The last command needs Python 3 and OPA 1.23.0 on PATH. The [comparison
+The comparison commands need Python 3 and OPA 1.23.0 on PATH. The [comparison
 suite](conformance/compare.py) runs the same policies and documents through
 both CLIs. It compares JSON types, ignores set order and distinguishes
-undefined from null. Passing these cases establishes compatibility for the
+undefined from null. The [typed value suite](conformance/typed_values.py)
+checks 105 decisions, including authorization after merges and array
+operations. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The native CLI matches
 all 2,538 pinned cases in OPA 1.23.0, including 2,270 decisions and

@@ -59,3 +59,18 @@ ok if {
     assert seen.get("1.25e-3")? == "constant"
     assert seen.get("<=")? == "operator"
 }
+
+test "playground random calls are repeatable and test delays stay disabled" {
+    let t = web.TestApp.new(app(), ())?
+    assert t.input("policy.rego", "package p\nresult := [uuid.rfc4122(\"id\"), rand.intn(\"slot\", 100)]")
+    assert t.input("path", "data.p.result")
+    assert t.click("run")
+    assert t.state().status == "done"
+    let first = t.state().output.clone()
+    assert t.click("run")
+    assert t.state().output == first
+    assert t.input("policy.rego", "package p\nresult := test.sleep(\"10ms\")")
+    assert t.click("run")
+    assert t.state().status == "error"
+    assert t.state().output.contains("UnmockedBuiltin")
+}

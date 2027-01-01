@@ -170,10 +170,25 @@ test "look up a member by value" {
             definitions(mut v, [
                 ("budget: u64", "Defaults to 100,000 steps. A fresh budget applies to each call."),
                 ("now_ns: Option<i64>", "Defaults to .None. Supply .Some(instant) with Unix nanoseconds for time.now_ns() and JWT time checks throughout this evaluation. An explicit JWT time constraint takes precedence."),
+                ("random_seed: Option<[u8; 16]>", "Supply 16 fresh bytes per evaluation for rand.intn and uuid.rfc4122. A fixed seed replays the same values. Defaults to .None."),
+                ("completed_test_sleeps: Option<u64>", "Leave this at .None outside test runners. Start at .Some(0) to request waits through TestSleep. After each wait, increment the count and replay with identical inputs, time and seed."),
                 ("strict_builtin_errors: bool", "Defaults to false. Enable it to report supported built-in errors, such as dividing by zero, instead of returning undefined."),
                 ("merge_base_data: bool", "Defaults to false. Use compile_modules and set this to true to share package roots with trusted base data. Package reads combine objects recursively and list each key once. Avoid exact path collisions. A package read favors the base value, while a direct rule query reads the rule. The OPA CLI can reject these collisions at compile time."),
                 ("detailed_conflicts: bool", "Defaults to false. Enable it for eval_conflict_error diagnostics instead of Conflict(name).")
             ])
+            snippet(mut v, "host_tests.blood", r##"namespace shipping
+
+test "replay a rollout decision with a fixed seed" {
+    let policy = rego.compile(r#"package rollout
+        result := [rand.intn("slot", 100), uuid.rfc4122("request")]
+    "#)?
+    let options = rego.Options { random_seed: .Some([7u8; 16]) }
+    let data = std.json.object().finish()
+    let path = "data.rollout.result"
+    let first = rego.evaluate_with_options(policy, path, .None, data, options)?
+    let replay = rego.evaluate_with_options(policy, path, .None, data, options)?
+    assert first.is_some() && first == replay
+}"##)
             snippet(mut v, "catalog_tests.blood", r##"namespace shipping
 
 test "read service metadata alongside a policy rule" {
@@ -227,7 +242,7 @@ test "distinguish bad operands from a missing field" {
             v.p { v => v.text("Run from a checkout of rego.blood. Pass the first module, a query path and an input file, followed by optional base data and additional modules. For linked modules without external data, supply a file containing {}.") }
             snippet(mut v, "Shell", r#"blood run eval.main -- examples/gate.rego data.host.gate.allow \
   examples/request.json examples/permissions.json"#)
-            v.p { v => v.text("This prints true. Place --strict-builtin-errors before the policy path for strict diagnostics. The CLI requests detailed conflicts by default. Pass --merge-base-data to share package roots with trusted base data. Pass --input-term to read a Rego literal from the input file. Use --no-input in place of the request file to omit input. Exit 0 covers any successful evaluation, including false and the unquoted word undefined. Exit 1 reports an error on stderr. Exit 2 indicates incorrect usage.") }
+            v.p { v => v.text("This prints true. Place --strict-builtin-errors before the policy path for strict diagnostics. The CLI uses fresh randomness and a single timestamp per query. Pass --test-sleep only for tests. It permits up to 16 waits and 100 ms total requested delay. The CLI requests detailed conflicts by default. Pass --merge-base-data to share package roots with trusted base data. Pass --input-term to read a Rego literal from the input file. Use --no-input in place of the request file to omit input. Exit 0 covers any successful evaluation, including false and the unquoted word undefined. Exit 1 reports an error on stderr. Exit 2 indicates incorrect usage.") }
             v.link("$ROOT/#playground", class: "btn primary") { v => v.text("Try the playground →") }
         }
     }
@@ -251,7 +266,8 @@ priv fn errors(mut v: web.View<()>) {
         ("UnsupportedTemplate(str)", "Use field paths, range, if, with, else or len. Pipelines and named templates are unavailable."),
         ("UnsupportedX509(str)", "Check the key type, signature parameters or extension OID. Private-key parsing supports unencrypted two-prime RSA and Ed25519. Parsing does not establish certificate trust."),
         ("UnsupportedJwt(str)", "Check the token algorithm and key format. Verification supports HMAC, Ed25519, RSA and ECDSA. Signing supports HMAC and Ed25519."),
-        ("UnmockedBuiltin(str)", "Supply Options.now_ns or an explicit JWT time constraint for time checks. Use a scoped with replacement for http.send, time.now_ns or net.lookup_ip_addr."),
+        ("TestSleep(u64)", "A test runner opted into test.sleep. The value is the requested delay in nanoseconds. Enforce a host limit before waiting."),
+        ("UnmockedBuiltin(str)", "Supply Options.random_seed for random draws and Options.now_ns or an explicit JWT time constraint for time checks. Use a scoped with replacement for http.send, time.now_ns or net.lookup_ip_addr."),
         ("UnsupportedTimeZone(str)", "Supply UTC or a name in IANA tzdata 2026f. The host-specific Local zone is unavailable."),
         ("UnsupportedTimeLayout(str)", "Use a named format or a Go reference-time layout with at most nine fractional digits.")
     ])

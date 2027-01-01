@@ -35,6 +35,9 @@ priv fn builtins(mut v: web.View<()>) {
                 if group.id == "jwt" || group.id == "ecdsa" || group.id == "rsa" || group.id == "crypto" || group.id == "aws" {
                     v.p { v => v.text("Experimental. Blood’s cryptography is unaudited. Use test data only. Keep real keys and tokens out of the playground and do not use these functions for production authentication.") }
                 }
+                if group.id == "random" {
+                    v.p { v => v.text("The CLI supplies a fresh seed per query. Embedded hosts supply Options.random_seed or use a with replacement. The playground uses a fixed seed, so rerunning an example gives the same values.") }
+                }
                 if group.id == "private-keys" {
                     v.p { v => v.text("Experimental. These functions return private key material. Use disposable test keys only. Keep real keys out of the playground, policies and logs.") }
                     v.p { v => v.text("Use PEM or base64 PEM for unencrypted two-prime RSA (PKCS #1 or PKCS #8) and Ed25519 (PKCS #8). Each input is limited to 1 MiB and 64 PEM blocks.") }
@@ -465,6 +468,22 @@ result := [count(digest), substring(digest, 0, 8)]"#
             result: r#"[64, "ba7816bf"]"#
         },
         Topic {
+            id: "random", title: "Random values"
+            entries: [
+                ("rand.intn(key, n)", "Return an integer in [0, abs(n)) for a string key and signed 64-bit integer bound. A zero bound returns zero. The sign of the bound does not change the draw."),
+                ("uuid.rfc4122(key)", "Return a version 4 UUID. Reusing the same key in a query gives the same UUID.")
+            ]
+            example: r#"slot := rand.intn("rollout", 100)
+id := uuid.rfc4122("release")
+result := [
+    slot >= 0, slot < 100,
+    slot == rand.intn("rollout", -100),
+    id == uuid.rfc4122("release"),
+    uuid.parse(id).version
+]"#
+            result: "[true, true, true, true, 4]"
+        },
+        Topic {
             id: "identifiers", title: "UUIDs"
             entries: [
                 ("uuid.parse(text)", "Read the variant and version from a canonical, compact, wrapped or URN UUID. Versions 1 and 2 also expose the timestamp, node and clock sequence. Malformed strings yield undefined.")
@@ -524,6 +543,7 @@ result := time.format([stamp, "America/New_York", "RFC3339"])"#
             entries: [
                 ("time.parse_rfc3339_ns(text)", "Parse an RFC 3339 instant as nanoseconds since the Unix epoch."),
                 ("time.parse_duration_ns(text)", "Convert a duration such as 1h30m to nanoseconds."),
+                ("test.sleep(duration)", "OPA test runner helper. Only the CLI with --test-sleep performs a wait. The library and playground leave it disabled by default."),
                 ("time.now_ns()", "Return the Unix timestamp in nanoseconds supplied by Options.now_ns or the example CLI. In the playground, use a with replacement."),
                 ("opa.runtime()", "Return an empty object in this embedded evaluator. Use with to provide a runtime document. The engine never reads environment variables."),
                 ("http.send(request)", "Requires a with replacement. The evaluator makes no HTTP requests. Strict mode checks unmocked requests for unknown or missing fields.")

@@ -93,7 +93,7 @@ priv fn home(mut v: web.View<()>, wasm: str, mark: str) {
         v.mount(playground.app(), src: wasm, boot: .Eager)
         v.el("noscript") { v => v.text("Enable JavaScript for the playground or run the CLI in Quickstart.") }
         v.p(class: "hint") { v =>
-            v.text("Edit the policy or input, then run the query. See the ")
+            v.text("Edit the policy or input, then run the query. Random examples use a fixed seed. See the ")
             v.link("$ROOT/reference/#language") { v => v.text("supported Rego v1 subset") }
             v.text(".")
         }

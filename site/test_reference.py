@@ -96,7 +96,9 @@ def run_examples(pages):
                 body = f'let policy = rego.compile(r##"{source}"##)?\n'
                 if source.startswith("package demo\n"):
                     expected = source.rsplit("\n# ", 1)[1]
-                    body += f'''let value = rego.query(policy, "data.demo.result", .Null)?
+                    body += f'''let options = rego.Options {{ random_seed: .Some([0u8; 16]) }}
+                    let value = rego.evaluate_with_options(policy, "data.demo.result", .Some(.Null),
+                        std.json.object().finish(), options)?
                     let expected = std.json.Value.parse(r##"{expected}"##)?
                     assert value.is_some()
                     assert (value ?? .Null).encode() == expected.encode()'''

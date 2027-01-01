@@ -101,7 +101,9 @@ priv fn evaluate(mut s: State) {
         rego.Error.Invalid { line, message } => { s.output = "Line $line — $message"; return },
         error => { s.output = "$error"; return },
     }
-    let result = rego.query(policy, s.path.trim(), input) catch {
+    let data = std.json.object().finish()
+    let options = rego.Options { random_seed: .Some([0u8; 16]) }
+    let result = rego.evaluate_with_options(policy, s.path.trim(), .Some(input), data, options) catch {
         rego.Error.UnknownRule(_) => { s.output = "Unknown rule. Use data.${policy.package_name}.<rule>."; return },
         error => { s.output = "$error"; return },
     }

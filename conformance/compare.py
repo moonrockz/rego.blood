@@ -333,9 +333,51 @@ def main(binary, root):
         compare(binary, policy, query, path, data, modules=(catalog,), merge=True)
         count += 1
 
+    # Sign locally with fixed example values. Compare the whole request,
+    # including the signature, ignored headers and unmodified payload.
+    policy.write_text("""package signing
+        result := providers.aws.sign_req(input.request, input.config, input.ns)
+    """)
+    config = dict(aws_access_key="EXAMPLE", aws_secret_access_key="example-key",
+                  aws_region="us-east-1", aws_service="s3")
+    for service in ("s3", "glacier", "execute-api"):
+        for ns, url, extra in (
+            (0, "https://example.org", {}),
+            (-1, "https://example.org:8443/a%2Fb?q=b&a=2", {"raw_body": "bytes"}),
+            (1700000000123456789, "https://example.org/space here", {"body": {"x": [1, None], "a": "Å<&>"}}),
+            (1451311705000000000, "https://[2001:db8::1]/moon", {"body": 42, "raw_body": ""}),
+            (123456789, "https://example.org/☾", {"body": False}),
+        ):
+            for unsigned in (False, True):
+                headers = {"Content-Type": "application/json", "User-Agent": "example", "X-Amzn-Trace-Id": "abc"}
+                request = dict(method="POST", url=url, headers=headers, **extra)
+                settings = dict(config, aws_service=service, disable_payload_signing=unsigned,
+                                aws_session_token="example" if unsigned else "")
+                path.write_text(json.dumps(dict(request=request, config=settings, ns=ns)))
+                compare(binary, policy, "data.signing.result", path)
+                count += 1
+
+    policy.write_text("""package collections
+        items := {[1,2], [1,3], {1,2}, {"id":4}}
+        copy contains k if items[k]
+        pairs := sort([n | copy[[1,n]]])
+        ids := [id | copy[{"id":id}]]
+        absent := copy[{1,3}]
+        order := sort([{}, [1], {1}, false])
+        shapes := [count(copy), is_set(copy[{1,2}]), is_array(copy[[1,2]])]
+        subset if object.subset({"k":{1,2,3}}, {"k":{1,3}})
+    """)
+    path.write_text("{}")
+    for rule in ("pairs", "ids", "absent", "order", "shapes", "subset"):
+        compare(binary, policy, f"data.collections.{rule}", path)
+        count += 1
+
     # Each of these is undefined in default mode. Strict mode must identify
     # the same failure at the same source line in both evaluators.
-    errors = (("io.jwt.decode(input)", "bad"), ("io.jwt.decode(input)", "e30.e30"),
+    sign = "providers.aws.sign_req(input.request, input.config, 0)"
+    errors = ((sign, dict(request={}, config=config)),
+              (sign, dict(request={"method": "GET", "url": "https://example.org"}, config={})),
+              ("io.jwt.decode(input)", "bad"), ("io.jwt.decode(input)", "e30.e30"),
               ("io.jwt.decode_verify(input, {})", "e30.e30."),
               ('io.jwt.verify_hs256(input, "demo")', "one.two"),
               ("crypto.sha256(input)", 0), ("count(input)", 12), ("array.reverse(input)", {}),

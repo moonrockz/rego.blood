@@ -100,8 +100,9 @@ priv fn base_at(data: std.json.Value, path: str) -> Option<std.json.Value> {
 priv fn reference_root(expr: Expr, mut indices: Vec<Expr>) -> str {
     match expr {
         .Name(name) | .Qualified(name) => name.clone(),
+        .Grounded(_) => "#literal",
         .Apply(op, args) => {
-            if op != "index" { return "" }
+            if op != "index" && op != "set-index" { return "" }
             let root = reference_root(args[0], mut indices)
             if !root.is_empty() { indices.push(args[1].clone()) }
             root
@@ -128,7 +129,7 @@ priv fn select_leaf(mut state: Evaluation, move item: std.json.Value, as_set: bo
     }
 }
 
-priv fn read_path(policy: Policy, mut state: Evaluation, locals: Map<str, std.json.Value>, root: str, indices: Vec<Expr>, op: str, args: Vec<Expr>, depth: u64) -> Option<std.json.Value> fails { Error } {
+priv fn read_path(policy: Policy, mut state: Evaluation, locals: Bindings, root: str, indices: Vec<Expr>, op: str, args: Vec<Expr>, depth: u64) -> Option<std.json.Value> fails { Error } {
     let path: Vec<std.json.Value> = []
     for index in indices { path.push(evaluate_expr(policy, mut state, locals, index, depth + 1)? ?? return .None) }
     let fallback: Option<std.json.Value> = .None

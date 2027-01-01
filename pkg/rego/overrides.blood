@@ -92,11 +92,11 @@ priv fn put_path(root: std.json.Value, parts: Vec<str>, i: u64, value: std.json.
     .Object { keys: fields.items, values: values.items }
 }
 
-priv fn overridden(policy: Policy, mut state: Evaluation, locals: Map<str, std.json.Value>, args: Vec<Expr>, depth: u64) -> Option<std.json.Value> fails { Error } {
+priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args: Vec<Expr>, depth: u64) -> Option<std.json.Value> fails { Error } {
     // Memoized documents depend on input and data. Use a fresh cache while
     // retaining outer overrides, then charge the parent for all nested work.
     let nested = Evaluation {
-        input: state.input.clone(), data: state.data.clone(), options: state.options,
+        input: state.input.clone(), input_term: state.input_term.clone(), data: state.data.clone(), options: state.options,
         mocks: state.mocks.clone(), overrides: state.overrides.clone(), remaining: 0
     }
     let i = 0u64
@@ -111,7 +111,14 @@ priv fn overridden(policy: Policy, mut state: Evaluation, locals: Map<str, std.j
             nested.mocks.insert(path[10..].clone(), .Constant(value.clone()))
         } else if path.starts_with("@") { nested.overrides.insert(path[1..].clone(), value.clone()) }
         else if path.starts_with("data.") { nested.data = put_path(nested.data, path.split("."), 1, value)? }
-        else { nested.input = .Some(put_path(nested.input ?? .Null, path.split("."), 1, value)?) }
+        else {
+            let parts = path.split(".")
+            let updated = put_path(nested.input ?? .Null, parts, 1, value)?
+            if nested.input_term is .Some(original) {
+                nested.input_term = .Some(update_ground(original, updated, parts, 1, mut state.remaining)?)
+            }
+            nested.input = .Some(updated)
+        }
         i += 2
     }
     nested.remaining = state.remaining
@@ -128,7 +135,7 @@ priv fn mocked(policy: Policy, mut state: Evaluation, op: str, args: Vec<std.jso
     let .Function(other) = mock else { fail .Format }
     if !other.starts_with("call:") { return apply_builtin(other, args, mut state)? }
     let nested = Evaluation {
-        input: state.input.clone(), data: state.data.clone(), options: state.options, overrides: state.overrides.clone(),
+        input: state.input.clone(), input_term: state.input_term.clone(), data: state.data.clone(), options: state.options, overrides: state.overrides.clone(),
         mocks: state.mocks.clone(), remaining: state.remaining
     }
     let _ = nested.mocks.remove(op)

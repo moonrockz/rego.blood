@@ -1,0 +1,76 @@
+namespace rego
+
+test "Rego input terms preserve keys, set membership, type tests and aliases" {
+    let policy = compile(r#"package t
+        tags := input.tags
+        result := [is_set(tags), is_array(input.ids), type_name(input.tags), tags["qa"], tags == {"ops","qa"}, input.ids != tags]
+        missing := input.tags[0]
+        joined := [x | input.tags[x]]
+        nested := input.mixed[{2, 1}][2]
+        distinct := [is_set(input.mixed[{1, 2}]), is_array(input.mixed[[1, 2]]), count(input.mixed)]
+        check if {
+            is_set(input.tags) with input.other as 4
+            every key, user in input.tags { key == user }
+            {"v": {1}} != {"v": [1]}
+            is_set({"v": {1}}.v)
+        }
+    "#)?
+    let source = r#"{"tags":{"qa","ops","ops"},"ids":["ops","qa"],"mixed":{[1,2],{1,2},{2,1}},}"#
+    let data = std.json.Value.parse("{}")?
+    let opts = Options {}
+    assert (evaluate_with_input_term(policy, "data.t.result", source, data, opts)? ?? .Null).encode() == r#"[true,true,"set","qa",true,true]"#
+    assert (evaluate_with_input_term(policy, "data.t.joined", source, data, opts)? ?? .Null).encode() == r#"["ops","qa"]"#
+    assert evaluate_with_input_term(policy, "data.t.missing", source, data, opts)?.is_none()
+    assert (evaluate_with_input_term(policy, "data.t.nested", source, data, opts)? ?? .Null).encode() == "2"
+    assert (evaluate_with_input_term(policy, "data.t.distinct", source, data, opts)? ?? .Null).encode() == "[true,true,2]"
+    assert evaluate_with_input_term(policy, "data.t.check", source, data, opts)?.is_some()
+}
+
+test "input terms are data only and share the evaluation budget" {
+    let policy = compile("package demo\np := input")?
+    let data = std.json.Value.parse("{}")?
+    for rejected in ["input", "data.demo.p", "1 + 2", "[1] 2", "{x | x := 1}", "time.now_ns()", "set(1)",
+                     "http.send({})", "{\"v\": upper(\"a\")}", "[1, count([2])]"] {
+        assert (try evaluate_with_input_term(policy, "data.demo.p", rejected, data, Options {})).is_err()
+    }
+    assert (try evaluate_with_input_term(policy, "data.demo.p", "{1,2,3}", data, Options { budget: 3 })) is .Err(.Limit)
+    assert (evaluate_with_input_term(policy, "data.demo.p", "set()", data, Options {})? ?? .Null).encode() == "[]"
+    assert (evaluate_with_input_term(policy, "data.demo.p", "{[], set()}", data, Options {})? ?? .Null).encode() == "[[],[]]"
+    assert (evaluate_with_input_term(policy, "data.demo.p", "null", data, Options {})?) is .Some(.Null)
+}
+
+test "composite keys join free variables and distinguish a set from an array" {
+    let policy = compile(r#"package example
+        source := {[1, 2], [4, 4], {2, 1}, {"id": 7}, [9, 0, 3], {"id":4,"extra":5}}
+        copy contains key if source[key]
+        equal_pairs := [n | copy[[n,n]]]
+        ids := [id | copy[{"id":id}]]
+        selected := [v | copy[[1,v]]]
+        missing := copy[{4,4}]
+        present := copy[{2,1}]
+        only_arrays := {[1,2]}
+        wrong := only_arrays[{1,2}]
+    "#)?
+    assert (query(policy, "data.example.equal_pairs", .Null)? ?? .Null).encode() == "[4]"
+    assert (query(policy, "data.example.ids", .Null)? ?? .Null).encode() == "[7]"
+    assert (query(policy, "data.example.selected", .Null)? ?? .Null).encode() == "[2]"
+    assert query(policy, "data.example.missing", .Null)?.is_none()
+    assert query(policy, "data.example.wrong", .Null)?.is_none()
+    assert (query(policy, "data.example.present", .Null)? ?? .Null).encode() == "[1,2]"
+}
+
+test "nested sets retain ordering and membership through partial documents" {
+    let policy = compile(r#"package demo
+        values contains {2, 1}
+        values contains [1, 2]
+        values contains {1, 2}
+        sorted := sort([{1}, {"a": 1}, [1]])
+        result := [count(values), is_set(values[{1, 2}]), is_array(values[[1, 2]]), {1,2} in values]
+        yes if object.subset({"ids":{1,2,3}}, {"ids":{3,1}})
+        no if object.subset({"ids":[1,2,3]}, {"ids":[3,1]})
+    "#)?
+    assert (query(policy, "data.demo.sorted", .Null)? ?? .Null).encode() == r#"[[1],{"a":1},[1]]"#
+    assert (query(policy, "data.demo.result", .Null)? ?? .Null).encode() == "[2,true,true,true]"
+    assert query(policy, "data.demo.yes", .Null)?.is_some()
+    assert query(policy, "data.demo.no", .Null)?.is_none()
+}

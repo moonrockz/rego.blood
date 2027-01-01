@@ -49,6 +49,7 @@ priv fn set_expr(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> bool {
     match expr {
         .Name(name) => scope.sets.contains(name) || (!scope.locals.contains(name) && (kinds.get(name) ?? false)),
         .Qualified(name) => kinds.get(name) ?? false,
+        .Grounded(term) => term.as_set,
         .Apply(op, args) => set_operation(op) || (op == "-" && set_expr(args[0], scope, kinds)),
         .Query(op, _, _, _) => set_operation(op),
         _ => false,
@@ -65,8 +66,9 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
         }
         fail invalid(scope.line, "Expected a JSON value, got a set")
     }
+    if nested_literal(expr)? is .Some(term) { return .Grounded(term.clone()) }
     match expr {
-        .Literal(_) => (),
+        .Literal(_) | .Grounded(_) => (),
         .Name(name) | .Qualified(name) => {
             if scope.fallback { fail invalid(scope.line, "Expected a constant default") }
             if expr is .Name(_) && (name == "input" || name == "data" || scope.locals.contains(name)) { return expr.clone() }
@@ -161,6 +163,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             let compiled: Vec<Expr> = []
             let method = op.clone()
             let is_set = !args.is_empty() && set_expr(args[0], scope, kinds)
+            if op == "in" && is_set { method = "#in-set-key" }
             if op == "#member" && set_expr(args[2], scope, kinds) { method = "#set-member" }
             if op == "&" || op == "|" {
                 if !is_set || !set_expr(args[1], scope, kinds) { fail invalid(scope.line, "Expected two sets") }
@@ -193,9 +196,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 let right_set = set_expr(args[1], scope, kinds)
                 if is_set && right_set { method = "sets$relation" }
                 else if is_set || right_set {
-                    if relation == "==" || relation == "!=" { method = "mixed$relation" }
-                    else if is_set == relation.starts_with(">") { method = "set-greater" }
-                    else { method = "set-less" }
+                    method = if is_set { "#left$relation" } else { "#right$relation" }
                 }
             }
             for i in 0..args.len() {
@@ -207,15 +208,18 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                     "#member" => i == 2,
                     "&" | "|" => true,
                     "-" => true,
-                    "index" => i == 0 || !is_set,
-                    "graph.reachable" | "graph.reachable_paths" | "json.filter" | "json.remove" | "concat" | "object.filter" | "object.remove" | "in" | "#entry" => i == 1,
+                    "index" | "in" => true,
+                    "graph.reachable" | "graph.reachable_paths" | "json.filter" | "json.remove" | "concat" | "object.filter" | "object.remove" | "#entry" => i == 1,
                     _ => false,
                 }
                 let usage = if logical { Context.Predicate } else if allow_set || !relation.is_empty() { Context.Collection } else { Context.Value }
                 if i == 0 && (op == "graph.reachable" || op == "graph.reachable_paths" || op == "json.marshal" || op == "json.marshal_with_options") { usage = .Json }
+                if op == "providers.aws.sign_req" { usage = .Json }
                 if op == "io.jwt.encode_sign" { usage = .Json }
                 let arg = resolve(args[i], mut scope, kinds, usage)?
-                if op == "#interpolate" && set_expr(args[i], scope, kinds) {
+                if op == "index" && i == 1 && set_expr(args[i], scope, kinds) {
+                    compiled.push(.Apply("#set-key", [arg]))
+                } else if op == "#interpolate" && set_expr(args[i], scope, kinds) {
                     compiled.push(.Apply("#format-set", [arg]))
                 } else { compiled.push(arg) }
             }
@@ -238,6 +242,16 @@ priv fn fresh(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> Option<str> {
     .None
 }
 
+priv fn pattern_variables(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> bool {
+    match expr {
+        .Object(_, items) | .Array(items) => {
+            for item in items { if pattern_variables(item, scope, kinds) { return true } }
+            false
+        },
+        _ => fresh(expr, scope, kinds).is_some(),
+    }
+}
+
 /// An unbound index enumerates keys before its containing expression runs.
 /// Each anonymous index has a separate, unspellable name assigned by the parser.
 priv fn scans(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, mut body: Vec<Step>) fails { Error } {
@@ -250,6 +264,17 @@ priv fn scans(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, mut body: Vec
                 let _ = scope.locals.insert(key.clone())
                 let _ = scope.bound.insert(key.clone())
                 body.push(.Each(key.clone(), domain))
+            } else if (op == "index" || op == "data-index") && pattern_variables(args[1], scope, kinds) {
+                // Match a composite key against each candidate. A final
+                // equality rejects extra fields, wrong shapes and constants.
+                let name = "#candidate${body.len()}"
+                let domain = resolve(.Apply("keys", [args[0].clone()]), mut scope, kinds, .Value)?
+                body.push(.Each(name.clone(), domain))
+                let _ = scope.locals.insert(name.clone())
+                let key = Expr.Name(name)
+                destructure(args[1], key, mut scope, kinds, mut body)?
+                let equal = Expr.Apply("==", [key, args[1].clone()])
+                body.push(.Check(false, resolve(equal, mut scope, kinds, .Predicate)?))
             }
         },
         .Object(_, args) | .Array(args) => {
@@ -497,7 +522,8 @@ priv fn validate(mut policy: Policy) fails { Error } {
             for step in rule.body.clone() { if !(step is .At(_)) { evaluated += 1 } }
             if evaluated > 128 { fail .Limit }
         }
-        rule.head = resolve(rule.head, mut scope, kinds, if rule.partial { .Value } else { .Collection })?
+        rule.head = resolve(rule.head, mut scope, kinds, .Collection)?
+        rule.set_member = rule.partial && set_expr(rule.head, scope, kinds)
         if !rule.partial && set_expr(rule.head, scope, kinds) != rule.set_result {
             fail invalid(rule.line, "Mixed set and value results")
         }

@@ -98,3 +98,7 @@ priv fn check_document(value: std.json.Value, depth: u64) fails { Error } {
         _ => (),
     }
 }
+
+priv fn string_field(doc: std.json.Value, name: str) -> str {
+    (doc.get(name) ?? .Null).as_str() ?? ""
+}

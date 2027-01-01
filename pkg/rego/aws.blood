@@ -1,0 +1,154 @@
+namespace rego
+
+// OPA's providers.aws.sign_req operates on a request value. It does not
+// dispatch the request, read host credentials or consult a wall clock.
+priv fn aws_parameters(op: str, obj: std.json.Value, required: Vec<str>, label: str) fails { Error } {
+    let missing: Vec<str> = []
+    let invalid: Vec<str> = []
+    for key in required {
+        if obj.get_view(key).is_none() { missing.push(string(key).encode()) }
+        else if !(obj.get(key) ?? .Null).is_str() { invalid.push(string(key).encode()) }
+    }
+    let operand = if label == "request" { 1u64 } else { 2u64 }
+    if !missing.is_empty() {
+        let fields = std.text.join(missing, ", ")
+        fail type_error(op, "operand $operand missing required $label parameters(s): {$fields}")
+    }
+    if !invalid.is_empty() {
+        let fields = std.text.join(invalid, ", ")
+        fail type_error(op, "operand $operand invalid values for required $label parameters(s): {$fields}")
+    }
+}
+
+priv fn aws_request_key(key: str) -> bool {
+    match key {
+        "method" | "url" | "body" | "raw_body" | "headers" | "enable_redirect" | "force_json_decode" |
+        "force_yaml_decode" | "tls_use_system_certs" | "tls_ca_cert" | "tls_ca_cert_file" | "tls_ca_cert_env_variable" |
+        "tls_client_cert" | "tls_client_cert_file" | "tls_client_cert_env_variable" | "tls_client_key" | "tls_client_key_file" |
+        "tls_client_key_env_variable" | "tls_insecure_skip_verify" | "tls_server_name" | "timeout" | "cache" | "force_cache" |
+        "force_cache_duration_seconds" | "raise_error" | "caching_mode" | "max_retry_attempts" | "cache_ignored_headers" => true,
+        _ => false,
+    }
+}
+
+priv fn aws_hash(text: str, mut remaining: u64) -> str fails { Error } {
+    crypto_cost(text.len(), mut remaining)?
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text).view_of()))
+}
+
+// Each derivation step consumes the previous binary MAC.
+priv fn aws_signature(config: std.json.Value, date: str, message: str, mut remaining: u64) -> str fails { Error } {
+    let secret = string_field(config, "aws_secret_access_key")
+    let aws_region = string_field(config, "aws_region")
+    let service = string_field(config, "aws_service")
+    crypto_cost(secret.len() + aws_region.len() + service.len() + message.len() + 640, mut remaining)?
+    let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4$secret").view_of(), std.bytes.of_str(date).view_of())
+    for part in [aws_region.clone(), service.clone(), "aws4_request", message.clone()] {
+        key = std.crypto.hmac_sha256(key, std.bytes.of_str(part).view_of())
+    }
+    std.enc.hex_str(key)
+}
+
+priv fn aws_payload(request: std.json.Value, mut remaining: u64) -> str fails { Error } {
+    if request.get_view("raw_body").is_some() { return string_field(request, "raw_body") }
+    let body = request.get("body") ?? return ""
+    let text = ""
+    write_json(mut text, body, JsonStyle {}, 0, mut remaining)?
+    if text.len() > 1048576 { fail .Limit }
+    text
+}
+
+// Match Go URL.EscapedPath. A valid alternate spelling such as %2F
+// stays escaped. Spaces and non-ASCII path bytes require escaping.
+priv fn aws_path(uri: std.json.Value) -> str {
+    let raw = string_field(uri, "raw_path")
+    let path = string_field(uri, "path")
+    if raw != path {
+        let valid = for c in raw.chars() {
+            let ch = std.text.from_scalar(c)
+            if !std.text.is_ascii_alnum(ch.byte(0)) && !"-._~!$&'()*+,/:;=@%[]".contains(ch) { break false }
+        } else { true }
+        if valid { return raw }
+    }
+    uri_path(path)
+}
+
+priv fn aws_sign(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> std.json.Value fails { Error } {
+    require_type(op, args, 0, "object")?
+    require_type(op, args, 1, "object")?
+    let request = args[0]
+    let config = args[1]
+    aws_parameters(op, config, ["aws_access_key", "aws_region", "aws_secret_access_key", "aws_service"], "AWS config")?
+    require_type(op, args, 2, "number")?
+    let ns = args[2].as_i64() ?? fail type_error(op, "operand 3 could not convert time_ns value into a unix timestamp")
+    let invalid: Vec<str> = []
+    for key in sorted_keys(request) {
+        spend(mut remaining)?
+        if !aws_request_key(key) { invalid.push(string(key).encode()) }
+    }
+    if !invalid.is_empty() {
+        let fields = std.text.join(invalid, ", ")
+        fail type_error(op, "operand 1 invalid request parameters(s): {$fields}")
+    }
+    aws_parameters(op, request, ["method", "url"], "request")?
+    let headers = request.get("headers") ?? object_pairs([])?
+    if !headers.is_object() { fail type_error(op, "operand 0 must be object but got ${type_name(headers)}") }
+    let url = string_field(request, "url")
+    crypto_cost(url.len(), mut remaining)?
+    let reason = "invalid URI"
+    let uri = parse_uri(url, mut reason) ?? fail bad_call(op, "parse ${string(url).encode()}: $reason")
+    let disable = config.get("disable_payload_signing") ?? boolean(false)
+    let unsigned = disable.as_bool() ?? fail type_error(op, "operand 2 invalid value for 'disable_payload_signing' in AWS config")
+    let hash = if unsigned { "UNSIGNED-PAYLOAD" } else { aws_hash(aws_payload(request, mut remaining)?, mut remaining)? }
+    let iso = std.time.format_datetime_utc(std.time.utc(std.time.Timestamp { ns }))
+    let date = iso[0..10].clone().replace("-", "")
+    let timestamp = "${date}T${iso[11..19].clone().replace(":", "")}Z"
+    let aws_region = string_field(config, "aws_region")
+    let service = string_field(config, "aws_service")
+    let token = string_field(config, "aws_session_token")
+    let host = string_field(uri, "hostname")
+    if host.contains(":") { host = "[$host]" }
+    let port = string_field(uri, "port")
+    if !port.is_empty() { host.push(":$port") }
+    let generated: Map<str, str> = Map.new()
+    generated.insert("host", host)
+    generated.insert("x-amz-date", timestamp.clone())
+    if service == "s3" || service == "glacier" { generated.insert("x-amz-content-sha256", hash.clone()) }
+    if !token.is_empty() { generated.insert("x-amz-security-token", token) }
+
+    // Supplied headers take precedence in the canonical request. OPA
+    // restores the generated values when assembling the returned headers.
+    let signed = generated.clone()
+    let output: Map<str, str> = Map.new()
+    for key in sorted_keys(headers) {
+        spend(mut remaining)?
+        let lower = std.text.lower(key)
+        let value = string_field(headers, key)
+        if lower != "authorization" && lower != "user-agent" && lower != "x-amzn-trace-id" {
+            signed.insert(lower, value.clone())
+        }
+        output.insert(key.clone(), value)
+    }
+    let names: Vec<str> = []
+    for key in signed.keys_view() { names.push(key.clone()) }
+    names.sort()
+    let list = std.text.join(names, ";")
+    let method = string_field(request, "method")
+    let query = string_field(uri, "raw_query")
+    let canonical = "$method\n${aws_path(uri)}\n$query\n"
+    for key in names {
+        let value = signed.get(key) ?? fail .Format
+        canonical.push("$key:$value\n")
+    }
+    canonical.push("\n$list\n$hash")
+    let scope = "$date/$aws_region/$service/aws4_request"
+    let digest = aws_hash(canonical, mut remaining)?
+    let message = "AWS4-HMAC-SHA256\n$timestamp\n$scope\n$digest"
+    let access = string_field(config, "aws_access_key")
+    let signature = aws_signature(config, date, message, mut remaining)?
+    output.insert("Authorization", "AWS4-HMAC-SHA256 Credential=$access/$scope,SignedHeaders=$list,Signature=$signature")
+    for key in generated.keys_view() { output.insert(key.clone(), generated.get(key) ?? fail .Format) }
+    let pairs: Vec<std.json.Value> = []
+    for key in output.keys_view() { pairs.push(array([string(key), string(output.get(key) ?? fail .Format)])) }
+    put_path(request, ["headers"], 0, object_pairs(pairs)?)?
+}

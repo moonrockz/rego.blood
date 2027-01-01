@@ -1,0 +1,332 @@
+namespace rego
+
+// Keep the Rego type of each literal collection alongside its JSON export.
+// A set and an array may have identical JSON encodings and distinct keys.
+priv struct Ground {
+    value: std.json.Value
+    as_set: bool = false
+    children: Vec<Ground> = []
+    fields: Vec<str> = []
+}
+
+priv fn ground_order(a: Ground, b: Ground) -> Ordering {
+    if a.as_set != b.as_set { return if a.as_set { .Greater } else { .Less } }
+    if rank(a.value) != rank(b.value) || (!a.value.is_object() && !a.value.is_array()) {
+        return compare(a.value, b.value)
+    }
+    for i in 0..std.num.min(a.children.len(), b.children.len()) {
+        if a.value.is_object() && a.fields[i] != b.fields[i] { return std.text.cmp(a.fields[i], b.fields[i]) }
+        let order = ground_order(a.children[i], b.children[i])
+        if order != .Equal { return order }
+    }
+    a.children.len().cmp(b.children.len())
+}
+
+// Accept data only. No evaluation of calls, references, comprehensions,
+// interpolation, or operators is permitted while loading an input term.
+priv fn ground_term(expr: Expr, mut remaining: u64, depth: u64) -> Ground fails { Error } {
+    spend(mut remaining)?
+    if depth > 48 { fail .Limit }
+    let error = invalid(1, "Expected a literal Rego term")
+    match expr {
+        .Literal(value) => Ground { value: value.clone() },
+        .Object(names, args) => {
+            let fields = names.clone()
+            fields.sort()
+            let children: Vec<Ground> = []
+            let values: Vec<std.json.Value> = []
+            let positions: Map<str, u64> = Map.new()
+            for i in 0..names.len() { positions.insert(names[i].clone(), i) }
+            for key in fields {
+                let child = ground_term(args[positions.get(key) ?? fail .Format], mut remaining, depth + 1)?
+                values.push(child.value.clone())
+                children.push(child)
+            }
+            let value = std.json.Value.Object { keys: fields.clone().items, values: values.items }
+            Ground { value, fields, children }
+        },
+        .Array(args) | .Apply(_, args) => {
+            let as_set = expr is .Apply(_, _)
+            if expr is .Apply(op, _) && op != "set" { fail error }
+            let items: Vec<Ground> = []
+            for arg in args { items.push(ground_term(arg, mut remaining, depth + 1)?) }
+            if as_set { items.sort_by { a, b => ground_order(a, b) } }
+            let children: Vec<Ground> = []
+            let values: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                if as_set && i > 0 && ground_order(items[i - 1], items[i]) == .Equal { continue }
+                values.push(items[i].value.clone())
+                children.push(items[i].clone())
+            }
+            Ground { value: array(values), children, as_set }
+        },
+        _ => fail error,
+    }
+}
+
+priv fn contains_set(expr: Expr) -> bool {
+    match expr {
+        .Apply(op, _) => op == "set",
+        .Array(args) | .Object(_, args) => {
+            for arg in args { if contains_set(arg) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+// Resolve constant collections with nested sets as one typed literal.
+// Ordinary expressions and dynamically computed collections still pass
+// through the normal name resolution and safety checks.
+priv fn nested_literal(expr: Expr) -> Option<Ground> fails { Error } {
+    let nested = match expr {
+        .Object(_, args) | .Array(args) | .Apply(_, args) => {
+            if expr is .Apply(op, _) && op != "set" { return .None }
+            for item in args { if contains_set(item) { break true } } else { false }
+        },
+        _ => false,
+    }
+    if !nested { return .None }
+    let remaining = 65536u64
+    let term = ground_term(expr, mut remaining, 0) catch {
+        Error.Invalid { .. } => return .None,
+        error => fail error,
+    }
+    .Some(term)
+}
+
+priv fn ground_lookup(term: Ground, key: std.json.Value, set_key: bool, mut remaining: u64) -> Option<Ground> fails { Error } {
+    if term.as_set {
+        let target = if set_key { array_op("sort", [key.clone()]) ?? return .None } else { key.clone() }
+        for child in term.children {
+            spend(mut remaining)?
+            if child.as_set == set_key && compare(child.value, target) == .Equal { return .Some(child.clone()) }
+        }
+    } else if !set_key && term.value.is_object() {
+        let name = key.as_str() ?? return .None
+        for i in 0..term.fields.len() {
+            if term.fields[i] == name { return .Some(term.children[i].clone()) }
+        }
+    } else if !set_key && term.value.is_array() {
+        let n = whole_i64(key) ?? return .None
+        if n >= 0 { return term.children.get_cloned(n.to_u64()) }
+    }
+    .None
+}
+
+priv fn read_ground(policy: Policy, mut state: Evaluation, locals: Bindings, move term: Ground, indices: Vec<Expr>, op: str, depth: u64) -> Option<std.json.Value> fails { Error } {
+    for index in indices {
+        tick(mut state, depth)?
+        let key = evaluate_expr(policy, mut state, locals, index, depth + 1)? ?? return .None
+        let set_key = (index is .Apply(method, _) && method == "#set-key") ||
+            (index is .Name(n) && locals.terms.lookup(n) is .Some(t) && t.as_set)
+        term = ground_lookup(term, key, set_key, mut state.remaining)? ?? return .None
+    }
+    select_leaf(mut state, term.value, term.as_set, [], 0, op, depth)?
+}
+
+/// Evaluate with a ground Rego input, including sets and trailing commas.
+/// Input terms share the evaluation budget and never run policy code.
+pub fn evaluate_with_input_term(policy: Policy, query: str, input_term: str, data: std.json.Value, options: Options) -> Option<std.json.Value> fails { Error } {
+    if input_term.len() > 65536 { fail .Limit }
+    let parser = Parser { tokens: lex(input_term)?, package_path: ["#input"] }
+    let expr = expression(mut parser, 0)?
+    if !peek(parser).is_empty() { fail invalid(line(parser), "Expected a single input term") }
+    let settings = options
+    let term = ground_term(expr, mut settings.budget, 0)?
+    run_query(policy, query, .Some(term.value.clone()), data, settings, .Some(term))?
+}
+
+// Local values keep their ordinary fast path. The parallel type information
+// is needed only for references into documents containing literal sets.
+priv struct Bindings {
+    values: Map<str, std.json.Value> = Map.new()
+    terms: Map<str, Ground> = Map.new()
+}
+
+priv fn term_root(expr: Expr, state: Evaluation, locals: Bindings, name: str) -> Option<Ground> {
+    if name == "#literal" {
+        if expr is .Grounded(term) { return .Some(term.clone()) }
+        if expr is .Apply(_, args) { return term_root(args[0], state, locals, name) }
+    }
+    if name == "input" { return state.input_term.clone() }
+    if locals.values.contains(name) { return (try locals.terms.get(name)).ok() }
+    if state.overrides.contains(name) { return .None }
+    (try state.terms.get(name)).ok()
+}
+
+// Recover a reference's type after its value has been evaluated. Never
+// rerun a computed index, which could spend budget or repeat a diagnostic.
+priv fn bound_term(mut state: Evaluation, locals: Bindings, expr: Expr) -> Option<Ground> fails { Error } {
+    if expr is .Grounded(term) { return .Some(term.clone()) }
+    let indices: Vec<Expr> = []
+    let root = reference_root(expr, mut indices)
+    let term = term_root(expr, state, locals, root) ?? return .None
+    for index in indices {
+        let key = match index {
+            .Literal(value) => value.clone(),
+            .Name(name) => locals.values.get(name) ?? return .None,
+            .Apply(method, args) => {
+                if method != "#set-key" { return .None }
+                let value = ground_term(args[0], mut state.remaining, 0) catch {
+                    Error.Invalid { .. } => return .None,
+                    error => fail error,
+                }
+                value.value
+            },
+            _ => return .None,
+        }
+        let as_set = index is .Apply(_, _) || (index is .Name(n) && locals.terms.lookup(n) is .Some(t) && t.as_set)
+        term = ground_lookup(term, key, as_set, mut state.remaining)? ?? return .None
+    }
+    .Some(term)
+}
+
+priv fn iteration_terms(mut state: Evaluation, locals: Bindings, expr: Expr) -> Vec<Ground> fails { Error } {
+    if expr is .Apply(op, args) && (op == "set-keys" || op == "keys") {
+        let term = bound_term(mut state, locals, args[0])? ?? return []
+        if term.as_set { return term.children }
+        return []
+    }
+    let term = bound_term(mut state, locals, expr)? ?? return []
+    term.children
+}
+
+priv fn json_ground(value: std.json.Value, mut remaining: u64, depth: u64) -> Ground fails { Error } {
+    if depth > 64 { fail .Limit }
+    spend(mut remaining)?
+    let fields = sorted_keys(value)
+    let children: Vec<Ground> = []
+    if value.is_object() {
+        for field in fields { children.push(json_ground(value.get(field) ?? fail .Format, mut remaining, depth + 1)?) }
+    } else if value.is_array() {
+        for item in members(value) { children.push(json_ground(item, mut remaining, depth + 1)?) }
+    }
+    Ground { value: value.clone(), children, fields }
+}
+
+priv fn ground_subset(a: Ground, b: Ground, mut remaining: u64) -> bool fails { Error } {
+    if a.value.is_object() && b.value.is_object() {
+        for i in 0..b.fields.len() {
+            spend(mut remaining)?
+            let child = ground_lookup(a, string(b.fields[i]), false, mut remaining)? ?? return false
+            if !ground_subset(child, b.children[i], mut remaining)? { return false }
+        }
+        return true
+    }
+    if b.as_set && a.value.is_array() {
+        for item in b.children {
+            let found = for other in a.children {
+                spend(mut remaining)?
+                if ground_order(item, other) == .Equal { break true }
+            } else { false }
+            if !found { return false }
+        }
+        return true
+    }
+    if a.as_set { return false }
+    if a.value.is_array() && b.value.is_array() {
+        if b.children.len() > a.children.len() { return false }
+        for start in 0..(a.children.len() - b.children.len() + 1) {
+            let found = for i in 0..b.children.len() {
+                spend(mut remaining)?
+                if ground_order(a.children[start + i], b.children[i]) != .Equal { break false }
+            } else { true }
+            if found { return true }
+        }
+        return false
+    }
+    ground_order(a, b) == .Equal
+}
+
+// A set literal is already unique when evaluated, but may still be in
+// source order. Convert its JSON projection to Rego order for comparison.
+priv fn sorted_set_term(value: std.json.Value, mut remaining: u64) -> Ground fails { Error } {
+    let term = json_ground(array_op("sort", [value.clone()]) ?? fail .Format, mut remaining, 0)?
+    term.as_set = true
+    term
+}
+
+priv fn typed_builtin(op: str, args: Vec<Expr>, values: Vec<std.json.Value>, locals: Bindings, mut state: Evaluation) -> Option<std.json.Value> fails { Error } {
+    if op.starts_with("#left") || op.starts_with("#right") {
+        let left = op.starts_with("#left")
+        let relation = if left { op[5..].clone() } else { op[6..].clone() }
+        let other = bound_term(mut state, locals, args[if left { 1 } else { 0 }])?
+        if other is .Some(term) && term.as_set {
+            let index = if left { 0u64 } else { 1u64 }
+            let known = bound_term(mut state, locals, args[index])? ?? sorted_set_term(values[index], mut state.remaining)?
+            let order = if left { ground_order(known, term) } else { ground_order(term, known) }
+            return .Some(boolean(compare_result(relation, order)?))
+        }
+        return .Some(boolean(compare_result(relation, if left { .Greater } else { .Less })?))
+    }
+    if op == "sort" && values[0].is_array() {
+        if bound_term(mut state, locals, args[0])? is .Some(term) {
+            let children = term.children.clone()
+            children.sort_by { a, b => ground_order(a, b) }
+            let sorted: Vec<std.json.Value> = []
+            for child in children { sorted.push(child.value.clone()) }
+            return .Some(array(sorted))
+        }
+    }
+    if op == "in" || op == "#in-set-key" {
+        let container = bound_term(mut state, locals, args[1])?
+        let item = bound_term(mut state, locals, args[0])?
+        if container is .Some(term) {
+            let key = item ?? if op == "#in-set-key" { sorted_set_term(values[0], mut state.remaining)? }
+                else { json_ground(values[0], mut state.remaining, 0)? }
+            for child in term.children {
+                spend(mut state.remaining)?
+                if ground_order(key, child) == .Equal { return .Some(boolean(true)) }
+            }
+            return .Some(boolean(false))
+        }
+        if op == "#in-set-key" || (item is .Some(t) && t.as_set) { return .Some(boolean(false)) }
+    }
+    if op == "object.subset" && values[0].is_object() && values[1].is_object() {
+        let left = bound_term(mut state, locals, args[0])?
+        let right = bound_term(mut state, locals, args[1])?
+        if left.is_some() || right.is_some() {
+            let a = left ?? json_ground(values[0], mut state.remaining, 0)?
+            let b = right ?? json_ground(values[1], mut state.remaining, 0)?
+            return .Some(boolean(ground_subset(a, b, mut state.remaining)?))
+        }
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" || op == "==" || op == "!=" ||
+        op == "equal" || op == "neq" || op == "lte" || op == "gte" || op == "lt" || op == "gt" {
+        let left = result_term(mut state, locals, args[0], values[0])?
+        let right = result_term(mut state, locals, args[1], values[1])?
+        if left.is_some() || right.is_some() {
+            let a = left ?? json_ground(values[0], mut state.remaining, 0)?
+            let b = right ?? json_ground(values[1], mut state.remaining, 0)?
+            return .Some(boolean(compare_result(op, ground_order(a, b))?))
+        }
+    }
+    .None
+}
+
+// Signing replaces the headers while retaining the original request body.
+priv fn result_term(mut state: Evaluation, locals: Bindings, expr: Expr, value: std.json.Value) -> Option<Ground> fails { Error } {
+    if expr is .Apply(op, args) && op == "providers.aws.sign_req" && !state.mocks.contains(op) {
+        let original = bound_term(mut state, locals, args[0])? ?? return .None
+        return .Some(update_ground(original, value, ["headers"], 0, mut state.remaining)?)
+    }
+    bound_term(mut state, locals, expr)?
+}
+
+// A scoped input override changes one subtree. Retain the types of the
+// original siblings, including sets whose JSON representation is an array.
+priv fn update_ground(original: Ground, updated: std.json.Value, parts: Vec<str>, pos: u64, mut remaining: u64) -> Ground fails { Error } {
+    if pos == parts.len() || !original.value.is_object() { return json_ground(updated, mut remaining, 0)? }
+    let fields = sorted_keys(updated)
+    let children: Vec<Ground> = []
+    for field in fields {
+        spend(mut remaining)?
+        let prior = ground_lookup(original, string(field), false, mut remaining)?
+        if field == parts[pos] {
+            let item = updated.get(field) ?? fail .Format
+            children.push(update_ground(prior ?? Ground { value: .Null }, item, parts, pos + 1, mut remaining)?)
+        } else { children.push(prior ?? fail .Format) }
+    }
+    Ground { value: updated.clone(), children, fields }
+}

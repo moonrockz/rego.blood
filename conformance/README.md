@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 412 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 450 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -16,7 +16,7 @@ neither OPA nor Python.
   limits, URIs and label sets. The suite also compares mixed-family CIDR
   merging and 28 regex patterns applied to 11 texts each, checking captures,
   splitting and replacement. It checks UUID parsing, glob escaping, virtual
-  documents, nested reference heads, merged package data and 14 invalid operations in both default and strict modes.
+  documents, nested reference heads, merged package data and 16 invalid operations in both default and strict modes.
   The [GraphQL gateway](../examples/graphql.rego) checks read-only requests,
   including documents with mixed operations. The suite compares complete
   query and schema trees, validation from text and parsed objects, fragment
@@ -25,6 +25,10 @@ neither OPA nor Python.
   fixture. The comparison checks PEM and JWK inputs, validity boundaries,
   a changed signature and a mismatched release. It also compares HMAC JWTs,
   digests, Unicode input and long keys.
+  The signing checks compare complete requests for S3, Glacier and API Gateway
+  with example credentials, escaped URLs, signed and unsigned payloads,
+  raw bodies and session tokens. They run offline. Collection cases exercise
+  mixed arrays and sets, structural key patterns and nested subsets.
   The strict checks compare the full error code, source line and message.
 - [upstream.py](upstream.py) checks the original modules and expected results
   from the [OPA v1.23.0 corpus](https://github.com/open-policy-agent/opa/tree/7c0ba9de299900febb624e46c8255fdf97847b12/v1/test/cases/testdata/v1).
@@ -34,14 +38,14 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,301 | 2,059 decisions and 242 expected errors matched. |
+| Pass | 2,365 | 2,115 decisions and 250 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 226 | 202 decision cases and 24 error cases stopped at an unsupported operation or other rejection. |
-| Outside the adapter | 11 | The input is a non-JSON Rego term. |
+| Rejected | 173 | 155 decision cases and 18 error cases stopped at an unsupported operation or other rejection. |
+| Outside the adapter | 0 | CI fails if any case is skipped. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 
 These numbers measure specific test cases. They do not imply full Rego
-support. The adapter runs 2,527 cases. Each module is written to its own
+support. The adapter runs all 2,538 cases. Each module is written to its own
 file and compiled with the others in the same CLI invocation. Most bind a
 single variable with `data.package.rule = x` or `data.package = x`.
 Two compare a document path against `input` or a
@@ -76,8 +80,10 @@ substring, including any requested filename and line. Only the temporary
 directory prefix is stripped. A generic rejection cannot pass. A successful
 decision in place of an error or a mismatched diagnostic fails the run.
 
-The adapter passes JSON-compatible `input_term` text to Blood unchanged,
-preserving the original number spelling. It excludes 11 non-JSON Rego input terms. All query forms in the pinned suite now run.
+The adapter passes `input_term` text to Blood unchanged, preserving number
+spelling. For the 11 terms that contain sets or trailing commas it uses
+`--input-term`. Blood parses these as data and retains the distinction
+between arrays and sets during lookup.
 
 Each eligible case runs in its own CLI process. For single-value projections an empty result set means
 undefined. Both runners compare JSON numbers by exact decimal value, so

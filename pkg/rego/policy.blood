@@ -32,6 +32,7 @@ pub struct Options {
 
 priv enum Expr {
     Literal(std.json.Value)
+    Grounded(Ground)
     Name(str)
     Qualified(str)
     Apply(str, Vec<Expr>)
@@ -58,6 +59,7 @@ priv struct Rule {
     fallback: bool
     partial: bool
     set_result: bool = false
+    set_member: bool = false
     keyed: bool = false
     tree: bool = false
     branch: bool = false

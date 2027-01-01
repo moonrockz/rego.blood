@@ -8,7 +8,7 @@ priv fn apply_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation)
     if op == "time.now_ns" && state.options.now_ns is .Some(now) {
         return .Some(std.json.Value.from_i64(now))
     }
-    if op.starts_with("crypto.") || op.starts_with("io.jwt.") {
+    if op == "providers.aws.sign_req" || op.starts_with("crypto.") || op.starts_with("io.jwt.") {
         let result = crypto_call(op, args, state.options.now_ns, mut state.remaining) catch {
             Error.Evaluation { code, message, module_index, line } => {
                 if !strict { return .None }

@@ -1,0 +1,35 @@
+namespace rego
+
+test "AWS V4 matches OPA with escaped paths, a raw query, session token and custom headers" {
+    let policy = compile(r#"package signing
+        result := providers.aws.sign_req(input, {
+            "aws_region":"us-east-1", "aws_service":"s3",
+            "aws_access_key":"EXAMPLE", "aws_secret_access_key":"example-key",
+            "aws_session_token":"demo"
+        }, 0)
+    "#)?
+    let input = std.json.Value.parse(r#"{
+        "method":"POST","url":"https://example.com:8443/a%2Fb?z=1&a=2",
+        "headers":{"Content-Type":"application/json","User-Agent":"example"},
+        "body":{"name":"<moon>"}
+    }"#)?
+    let result = query(policy, "data.signing.result", input)? ?? .Null
+    let headers = result.get("headers")?
+    assert string_field(headers, "Authorization") == "AWS4-HMAC-SHA256 Credential=EXAMPLE/19700101/us-east-1/s3/aws4_request,SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token,Signature=e6819695cc1f662788b20ab634da8489398c238b64b3f2467fc81f736eca51cc"
+    assert string_field(headers, "x-amz-date") == "19700101T000000Z"
+    assert string_field(headers, "User-Agent") == "example"
+    assert string_field(headers, "host") == "example.com:8443"
+    assert !result.encode().contains("example-key")
+    assert input.get("headers")?.get_view("Authorization").is_none()
+    assert (try evaluate(policy, "data.signing.result", input, std.json.Value.parse("{}")?, 20)) is .Err(.Limit)
+}
+
+test "AWS signing rejects missing and mistyped configuration without exposing secrets" {
+    let policy = compile("package signing\nresult := providers.aws.sign_req({}, input, 0)")?
+    let input = std.json.Value.parse(r#"{"aws_access_key":"EXAMPLE","aws_secret_access_key":"example-key","aws_service":"s3","aws_region":0}"#)?
+    assert query(policy, "data.signing.result", input)?.is_none()
+    let strict = Options { strict_builtin_errors: true }
+    let result = try evaluate_with_options(policy, "data.signing.result", .Some(input), std.json.Value.parse("{}")?, strict)
+    assert result is .Err(.Evaluation { code: "eval_type_error", line: 2, module_index: 0,
+        message: "providers.aws.sign_req: operand 2 invalid values for required AWS config parameters(s): {\"aws_region\"}" })
+}

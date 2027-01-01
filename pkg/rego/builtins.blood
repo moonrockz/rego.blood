@@ -4,7 +4,7 @@ priv fn builtin_arity(name: str) -> Option<u64> {
     match name {
         "io.jwt.decode" => .Some(1),
         "io.jwt.decode_verify" | "io.jwt.verify_hs256" | "io.jwt.verify_hs384" | "io.jwt.verify_hs512" | "io.jwt.verify_eddsa" => .Some(2),
-        "io.jwt.encode_sign" | "io.jwt.encode_sign_raw" => .Some(3),
+        "providers.aws.sign_req" | "io.jwt.encode_sign" | "io.jwt.encode_sign_raw" => .Some(3),
         "crypto.md5" | "crypto.sha1" | "crypto.sha256" => .Some(1),
         "crypto.hmac.equal" | "crypto.hmac.md5" | "crypto.hmac.sha1" | "crypto.hmac.sha256" | "crypto.hmac.sha512" => .Some(2),
         "graphql.parse_query" | "graphql.parse_schema" | "graphql.schema_is_valid" => .Some(1),
@@ -115,8 +115,8 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
         "substring" | "replace" => return text_op(op, args),
         "set-keys" => return .Some(a.clone()),
         "set-type" => return .Some(string("set")),
-        "set-test" | "mixed!=" | "set-greater" => return .Some(boolean(true)),
-        "set-array" | "mixed==" | "set-less" => return .Some(boolean(false)),
+        "set-test" => return .Some(boolean(true)),
+        "set-array" => return .Some(boolean(false)),
         "sets==" | "sets!=" | "sets<" | "sets<=" | "sets>" | "sets>=" => {
             let left = array_op("sort", [a.clone()]) ?? fail .Format
             let right = array_op("sort", [args[1].clone()]) ?? fail .Format
@@ -188,16 +188,19 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
             .Some(string(std.text.join(parts, separator)))
         },
         _ => {
-            let order = compare(a, b)
-            .Some(boolean(match op {
-                "==" | "equal" => order == .Equal,
-                "!=" | "neq" => order != .Equal,
-                "<" | "lt" => order == .Less,
-                "<=" | "lte" => order != .Greater,
-                ">" | "gt" => order == .Greater,
-                ">=" | "gte" => order != .Less,
-                _ => fail .Format,
-            }))
+            .Some(boolean(compare_result(op, compare(a, b))?))
         },
+    }
+}
+
+priv fn compare_result(op: str, order: Ordering) -> bool fails { Error } {
+    match op {
+        "==" | "equal" => order == .Equal,
+        "!=" | "neq" => order != .Equal,
+        "<" | "lt" => order == .Less,
+        "<=" | "lte" => order != .Greater,
+        ">" | "gt" => order == .Greater,
+        ">=" | "gte" => order != .Less,
+        _ => fail .Format,
     }
 }

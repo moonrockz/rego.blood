@@ -58,10 +58,6 @@ priv fn jwt_object(op: str, source: str, header: bool, mut remaining: u64) -> st
     doc
 }
 
-priv fn jwt_field(doc: std.json.Value, name: str) -> str {
-    (doc.get(name) ?? .Null).as_str() ?? ""
-}
-
 priv fn jwt_parts(op: str, token: str, mut remaining: u64) -> Vec<str> fails { Error } {
     crypto_cost(token.len(), mut remaining)?
     let count = 1u64
@@ -77,7 +73,7 @@ priv fn jwt_decode(op: str, token: str, mut remaining: u64) -> std.json.Value fa
         let parts = jwt_parts(op, current, mut remaining)?
         let header = jwt_object(op, jwt_text(op, parts[0], "header")?, true, mut remaining)?
         let payload = jwt_text(op, parts[1], "payload")?
-        if jwt_field(header, "cty") == "JWT" {
+        if string_field(header, "cty") == "JWT" {
             current = std.text.trim_matches(payload, "\"'")
             continue
         }
@@ -94,7 +90,7 @@ priv fn jwt_header_ok(op: str, header: std.json.Value) -> bool fails { Error } {
             fail bad_call(op, "$name: must be a string")
         }
     }
-    if jwt_field(header, "alg").is_empty() { return false }
+    if string_field(header, "alg").is_empty() { return false }
     // Detached / unencoded payloads require separate JWS handling.
     if header.get_view("b64").is_some() && !((header.get("b64") ?? .Null).as_bool() ?? false) { return false }
     if (try header.get("crit")).ok() is .Some(critical) {
@@ -125,16 +121,16 @@ priv fn jwt_constraints(op: str, constraints: std.json.Value) fails { Error } {
             _ => fail bad_call(op, "unknown token validation constraint: $key"),
         }
     }
-    let secret = !jwt_field(constraints, "secret").is_empty()
+    let secret = !string_field(constraints, "secret").is_empty()
     let cert = constraints.get_view("cert").is_some()
     if secret && cert { fail bad_call(op, "duplicate key constraints") }
     if !secret && !cert { fail bad_call(op, "no key constraint") }
 }
 
 priv fn jwt_claims_ok(op: str, claims: std.json.Value, constraints: std.json.Value, now_ns: Option<i64>) -> bool fails { Error } {
-    let issuer = jwt_field(constraints, "iss")
-    if !issuer.is_empty() && issuer != jwt_field(claims, "iss") { return false }
-    let audience = jwt_field(constraints, "aud")
+    let issuer = string_field(constraints, "iss")
+    if !issuer.is_empty() && issuer != string_field(claims, "iss") { return false }
+    let audience = string_field(constraints, "aud")
     if (try claims.get("aud")).ok() is .Some(value) {
         if value.is_array() {
             let found = for item in members(value) {
@@ -167,15 +163,15 @@ priv fn jwt_unverified() -> std.json.Value {
 
 priv fn jwt_validate(op: str, token: str, constraints: std.json.Value, now_ns: Option<i64>, mut remaining: u64) -> std.json.Value fails { Error } {
     jwt_constraints(op, constraints)?
-    let trusted = jwt_field(constraints, "alg")
+    let trusted = string_field(constraints, "alg")
     let cert = constraints.get_view("cert").is_some()
-    let key = jwt_field(constraints, if cert { "cert" } else { "secret" })
+    let key = string_field(constraints, if cert { "cert" } else { "secret" })
     let current = token.clone()
     for _ in 0..8 {
         let parts = jwt_parts(op, current, mut remaining)?
         let header = jwt_object(op, jwt_text(op, parts[0], "header")?, true, mut remaining)?
         if !jwt_header_ok(op, header)? { return jwt_unverified() }
-        let alg = jwt_field(header, "alg")
+        let alg = string_field(header, "alg")
         if !trusted.is_empty() && alg != trusted { return jwt_unverified() }
         // The caller selects the key family. Never treat public material
         // as an HMAC secret, or follow key URLs supplied by the token.
@@ -184,9 +180,9 @@ priv fn jwt_validate(op: str, token: str, constraints: std.json.Value, now_ns: O
             fail .UnsupportedJwt(alg.clone())
         }
         if !cert && alg != "HS256" && alg != "HS384" && alg != "HS512" { return jwt_unverified() }
-        if !jwt_verify(op, parts, key, alg, jwt_field(header, "kid"), mut remaining)? { return jwt_unverified() }
+        if !jwt_verify(op, parts, key, alg, string_field(header, "kid"), mut remaining)? { return jwt_unverified() }
         let text = jwt_text(op, parts[1], "payload")?
-        if std.text.upper(jwt_field(header, "cty")) == "JWT" {
+        if std.text.upper(string_field(header, "cty")) == "JWT" {
             current = text
             continue
         }

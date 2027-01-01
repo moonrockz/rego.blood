@@ -85,13 +85,14 @@ def evaluate(binary, root, case):
     error = "want_error" in case or "want_error_code" in case
     if not error and "want_result" not in case:
         return "outside: error contract", ""
+    term = False
     if "input_term" in case:
-        # Preserve the original number spelling and document bytes. Some
-        # Rego terms contain sets or trailing commas and aren't JSON.
+        # Send the original bytes to Blood. Use the literal Rego reader
+        # when JSON cannot represent the term (sets and trailing commas).
         try:
             json.loads(case["input_term"])
         except json.JSONDecodeError:
-            return "outside: Rego input", ""
+            term = True
     result_set = False
     match = QUERY.fullmatch(case["query"])
     rows = case.get("want_result", [])
@@ -151,6 +152,8 @@ def evaluate(binary, root, case):
     policy = root / "test-0.rego"
     policy.write_text(module)
     args = [binary]
+    if term:
+        args.append("--input-term")
     if case.get("data"):
         args.append("--merge-base-data")
     if case.get("strict_error"):
@@ -222,6 +225,11 @@ def main():
     passed = {key for key, record in records.items() if record["status"] == "pass"}
     for kind in ("decision", "error"):
         print(f"  {kind} passes: {sum(records[key]['expectation'] == kind for key in passed)}")
+    skipped = [key for key, record in records.items() if record["status"].startswith("outside:")]
+    if skipped:
+        for key in skipped:
+            print(f"{key}: {records[key]['status']}")
+        raise SystemExit(f"{len(skipped)} upstream cases skipped")
     required = BASELINE.read_text().splitlines()
     if not required or len(required) != len(set(required)):
         raise SystemExit("Empty or duplicate baseline")

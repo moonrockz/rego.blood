@@ -19,7 +19,7 @@
 [![Blood Web site](https://github.com/moonrockz/rego.blood/actions/workflows/site.yml/badge.svg)](https://github.com/moonrockz/rego.blood/actions/workflows/site.yml)
 
 Evaluate a [subset of OPA Rego v1](#supported-rego-subset) in Blood. Compile a
-module once and query its rules with different JSON inputs. The [library](pkg/rego)
+module once and query its rules with JSON or literal Rego inputs. The [library](pkg/rego)
 has no package dependencies or host capabilities. It never starts OPA or reads
 files. The [example CLI](examples/eval) reads files and samples the clock once per evaluation.
 
@@ -114,7 +114,8 @@ Query `data` for the entire document, including base data. A package path such a
 Supply a file containing `{}` for empty base data when passing extra modules.
 Place `--strict-builtin-errors` before the first policy path to report supported
 built-in failures. Use `--merge-base-data` to combine trusted base data and linked packages.
-Pass `--no-input` in place of the input file to leave input undefined. Exit 0
+Use `--input-term` before the policy path to read a literal Rego value from
+the input file. JSON remains the default. Pass `--no-input` in place of the input file to leave input undefined. Exit 0
 means evaluation succeeded, including a false decision or the unquoted word
 `undefined`. Exit 1 reports errors on stderr. Exit 2 indicates incorrect usage.
 
@@ -177,7 +178,13 @@ test "only reviewers may approve" {
   to a declared rule reads the rule. The upstream evaluator fixture covers
   this package behavior. The standalone OPA CLI can reject such a collision
   during compilation.
-- All four evaluators return `Option<std.json.Value>` and can fail with `rego.Error`. A
+- `rego.evaluate_with_input_term(policy, query, input_term, data, options)`
+  accepts a single literal Rego value as text, including sets, arrays,
+  string-keyed objects, and trailing commas. For example, the Rego input
+  `{"teams":{"ops","qa"}}` supports `input.teams["qa"]` and `is_set(input.teams)`.
+  Calls, references, operators and comprehensions are rejected. Term input is
+  limited to 64 KiB and shares the step budget with evaluation.
+- All five evaluators return `Option<std.json.Value>` and can fail with `rego.Error`. A
   declared complete rule with no matching definition or default returns
   `.None`. JSON null returns `.Some(.Null)`. A partial set yields an array of
   distinct values, including an empty array when no clause matches. Treat
@@ -202,7 +209,7 @@ unsupported calls still return undefined or a library-specific error.
 | Logic | Import `future.keywords.and` or `future.keywords.or` for logical conditions. Blocks have local bindings. `and` binds more tightly than `or` |
 | Comprehensions | Arrays, sets and objects with string keys, including nested queries over outer variables |
 | Values | JSON null, booleans, strings, integers and decimals with optional exponents, arrays, objects with quoted or computed string keys, set literals and `set()` |
-| References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access, `input.items[i]` and `input.items[_]` iteration in positive body expressions |
+| References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access, composite key patterns such as `items[[id, 2]]`, `input.items[i]` and `input.items[_]` iteration in positive body expressions |
 | Overrides | `with input as value`, dotted input and base-data fields, matching leaf documents, and scoped function replacements with a value or a function of matching arity |
 | Arithmetic | `to_number`, `round`, `ceil`, `floor`, checked `+`, `-`, `*`, exact `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
 | Quantities | `units.parse` and `units.parse_bytes` for decimal and binary prefixes, including fractional amounts |
@@ -215,6 +222,7 @@ unsupported calls still return undefined or a library-specific error.
 | JSON | `json.filter`, `json.remove`, `json.is_valid`, `json.marshal`, `json.marshal_with_options`, `json.unmarshal` |
 | GraphQL | `graphql.parse_query`, `graphql.parse_schema`, `graphql.parse`, `graphql.is_valid`, `graphql.schema_is_valid` and `graphql.parse_and_verify` |
 | Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
+| AWS | `providers.aws.sign_req(request, config, time_ns)` for offline Signature Version 4 request signing |
 | Tokens | `io.jwt.decode`, `io.jwt.decode_verify`, `io.jwt.verify_hs256`, `io.jwt.verify_hs384`, `io.jwt.verify_hs512`, `io.jwt.verify_eddsa`, `io.jwt.encode_sign`, `io.jwt.encode_sign_raw` |
 | Digests | `crypto.md5`, `crypto.sha1`, `crypto.sha256`, `crypto.hmac.md5`, `crypto.hmac.sha1`, `crypto.hmac.sha256`, `crypto.hmac.sha512`, `crypto.hmac.equal` |
 | Time | `time.now_ns`, `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns` and RFC 3339 layouts for `time.parse_ns` |
@@ -297,6 +305,14 @@ The evaluator checks up to eight token layers. RSA, ECDSA, encrypted
 tokens and X.509 certificates remain unsupported. Signing uses octet or
 Ed25519 JWKs. MD5 and SHA-1 are included for legacy compatibility only.
 
+`providers.aws.sign_req` takes an HTTP request object, an AWS configuration
+object and a Unix timestamp in nanoseconds. Supply `method` and `url` on
+the request. The configuration requires `aws_access_key`, `aws_secret_access_key`,
+`aws_service` and `aws_region`. Optional fields include `aws_session_token`
+and `disable_payload_signing`. The result contains the signed headers.
+`raw_body` takes precedence over `body`. The evaluator sends no request and
+reads no credentials from the host. Use disposable test values only.
+
 Calendar operations use UTC. The library reads `time.now_ns()` from
 `Options.now_ns` unless a scoped `with` replaces the call. JWT validation
 uses the explicit `time` constraint or the same host timestamp for `exp`
@@ -335,8 +351,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,301 of 2,538 cases in OPA 1.23.0, including 2,059 decision cases and
-242 expected errors. Another 226 are rejected. The remaining 11 use non-JSON Rego input terms.
+2,365 of 2,538 cases in OPA 1.23.0, including 2,115 decision cases and
+250 expected errors. The evaluator rejects the other 173 cases. The runner skips none.
 
 ## Website
 

@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 175 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 233 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -12,7 +12,10 @@ neither OPA nor Python.
   path matching, interpolation and isolation of temporary data overrides.
   The [access policy](../examples/access.rego) exercises network membership,
   role inheritance, expiration boundaries, function mocks and JSON selection.
-  Additional comparisons cover mixed-family CIDR merging and invalid masks.
+  The [workload policy](../examples/workload.rego) checks decimal resource
+  limits, URIs and label sets. The suite also compares mixed-family CIDR
+  merging and 28 regex patterns applied to 11 texts each, checking captures,
+  splitting and replacement.
 - [upstream.py](upstream.py) checks the original modules and expected results
   from the [OPA v1.23.0 corpus](https://github.com/open-policy-agent/opa/tree/7c0ba9de299900febb624e46c8255fdf97847b12/v1/test/cases/testdata/v1).
   It verifies a digest of the paths and file contents before testing.
@@ -21,14 +24,14 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 1,504 | Blood returned the expected result. |
+| Pass | 1,763 | Blood returned the expected result. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 708 | Blood reported an error for a case expecting a result. |
-| Outside the adapter | 326 | The CLI or test adapter cannot express this case yet. |
+| Rejected | 470 | Blood reported an error for a case expecting a result. |
+| Outside the adapter | 305 | The CLI or test adapter cannot express this case yet. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 
 These numbers measure specific test cases. They do not imply full Rego
-support. The adapter runs 2,212 cases. Each module is written to its own
+support. The adapter runs 2,233 cases. Each module is written to its own
 file and compiled with the others in the same CLI invocation. Most bind a
 single variable with `data.package.rule = x` or `data.package = x`.
 Two compare a document path against `input` or a
@@ -36,13 +39,19 @@ numeric literal. For those, the adapter appends a rule containing the original
 query and checks for success or undefined. Missing input uses the CLI's
 `--no-input` option so it remains distinct from explicit JSON null.
 
+Single assignments and calls with a final output variable run in a rule
+that projects the requested binding. For a query without modules the
+adapter supplies an empty package. The evaluator executes the original
+query in both cases.
+
 The adapter passes JSON-compatible `input_term` text to Blood unchanged,
 preserving the original number spelling. In order of classification it
-excludes 283 error cases, 15 cases without modules, 9 non-JSON Rego input
-terms and 19 other queries.
+excludes 283 error cases, 9 non-JSON Rego input terms and 13 other queries.
 
 Each eligible case runs in its own CLI process. An empty result set means
-undefined. JSON types and array order matter. When a case requests
+undefined. Both runners compare JSON numbers by exact decimal value, so
+`3.0` equals `3` and `true` differs from `1`. No comparison rounds a number
+through a binary float. Array order matters. When a case requests
 `sort_bindings`, only the top-level binding array is compared without order.
 Each CI run saves the per-case status and diagnostic in the
 `opa-conformance` artifact. IDs in [passing.txt](passing.txt) are relative
@@ -55,6 +64,7 @@ Use Blood 0.0.28, OPA 1.23.0, Python 3 with venv and Git. From the repository ro
 ```sh
 work=$(mktemp -d)
 blood build eval.main --release -o "$work/eval"
+python3 conformance/test_decisions.py
 python3 conformance/compare.py "$work/eval"
 
 git clone --depth 1 --filter=blob:none --sparse --branch v1.23.0 \

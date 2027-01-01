@@ -22,9 +22,19 @@ priv fn body(mut p: Parser, end: str, depth: u64) -> Vec<Step> fails { Error } {
     steps
 }
 
+// At the top level of a comprehension head, | separates the body.
+// Parentheses introduce a deeper expression where | is a set union.
+priv fn projection(mut p: Parser, depth: u64) -> Expr fails { Error } {
+    let prior = p.pipe_depth
+    p.pipe_depth = depth
+    let value = expression(mut p, depth)?
+    p.pipe_depth = prior
+    value
+}
+
 priv fn braced(mut p: Parser, depth: u64) -> Expr fails { Error } {
     if take(mut p, "}") { return .Object([], []) }
-    let first = expression(mut p, depth + 1)?
+    let first = projection(mut p, depth + 1)?
     if take(mut p, "|") { return .Query("set", [first], body(mut p, "}", depth + 1)?, []) }
     if !take(mut p, ":") {
         let items: Vec<Expr> = [first]
@@ -35,7 +45,7 @@ priv fn braced(mut p: Parser, depth: u64) -> Expr fails { Error } {
         }
         return .Apply("set", items)
     }
-    let value = expression(mut p, depth + 1)?
+    let value = projection(mut p, depth + 1)?
     if take(mut p, "|") {
         return .Query("object", [.Array([first, value])], body(mut p, "}", depth + 1)?, [])
     }
@@ -72,12 +82,13 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
     }
     if take(mut p, "(") {
         let value = modified_expr(mut p, depth + 1)?
+        if take(mut p, ",") { value = pair_membership(mut p, value, depth + 1)? }
         expect(mut p, ")")?
         return value
     }
     if take(mut p, "[") {
         if take(mut p, "]") { return .Array([]) }
-        let first = expression(mut p, depth + 1)?
+        let first = projection(mut p, depth + 1)?
         if take(mut p, "|") { return .Query("array", [first], body(mut p, "]", depth + 1)?, []) }
         let items: Vec<Expr> = [first]
         while !take(mut p, "]") {
@@ -91,6 +102,10 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
     if take(mut p, "_") { return .Name("#${p.pos}") }
     let negative = take(mut p, "-")
     let word = peek(p)
+    if word == "." && !p.tokens[p.pos + 1].text.is_empty() && std.text.is_ascii_digit(p.tokens[p.pos + 1].text.byte(0)) {
+        p.pos += 1
+        word = "0.${peek(p)}"
+    }
     if negative {
         if word.is_empty() || !std.text.is_ascii_digit(word.byte(0)) { fail invalid(line(p), "Expected an integer") }
         word = "-$word"
@@ -101,7 +116,7 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
         let value = std.json.Value.parse(word) catch {
             std.json.Bad { .. } => fail invalid(line(p), "Invalid literal")
         }
-        if value.is_number() && value.as_i64().is_none() { fail .UnsupportedNumber(word) }
+        if value.is_number() { check_document(value, 0)? }
         p.pos += 1
         return .Literal(value)
     }
@@ -206,16 +221,53 @@ priv fn arithmetic(mut p: Parser, depth: u64, product: bool) -> Expr fails { Err
     left
 }
 
+priv fn set_infix(mut p: Parser, depth: u64, intersection: bool) -> Expr fails { Error } {
+    let left = if intersection { arithmetic(mut p, depth, false)? } else { set_infix(mut p, depth, true)? }
+    let op = if intersection { "&" } else { "|" }
+    if !intersection && p.pipe_depth == depth && depth != 0 { return left }
+    let level = depth
+    while take(mut p, op) {
+        level += 1
+        if level > 48 { fail .Limit }
+        let right = if intersection { arithmetic(mut p, level, false)? } else { set_infix(mut p, level, true)? }
+        left = .Apply(op.clone(), [left, right])
+    }
+    left
+}
+
+priv fn membership(mut p: Parser, first: Expr, depth: u64) -> Expr fails { Error } {
+    let value = first.clone()
+    let level = depth
+    while keyword(mut p, "in") {
+        level += 1
+        if level > 48 { fail .Limit }
+        value = .Apply("in", [value, set_infix(mut p, depth, false)?])
+    }
+    value
+}
+
+priv fn pair_membership(mut p: Parser, key: Expr, depth: u64) -> Expr fails { Error } {
+    let value = set_infix(mut p, depth, false)?
+    expect(mut p, "in")?
+    let domain = set_infix(mut p, depth, false)?
+    membership(mut p, .Apply("#member", [key.clone(), value, domain]), depth)?
+}
+
 priv fn comparison(mut p: Parser, depth: u64) -> Expr fails { Error } {
-    let left = arithmetic(mut p, depth, false)?
-    let op = peek(p)
-    if op == "in" && p.tokens[p.pos + 1].text == "." { return left }
-    match op {
-        "==" | "!=" | ">" | "<" | ">=" | "<=" | "in" => {
-            p.pos += 1
-            .Apply(op, [left, arithmetic(mut p, depth, false)?])
-        },
-        _ => left,
+    let left = set_infix(mut p, depth, false)?
+    let level = depth
+    loop {
+        let op = peek(p)
+        match op {
+            "==" | "!=" | ">" | "<" | ">=" | "<=" => {
+                level += 1
+                if level > 48 { fail .Limit }
+                p.pos += 1
+                left = .Apply(op, [left, set_infix(mut p, depth, false)?])
+            },
+            "in" => return membership(mut p, left, depth)?,
+            _ => return left,
+        }
     }
 }
 
@@ -328,10 +380,15 @@ priv fn plain_statement(mut p: Parser, depth: u64) -> Step fails { Error } {
     }
     let negated = p.keywords.is_empty() && keyword(mut p, "not")
     let left = if p.keywords.is_empty() { expression(mut p, depth)? } else { logic(mut p, depth, true)? }
+    if take(mut p, ",") { return .Check(negated, pair_membership(mut p, left, depth)?) }
     if !negated && (left is .Array(_) || left is .Object(_, _)) && take(mut p, ":=") {
         return .Unify(left, expression(mut p, depth)?)
     }
-    if !negated && take(mut p, "=") { return .Unify(left, expression(mut p, depth)?) }
+    if take(mut p, "=") {
+        let right = expression(mut p, depth)?
+        if negated { return .Check(true, .Apply("==", [left, right])) }
+        return .Unify(left, right)
+    }
     if left is .Apply(op, args) && op == "output" {
         if negated { return .Check(true, .Apply("==", args.clone())) }
         return .Unify(args[0].clone(), args[1].clone())

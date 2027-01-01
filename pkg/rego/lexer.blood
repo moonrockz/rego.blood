@@ -73,9 +73,18 @@ priv fn scan_code(source: str, mut s: Scanner, depth: u64) fails { Error } {
             while s.pos < source.len() && (letter(source.byte(s.pos)) || std.text.is_ascii_digit(source.byte(s.pos))) { s.pos += 1 }
         } else if std.text.is_ascii_digit(b) {
             while s.pos < source.len() && std.text.is_ascii_digit(source.byte(s.pos)) { s.pos += 1 }
+            if s.pos + 1 < source.len() && source.byte(s.pos) == '.' && std.text.is_ascii_digit(source.byte(s.pos + 1)) {
+                s.pos += 1
+                while s.pos < source.len() && std.text.is_ascii_digit(source.byte(s.pos)) { s.pos += 1 }
+            }
+            if s.pos < source.len() && (source.byte(s.pos) == 'e' || source.byte(s.pos) == 'E') {
+                s.pos += 1
+                if s.pos < source.len() && (source.byte(s.pos) == '+' || source.byte(s.pos) == '-') { s.pos += 1 }
+                while s.pos < source.len() && std.text.is_ascii_digit(source.byte(s.pos)) { s.pos += 1 }
+            }
         } else if b == ':' || b == '<' || b == '>' || b == '!' || b == '=' {
             if s.pos < source.len() && source.byte(s.pos) == '=' { s.pos += 1 }
-        } else if b >= 128 || !"(){}[],.;+-*/%|".contains(source[start..s.pos]) {
+        } else if b >= 128 || !"(){}[],.;+-*/%|&".contains(source[start..s.pos]) {
             fail invalid(s.line, "Unsupported character")
         }
         s.tokens.push(Token { text: source[start..s.pos].clone(), line: s.line })
@@ -99,6 +108,7 @@ priv struct Parser {
     tokens: Vec<Token>
     pos: u64 = 0
     package_path: Vec<str> = []
+    pipe_depth: u64 = 0
     keywords: Set<str> = Set.new()
     roots: Set<str> = Set.new()
     imports: Map<str, str> = Map.new()

@@ -1,0 +1,5 @@
+{
+  "artifact": "https://releases.example.org/builds/lander/v12.tar",
+  "labels": {"team": "flight", "service": "lander"},
+  "containers": [{"cpu": "750m"}, {"cpu": "0.75"}]
+}

@@ -9,7 +9,7 @@ priv fn holds(result: Option<std.json.Value>) -> bool {
 
 priv fn lookup(value: std.json.Value, key: std.json.Value) -> Option<std.json.Value> {
     if key.as_str() is .Some(field) { return (try value.get(field)).ok() }
-    if key.as_u64() is .Some(i) { return (try value.at(i)).ok() }
+    if whole_i64(key) is .Some(i) && i >= 0 { return (try value.at(i.to_u64())).ok() }
     .None
 }
 
@@ -50,7 +50,7 @@ priv fn sorted_keys(value: std.json.Value) -> Vec<str> {
 /// Compare JSON structurally, independent of object insertion order.
 priv fn compare(a: std.json.Value, b: std.json.Value) -> Ordering {
     if rank(a) != rank(b) { return rank(a).cmp(rank(b)) }
-    if a.is_number() { return (a.as_i64() ?? 0).cmp(b.as_i64() ?? 0) }
+    if a.is_number() { return compare_numbers(a, b) }
     if a.is_str() { return std.text.cmp(a.as_str() ?? "", b.as_str() ?? "") }
     if a.is_array() || a.is_object() {
         let left = sorted_keys(a)
@@ -76,7 +76,14 @@ priv fn check_document(value: std.json.Value, depth: u64) fails { Error } {
     if depth > 64 { fail .Limit }
     match value {
         .Number { .. } => {
-            if value.as_i64().is_none() { fail .UnsupportedNumber(value.encode()) }
+            if value.as_i64().is_none() {
+                // A caller may also construct std.json.Number directly.
+                let raw = value.encode()
+                let parsed = std.json.Value.parse(raw) ?? fail .UnsupportedNumber(raw.clone())
+                if !parsed.is_number() || !supported(decimal_value(parsed)) || parsed.encode() != raw {
+                    fail .UnsupportedNumber(raw.clone())
+                }
+            }
         },
         .Object { keys, values } => {
             let seen: Set<str> = Set.new()

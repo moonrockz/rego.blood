@@ -11,7 +11,9 @@ priv struct Scope {
 }
 
 priv fn set_operation(op: str) -> bool {
-    op == "graph.reachable" || op == "graph.reachable_paths" || op == "set" || op == "object.keys" || op == "net.cidr_merge" ||
+    op == "union" || op == "intersection" || op == "set-minus" || op == "&" || op == "|" ||
+        op == "graph.reachable" || op == "graph.reachable_paths" || op == "set" ||
+        op == "object.keys" || op == "net.cidr_merge" ||
         op == "net.cidr_expand" || op.starts_with("net.cidr_contains_matches")
 }
 
@@ -36,7 +38,7 @@ priv fn infer_sets(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) {
 priv fn returns_set(rule: Rule, kinds: Map<str, bool>) -> bool {
     if rule.partial { return true }
     let scope = Scope { line: rule.line, fallback: false }
-    if rule.head is .Name(_) { infer_sets(rule.body, mut scope, kinds) }
+    if rule.head is .Name(_) || rule.head is .Apply(_, _) { infer_sets(rule.body, mut scope, kinds) }
     set_expr(rule.head, scope, kinds)
 }
 
@@ -44,7 +46,8 @@ priv fn set_expr(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> bool {
     match expr {
         .Name(name) => scope.sets.contains(name) || (kinds.get(name) ?? false),
         .Qualified(name) => kinds.get(name) ?? false,
-        .Apply(op, _) | .Query(op, _, _, _) => set_operation(op),
+        .Apply(op, args) => set_operation(op) || (op == "-" && set_expr(args[0], scope, kinds)),
+        .Query(op, _, _, _) => set_operation(op),
         _ => false,
     }
 }
@@ -53,7 +56,7 @@ priv fn set_expr(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> bool {
 priv enum Context { Value, Collection, Predicate, Json }
 
 priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Context) -> Expr fails { Error } {
-    if !(context is .Collection) && set_expr(expr, scope, kinds) {
+    if !(context is .Collection) && !(context is .Predicate) && set_expr(expr, scope, kinds) {
         if context is .Json {
             return .Apply("sort", [resolve(expr, mut scope, kinds, .Collection)?])
         }
@@ -110,6 +113,17 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 changes.push(resolve(args[args.len() - 1], mut scope, kinds, context)?)
                 return .Apply(op.clone(), changes)
             }
+            if op == "walk" { fail invalid(scope.line, "walk requires a result binding") }
+            if op == "union" || op == "intersection" {
+                let .Apply(kind, groups) = args[0] else { fail invalid(scope.line, "Expected a literal set of sets") }
+                if kind != "set" { fail invalid(scope.line, "Expected a set of sets") }
+                let children: Vec<Expr> = []
+                for group in groups {
+                    if !set_expr(group, scope, kinds) { fail invalid(scope.line, "Expected a member set") }
+                    children.push(resolve(group, mut scope, kinds, .Collection)?)
+                }
+                return .Apply(op.clone(), [.Array(children)])
+            }
             if op == "output" { fail invalid(scope.line, "Output arguments require a standalone call") }
             if op.starts_with("call:") {
                 let name = op[5..]
@@ -122,6 +136,11 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             let compiled: Vec<Expr> = []
             let method = op.clone()
             let is_set = !args.is_empty() && set_expr(args[0], scope, kinds)
+            if op == "#member" && set_expr(args[2], scope, kinds) { method = "#set-member" }
+            if op == "&" || op == "|" || (op == "-" && is_set) {
+                if !is_set || !set_expr(args[1], scope, kinds) { fail invalid(scope.line, "Expected two sets") }
+                if op == "-" { method = "set-minus" }
+            }
             if op == "net.cidr_contains_matches" {
                 if is_set { method.push("#left") }
                 if set_expr(args[1], scope, kinds) { method.push("#right") }
@@ -135,10 +154,19 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             if is_set && op == "is_set" { method = "set-test" }
             if is_set && op == "type_name" { method = "set-type" }
             if is_set && op == "is_array" { method = "set-array" }
-            if op == "==" || op == "!=" {
+            let relation = match op {
+                "equal" => "==", "neq" => "!=", "lt" => "<", "gt" => ">", "lte" => "<=", "gte" => ">=",
+                "==" | "!=" | "<" | ">" | "<=" | ">=" => op.clone(),
+                _ => "",
+            }
+            if !relation.is_empty() {
                 let right_set = set_expr(args[1], scope, kinds)
-                if is_set && right_set { method = "sets$op" }
-                else if is_set || right_set { method = "mixed$op" }
+                if is_set && right_set { method = "sets$relation" }
+                else if is_set || right_set {
+                    if relation == "==" || relation == "!=" { method = "mixed$relation" }
+                    else if is_set == relation.starts_with(">") { method = "set-greater" }
+                    else { method = "set-less" }
+                }
             }
             for i in 0..args.len() {
                 let allow_set = match op {
@@ -146,11 +174,14 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                     "count" | "sum" | "product" | "min" | "max" | "sort" | "is_set" | "type_name" |
                     "is_array" | "is_number" | "is_boolean" | "is_string" | "is_object" | "is_null" |
                     "==" | "!=" | "keys" => true,
+                    "#member" => i == 2,
+                    "&" | "|" => true,
+                    "-" => is_set,
                     "index" => i == 0 || !is_set,
                     "graph.reachable" | "graph.reachable_paths" | "json.filter" | "json.remove" | "concat" | "object.filter" | "object.remove" | "in" | "#entry" => i == 1,
                     _ => false,
                 }
-                let usage = if logical { Context.Predicate } else if allow_set { Context.Collection } else { Context.Value }
+                let usage = if logical { Context.Predicate } else if allow_set || !relation.is_empty() { Context.Collection } else { Context.Value }
                 if i == 0 && (op == "graph.reachable" || op == "graph.reachable_paths" || op == "json.marshal" || op == "json.marshal_with_options") { usage = .Json }
                 let arg = resolve(args[i], mut scope, kinds, usage)?
                 if op == "#interpolate" && set_expr(args[i], scope, kinds) {
@@ -255,9 +286,27 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) ->
             continue
         }
         let step = original.clone()
-        if original is .Check(false, expr) && expr is .Apply(op, args) && op.starts_with("call:") {
+        if original is .Check(negated, expr) && expr is .Apply(op, args) && op.starts_with("call:") {
             if scope.functions.lookup(op[5..]) is .Some(arity) && args.len() == arity + 1 {
-                step = .Unify(.Apply(op.clone(), args.slice(0, arity)), args[arity].clone())
+                let call = Expr.Apply(op.clone(), args.slice(0, arity))
+                step = if negated { .Check(true, .Apply("==", [call, args[arity].clone()])) }
+                    else { .Unify(call, args[arity].clone()) }
+            }
+        }
+        // walk yields a sequence of [path, value] pairs. Reuse ordinary
+        // iteration and structural unification for its output pattern.
+        if step is .Bind(name, expr) && expr is .Apply(op, args) && op == "walk" {
+            step = .Each(name.clone(), .Apply("#walk", args.clone()))
+        } else if step is .Unify(left, right) {
+            let call = if right is .Apply(op, _) && op == "walk" { right.clone() } else { left.clone() }
+            if call is .Apply(op, args) && op == "walk" {
+                let pattern = if right is .Apply(method, _) && method == "walk" { left.clone() } else { right.clone() }
+                let local = "#walk${body.len()}"
+                scans(args[0], mut scope, kinds, mut body)?
+                let domain = resolve(.Apply("#walk", args.clone()), mut scope, kinds, .Value)?
+                body.push(.Each(local.clone(), domain))
+                let _ = scope.locals.insert(local.clone())
+                step = .Unify(pattern, .Name(local))
             }
         }
         let lowered: Step = match step {

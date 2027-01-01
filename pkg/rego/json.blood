@@ -121,7 +121,10 @@ priv fn json_op(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
         let .Some(s) = args[0].as_str() else { return .None }
         let parsed = (try std.json.Value.parse(s)).ok()
         if op == "json.is_valid" { return .Some(boolean(parsed.is_some())) }
-        if parsed is .Some(value) { check_document(value, 0)? }
+        if parsed is .Some(value) {
+            if !json_number_range(value, 0)? { return .None }
+            check_document(value, 0)?
+        }
         return parsed
     }
     let style = JsonStyle {}
@@ -133,4 +136,28 @@ priv fn json_op(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
     write_json(mut out, args[0], style, 0, mut remaining)?
     if out.len() > 1048576 { fail .Limit }
     .Some(string(out))
+}
+
+// OPA bounds binary exponents at 100,000. Only the two boundary
+// decades need an exact comparison against the corresponding power of two.
+priv fn json_number_range(value: std.json.Value, depth: u64) -> bool fails { Error } {
+    if depth > 64 { fail .Limit }
+    if value.is_number() {
+        let n = decimal_value(value)
+        let order = n.digits.len().to_i64() + n.power - 1
+        if order > 30102 || order < -30104 { return false }
+        if order == 30102 || order == -30104 {
+            if n.digits.len() > 4096 { fail .Limit }
+            let digits = std.bigint.BigInt.parse(n.digits) ?? fail .Format
+            let ten = std.bigint.BigInt.from_i64(10)
+            if order > 0 {
+                return digits.mul(ten.pow(n.power.to_u32())) < std.bigint.BigInt.one().shl(100000)
+            }
+            return digits.shl(100001) >= ten.pow((-n.power).to_u32())
+        }
+    }
+    for child in members(value) {
+        if !json_number_range(child, depth + 1)? { return false }
+    }
+    true
 }

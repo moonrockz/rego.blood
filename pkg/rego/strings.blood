@@ -16,8 +16,8 @@ priv fn text_op(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> {
             return .Some(string(result))
         },
         "substring" => {
-            let .Some(start) = args[1].as_i64() else { return .None }
-            let .Some(length) = args[2].as_i64() else { return .None }
+            let .Some(start) = whole_i64(args[1]) else { return .None }
+            let .Some(length) = whole_i64(args[2]) else { return .None }
             if start < 0 { return .None }
             let pos = 0i64
             let result = ""
@@ -78,7 +78,7 @@ priv fn text_op(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> {
                 for item in s.split(part) { parts.push(string(item)) }
             }
             if op == "strings.split_n" {
-                let .Some(n) = args[2].as_i64() else { return .None }
+                let .Some(n) = whole_i64(args[2]) else { return .None }
                 let size = parts.len().to_i64()
                 let count = std.num.clamp(n, -size, size)
                 if count < 0 { return .Some(array(parts.slice((size + count).to_u64(), parts.len()))) }

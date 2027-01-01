@@ -2,6 +2,15 @@ namespace rego
 
 priv fn builtin_arity(name: str) -> Option<u64> {
     match name {
+        "lt" | "gt" | "lte" | "gte" | "equal" | "neq" => .Some(2),
+        "uri.is_valid" | "uri.parse" => .Some(1),
+        "walk" | "union" | "intersection" => .Some(1),
+        "regex.is_valid" => .Some(1),
+        "regex.match" | "regex.split" => .Some(2),
+        "regex.find_n" | "regex.find_all_string_submatch_n" | "regex.replace" => .Some(3),
+        "regex.template_match" => .Some(4),
+        "ceil" | "round" | "floor" | "bits.negate" => .Some(1),
+        "bits.and" | "bits.or" | "bits.xor" | "bits.lsh" | "bits.rsh" => .Some(2),
         "to_number" => .Some(1),
         "graph.reachable" | "graph.reachable_paths" => .Some(2),
         "json.is_valid" | "json.unmarshal" | "json.marshal" => .Some(1),
@@ -32,59 +41,32 @@ priv fn builtin_arity(name: str) -> Option<u64> {
     }
 }
 
-/// A deliberately small formatting language for diagnostic messages.
-priv fn format_message(pattern: str, args: std.json.Value) -> Option<std.json.Value> fails { Error } {
-    if !args.is_array() { return .None }
-    let result = ""
-    let index = 0u64
-    let percent = false
-    let padded = false
-    let width = 0u64
-    for ch in pattern.chars() {
-        if percent && ch != '%' {
-            if ch == '0' || padded && ch >= '1' && ch <= '9' {
-                padded = true
-                width = width * 10 + std.text.from_scalar(ch).byte(0).to_u64() - 48
-                if width > 1024 { fail .Limit }
-                continue
-            }
-            let arg = args.at(index) ?? fail .Format
-            if ch == 's' || ch == 'v' {
-                if padded || (ch == 's' && arg.is_number()) { fail .Format }
-                result.push(display_term(arg, false, 0)?)
-            } else if ch == 'd' || ch == 'x' || ch == 'X' {
-                let radix = std.json.Value.from_i64(if ch == 'd' { 10 } else { 16 })
-                let formatted = format_integer(arg, radix) ?? fail .Format
-                let number = formatted.as_str() ?? fail .Format
-                let start = if number.starts_with("-") { 1u64 } else { 0u64 }
-                if start == 1 { result.push("-") }
-                while width > number.len() { result.push("0"); width -= 1 }
-                if ch == 'X' { result.push(std.text.upper(number[start..])) }
-                else { result.push(number[start..]) }
-            } else { fail .Format }
-            padded = false
-            width = 0
-            index += 1
-        } else if !percent && ch == '%' {
-            percent = true
-            continue
-        } else if padded { fail .Format }
-        else { std.text.push_char(mut result, ch) }
-        percent = false
-    }
-    if percent || index != args.len() { fail .Format }
-    .Some(string(result))
-}
-
 priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
     // The evaluator has no clock or network capability.
     if op == "time.now_ns" || op == "http.send" { fail .UnmockedBuiltin(op.clone()) }
     if op.starts_with("time.") { return time_op(op, args)? }
+    if op.starts_with("regex.") { return regex_op(op, args, mut remaining)? }
     if op == "#entry" { return .Some(array(args.clone())) }
     if op == "set" { return .Some(unique(args, mut remaining)?) }
     if op.starts_with("json.") && op != "json.pointer_escape" { return json_op(op, args, mut remaining)? }
     if op.starts_with("net.cidr_") { return cidr(op, args, mut remaining)? }
     let a = args[0]
+    if op == "uri.is_valid" || op == "uri.parse" { return uri_op(op, a) }
+    if op == "union" || op == "intersection" { return .Some(combine_sets(op, members(a), mut remaining)?) }
+    if op == "|" || op == "&" || op == "set-minus" { return .Some(combine_sets(op, args, mut remaining)?) }
+    if op == "#walk" {
+        let path: Vec<std.json.Value> = []
+        let rows: Vec<std.json.Value> = []
+        walk(a, mut path, mut rows, mut remaining)?
+        return .Some(array(rows))
+    }
+    if op == "#set-member" {
+        return .Some(boolean(compare(a, args[1]) == .Equal && has_member(members(args[2]), a, mut remaining)?))
+    }
+    if op == "#member" {
+        let .Some(v) = lookup(args[2], a) else { return .Some(boolean(false)) }
+        return .Some(boolean(compare(v, args[1]) == .Equal))
+    }
     match op {
         "graph.reachable" | "graph.reachable_paths" => return reachable(a, args[1], op == "graph.reachable_paths", mut remaining)?,
         "to_number" => {
@@ -94,8 +76,7 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
             if s.is_empty() || std.text.is_ascii_space(s.byte(0)) || std.text.is_ascii_space(s.byte(s.len() - 1)) { return .None }
             let parsed = std.json.Value.parse(s) ?? return .None
             if !parsed.is_number() { return .None }
-            check_document(parsed, 0)?
-            return .Some(parsed)
+            return .Some(decimal_json(decimal_value(parsed))?)
         },
         "object.keys" | "object.filter" | "object.remove" | "object.union" | "object.union_n" |
         "object.subset" | "set-subset" => return object_op(op, args, mut remaining)?,
@@ -118,12 +99,12 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
         "substring" | "replace" => return text_op(op, args),
         "set-keys" => return .Some(a.clone()),
         "set-type" => return .Some(string("set")),
-        "set-test" | "mixed!=" => return .Some(boolean(true)),
-        "set-array" | "mixed==" => return .Some(boolean(false)),
-        "sets==" | "sets!=" => {
+        "set-test" | "mixed!=" | "set-greater" => return .Some(boolean(true)),
+        "set-array" | "mixed==" | "set-less" => return .Some(boolean(false)),
+        "sets==" | "sets!=" | "sets<" | "sets<=" | "sets>" | "sets>=" => {
             let left = array_op("sort", [a.clone()]) ?? fail .Format
             let right = array_op("sort", [args[1].clone()]) ?? fail .Format
-            return .Some(boolean((compare(left, right) == .Equal) == (op == "sets==")))
+            return builtin(op[4..].clone(), [left, right], mut remaining)?
         },
         "set-index" => {
             for item in members(a) {
@@ -136,7 +117,8 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
         "is_set" => return .Some(boolean(false)),
         "array.reverse" | "array.concat" | "array.flatten" | "array.slice" |
         "min" | "max" | "sort" => return array_op(op, args),
-        "+" | "-" | "*" | "/" | "%" | "sum" | "product" | "abs" => return numeric(op, args)?,
+        "ceil" | "round" | "floor" | "bits.negate" | "bits.and" | "bits.or" | "bits.xor" | "bits.lsh" | "bits.rsh" |
+        "+" | "-" | "*" | "/" | "%" | "sum" | "product" | "abs" => return numeric(op, args, mut remaining)?,
         "is_null" => return .Some(boolean(a.is_null())),
         "is_number" => return .Some(boolean(a.is_number())),
         "is_boolean" => return .Some(boolean(a.is_bool())),
@@ -192,12 +174,12 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
         _ => {
             let order = compare(a, b)
             .Some(boolean(match op {
-                "==" => order == .Equal,
-                "!=" => order != .Equal,
-                "<" => order == .Less,
-                "<=" => order != .Greater,
-                ">" => order == .Greater,
-                ">=" => order != .Less,
+                "==" | "equal" => order == .Equal,
+                "!=" | "neq" => order != .Equal,
+                "<" | "lt" => order == .Less,
+                "<=" | "lte" => order != .Greater,
+                ">" | "gt" => order == .Greater,
+                ">=" | "gte" => order != .Less,
                 _ => fail .Format,
             }))
         },

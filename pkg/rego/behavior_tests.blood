@@ -91,12 +91,12 @@ test "nested iteration preserves bindings and negation" {
     assert (query(policy, "data.p.labels", input)? ?? .Null).encode() == r#"["a/2","b/3"]"#
 }
 
-test "comparison retains large integers and refuses unsupported numbers" {
+test "comparison retains large integers and accepts decimals" {
     let policy = compile("package p\nsame := input == 9007199254740993")?
     let input = std.json.Value.parse("9007199254740992")?
     assert (query(policy, "data.p.same", input)? ?? .Null).as_bool() == .Some(false)
     let decimal = std.json.Value.parse("0.25")?
-    assert (try query(policy, "data.p.same", decimal)) is .Err(.UnsupportedNumber(_))
+    assert (query(policy, "data.p.same", decimal)? ?? .Null).as_bool() == .Some(false)
 }
 
 test "type predicates, string literals and array indexing" {
@@ -127,7 +127,7 @@ test "reject unsafe, recursive, conflicting and unsupported policies at compile 
         "default p := false\ndefault p := true", "default p := input.flag",
         "p if { a := 1; a := 2 }", "p if { }", "p if { true", "p if",
         "p := typo(input)", "p := count(1,2)", "p := input[_]",
-        "p := \"unterminated", "p := true garbage", "p := 1.2", "p := 1 +",
+        "p := \"unterminated", "p := true garbage", "p := 1.2.3", "p := 1 +",
         "p := object.get", "p := data", "p := input.é", "p if 1 in {",
     ] {
         assert (try compile("package demo\n$source")).is_err()
@@ -135,7 +135,7 @@ test "reject unsafe, recursive, conflicting and unsupported policies at compile 
     assert (try compile("package demo\n\np := missing")) is .Err(.Invalid { line: 3, .. })
 }
 
-test "arithmetic respects precedence and fails safely outside the integer domain" {
+test "arithmetic respects precedence and extends beyond signed integers" {
     let policy = compile(r#"package math
         answer := 2 + 3 * 4 - (8 / 2) % 3
         bad := 1 / input
@@ -145,8 +145,8 @@ test "arithmetic respects precedence and fails safely outside the integer domain
     "#)?
     assert (query(policy, "data.math.answer", .Null)? ?? .Null).encode() == "13"
     assert query(policy, "data.math.bad", std.json.Value.from_i64(0))?.is_none()
-    assert (try query(policy, "data.math.bad", std.json.Value.from_i64(2))) is .Err(.UnsupportedNumber(_))
-    assert (try query(policy, "data.math.overflow", .Null)) is .Err(.UnsupportedNumber(_))
+    assert (query(policy, "data.math.bad", std.json.Value.from_i64(2))? ?? .Null).encode() == "0.5"
+    assert (query(policy, "data.math.overflow", .Null)? ?? .Null).encode() == "9223372036854775808"
     assert (query(policy, "data.math.descending", .Null)? ?? .Null).encode() == "[6,4,2,0]"
     assert (try evaluate(policy, "data.math.large", .Null, std.json.Value.parse("{}")?, 50)) is .Err(.Limit)
 }

@@ -1,45 +1,92 @@
 namespace rego
 
-/// Exact integral arithmetic only. An out-of-domain value must never be
-/// rounded into a different authorization decision.
-priv fn calculate(op: str, x: i64, y: i64) -> i64 fails { Error } {
-    let value: Option<i64> = match op {
-        "+" => (try std.i64.checked_add(x, y)).ok(),
-        "-" => (try std.i64.checked_sub(x, y)).ok(),
-        "*" => (try std.i64.checked_mul(x, y)).ok(),
-        "/" => {
-            if (std.i64.checked_rem(x, y) ?? 1) != 0 { fail .UnsupportedNumber("$x / $y") }
-            (try std.i64.checked_div(x, y)).ok()
-        },
-        "%" => if y == -1 { .Some(0) } else { (try std.i64.checked_rem(x, y)).ok() },
-        _ => .None,
+priv fn decimal_math(op: str, x: Decimal, y: Decimal) -> Decimal fails { Error } {
+    if op == "+" || op == "-" {
+        if y.digits == "0" { return x.clone() }
+        if x.digits == "0" {
+            let result = y.clone()
+            if op == "-" { result.negative = !result.negative }
+            return result
+        }
+        let power = std.num.min(x.power, y.power)
+        let a = coefficient(x, power)?
+        let b = coefficient(y, power)?
+        return from_big(if op == "+" { a.add(b) } else { a.sub(b) }, power)?
     }
-    value ?? fail .UnsupportedNumber("$x $op $y")
+    if op == "*" || op == "/" {
+        let a = coefficient(x, x.power)?
+        let b = coefficient(y, y.power)?
+        if op == "*" { return from_big(a.mul(b), x.power + y.power)? }
+        // Divide exactly. Stop at a bounded precision if the quotient
+        // repeats instead of silently changing a comparison by rounding.
+        let factor = std.bigint.BigInt.from_i64(100000000)
+        let power = x.power - y.power
+        for i in 0..17 {
+            let (q, r) = a.div_rem(b) ?? fail .Format
+            if r.is_zero() { return from_big(q, power)? }
+            a = a.mul(factor)
+            power -= 8
+        }
+        fail .UnsupportedNumber("Division requires more than 128 decimal places")
+    }
+    let a = coefficient(x, 0)?
+    let b = coefficient(y, 0)?
+    let result = match op {
+        "%" => a.rem(b) ?? fail .Format,
+        "bits.and" => a.bit_and(b),
+        "bits.or" => a.bit_or(b),
+        "bits.xor" => a.bit_xor(b),
+        "bits.rsh" => a.shr(b.to_u64_checked() ?? fail .Limit),
+        "bits.lsh" => {
+            let shift = b.to_u64_checked() ?? fail .Limit
+            if shift > 13606 || a.bit_len() > 27214 { fail .Limit }
+            a.shl(shift)
+        },
+        _ => fail .Format,
+    }
+    from_big(result, 0)?
 }
 
-priv fn numeric(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> fails { Error } {
+priv fn numeric(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
     if op == "sum" || op == "product" {
         if !args[0].is_array() { return .None }
-        let total: i64 = if op == "sum" { 0 } else { 1 }
+        let total = normalized(if op == "sum" { "0" } else { "1" }, 0, false)
         for item in members(args[0]) {
-            let .Some(n) = item.as_i64() else { return .None }
-            total = calculate(if op == "sum" { "+" } else { "*" }, total, n)?
+            spend(mut remaining)?
+            if !item.is_number() { return .None }
+            total = decimal_math(if op == "sum" { "+" } else { "*" }, total, decimal_value(item))?
         }
-        return .Some(std.json.Value.from_i64(total))
+        return .Some(decimal_json(total)?)
     }
-    let .Some(x) = args[0].as_i64() else { return .None }
+    if !args[0].is_number() { return .None }
+    let x = decimal_value(args[0])
     if op == "abs" {
-        return .Some(std.json.Value.from_i64(if x < 0 { calculate("-", 0, x)? } else { x }))
+        x.negative = false
+        return .Some(decimal_json(x)?)
     }
-    let .Some(y) = args[1].as_i64() else { return .None }
-    if (op == "/" || op == "%") && y == 0 { return .None }
-    .Some(std.json.Value.from_i64(calculate(op, x, y)?))
+    if op == "ceil" || op == "floor" || op == "round" {
+        return .Some(decimal_json(integral(x, op)?)?)
+    }
+    if op == "bits.negate" {
+        if x.power < 0 { return .None }
+        return .Some(decimal_json(from_big(coefficient(x, 0)?.bit_not(), 0)?)?)
+    }
+    if !args[1].is_number() { return .None }
+    let y = decimal_value(args[1])
+    if (op == "/" || op == "%") && y.digits == "0" { return .None }
+    if (op == "%" || op.starts_with("bits.")) && (x.power < 0 || y.power < 0) { return .None }
+    if (op == "bits.lsh" || op == "bits.rsh") && y.negative { return .None }
+    .Some(decimal_json(decimal_math(op, x, y)?)?)
 }
 
 priv fn number_range(args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
-    let .Some(start) = args[0].as_i64() else { return .None }
-    let .Some(end) = args[1].as_i64() else { return .None }
-    let step = if args.len() == 3 { args[2].as_i64() ?? 0 } else { 1i64 }
+    for arg in args {
+        if !arg.is_number() { return .None }
+        if whole_i64(arg).is_none() { return big_range(args, mut remaining)? }
+    }
+    let start = whole_i64(args[0]) ?? fail .Format
+    let .Some(end) = whole_i64(args[1]) else { return .None }
+    let step = if args.len() == 3 { whole_i64(args[2]) ?? 0 } else { 1i64 }
     if step <= 0 { return .None }
     let delta = if start > end { -step } else { step }
     let result: Vec<std.json.Value> = []
@@ -54,4 +101,29 @@ priv fn number_range(args: Vec<std.json.Value>, mut remaining: u64) -> Option<st
         n = next
     }
     .Some(array(result))
+}
+
+// Keep the small-integer fast path for common ranges. In particular a
+// positive step larger than the entire interval still emits its first item.
+priv fn big_range(args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    let values: Vec<std.bigint.BigInt> = []
+    for arg in args {
+        if !arg.is_number() { return .None }
+        let n = decimal_value(arg)
+        if n.power < 0 { return .None }
+        values.push(coefficient(n, 0)?)
+    }
+    let step = if values.len() == 3 { values[2].clone() } else { std.bigint.BigInt.one() }
+    if !step.is_pos() { return .None }
+    let n = values[0].clone()
+    let end = values[1]
+    let ascending = n <= end
+    let items: Vec<std.json.Value> = []
+    loop {
+        spend(mut remaining)?
+        items.push(decimal_json(from_big(n, 0)?)?)
+        n = if ascending { n.add(step) } else { n.sub(step) }
+        if (ascending && n > end) || (!ascending && n < end) { break }
+    }
+    .Some(array(items))
 }

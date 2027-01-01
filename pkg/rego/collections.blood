@@ -30,8 +30,8 @@ priv fn array_op(op: str, args: Vec<std.json.Value>) -> Option<std.json.Value> {
             for item in members(args[1]) { items.push(item.clone()) }
         },
         "array.slice" => {
-            let .Some(start) = args[1].as_i64() else { return .None }
-            let .Some(end) = args[2].as_i64() else { return .None }
+            let .Some(start) = whole_i64(args[1]) else { return .None }
+            let .Some(end) = whole_i64(args[2]) else { return .None }
             let lo = std.num.clamp(start, 0, items.len().to_i64())
             let hi = std.num.clamp(end, lo, items.len().to_i64())
             return .Some(array(items.slice(lo.to_u64(), hi.to_u64())))

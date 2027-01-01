@@ -1,0 +1,120 @@
+namespace rego
+
+priv fn uri_decode(text: str) -> Option<str> {
+    let bytes = std.enc.percent_decode_bytes(std.bytes.of_str(text).view_of()) ?? return .None
+    .Some(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+// Go's URL.RawPath is populated only when the original path differs
+// from the default escaping of the decoded path.
+priv fn uri_path(path: str) -> str {
+    let result = ""
+    for c in path.chars() {
+        let ch = std.text.from_scalar(c)
+        if std.text.is_ascii_alnum(ch.byte(0)) || "-._~$&+,/:;=@".contains(ch) { result.push(ch) }
+        else { std.enc.push_percent(mut result, ch, .Component) }
+    }
+    result
+}
+
+priv struct Authority { host: str, port: str }
+
+priv fn uri_authority(raw: str) -> Option<Authority> {
+    let start = 0u64
+    for i in 0..raw.len() { if raw.byte(i) == '@' { start = i + 1 } }
+    if start > 0 {
+        let user = raw[0..start - 1]
+        for c in user.chars() {
+            let ch = std.text.from_scalar(c)
+            if !std.text.is_ascii_alnum(ch.byte(0)) && !"-._:~!$&'()*+,;=%@".contains(ch) { return .None }
+        }
+        if uri_decode(user).is_none() { return .None }
+    }
+    let authority = raw[start..].clone()
+    let host = authority.clone()
+    let port = ""
+    if authority.starts_with("[") {
+        let end = authority.find("]") ?? return .None
+        host = authority[1..end].clone()
+        if end + 1 < authority.len() {
+            if authority.byte(end + 1) != ':' { return .None }
+            port = authority[end + 2..].clone()
+        }
+    } else if (try authority.find(":")).ok() is .Some(colon) {
+        host = authority[0..colon].clone()
+        port = authority[colon + 1..].clone()
+    }
+    if !port.is_empty() && !decimal_id(port) { return .None }
+    for c in host.chars() {
+        let ch = std.text.from_scalar(c)
+        if ch.len() == 1 && !std.text.is_ascii_alnum(ch.byte(0)) && !"-._~!$&'()*+,;=:[]%".contains(ch) { return .None }
+    }
+    // Percent escapes may encode non-ASCII host bytes or a zone separator.
+    let i = 0u64
+    while i < host.len() {
+        if host.byte(i) == '%' {
+            if i + 2 >= host.len() || host.byte(i + 1) >= 128 || host.byte(i + 2) >= 128 { return .None }
+            let .Some(n) = ip_number(host[i + 1..i + 3], 16) else { return .None }
+            if n < 128 && n != 37 { return .None }
+            i += 3
+        } else { i += 1 }
+    }
+    let .Some(decoded) = uri_decode(host) else { return .None }
+    .Some(Authority { host: decoded.clone(), port })
+}
+
+priv fn parse_uri(s: str) -> Option<std.json.Value> {
+    let hash = s.find("#") ?? s.len()
+    let fragment = ""
+    if hash < s.len() {
+        let .Some(part) = uri_decode(s[hash + 1..].clone()) else { return .None }
+        fragment = part.clone()
+    }
+    for i in 0..hash { if s.byte(i) < 32 || s.byte(i) == 127 { return .None } }
+    let question = s[0..hash].find("?") ?? hash
+    let query = if question < hash { s[question + 1..hash].clone() } else { "" }
+    let rest = s[0..question].clone()
+    let scheme = ""
+    let colon = rest.find(":") ?? rest.len()
+    if colon < (rest.find("/") ?? rest.len()) {
+        if colon == 0 || !std.text.is_ascii_alpha(rest.byte(0)) { return .None }
+        for i in 1..colon {
+            let b = rest.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return .None }
+        }
+        scheme = std.text.lower(rest[0..colon])
+        rest = rest[colon + 1..].clone()
+    }
+    let authority = Authority { host: "", port: "" }
+    if rest.starts_with("//") && (!scheme.is_empty() || !rest.starts_with("///")) {
+        let tail = rest[2..].clone()
+        let end = tail.find("/") ?? tail.len()
+        let .Some(parsed) = uri_authority(tail[0..end].clone()) else { return .None }
+        authority = parsed.clone()
+        rest = tail[end..].clone()
+    } else if !scheme.is_empty() && !rest.starts_with("/") {
+        // Opaque URIs expose the scheme but have no hierarchical path.
+        rest = ""
+    }
+    let .Some(path) = uri_decode(rest) else { return .None }
+    let raw_path = if uri_path(path) == rest { path.clone() } else { rest.clone() }
+    let names = ["scheme", "hostname", "port", "path", "raw_path", "raw_query", "fragment"]
+    let parts = [scheme, authority.host, authority.port, path.clone(), raw_path, query, fragment]
+    let fields: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for i in 0..7 {
+        if parts[i].is_empty() { continue }
+        fields.push(names[i].clone())
+        values.push(string(parts[i]))
+    }
+    .Some(.Object { keys: fields.items, values: values.items })
+}
+
+priv fn uri_op(op: str, value: std.json.Value) -> Option<std.json.Value> {
+    if op == "uri.is_valid" {
+        let s = value.as_str() ?? ""
+        return .Some(boolean(!s.is_empty() && parse_uri(s).is_some()))
+    }
+    let .Some(s) = value.as_str() else { return .None }
+    parse_uri(s)
+}

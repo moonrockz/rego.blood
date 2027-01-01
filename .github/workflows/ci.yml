@@ -37,6 +37,7 @@ jobs:
         run: |
           opa version
           blood build eval.main --release -o "$RUNNER_TEMP/eval"
+          python3 conformance/test_decisions.py
           python3 conformance/compare.py "$RUNNER_TEMP/eval"
       - name: Fetch OPA v1.23.0 test cases
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -55,7 +55,7 @@ priv fn duration_ns(s: str) -> Option<i64> {
 }
 
 priv fn time_operand(value: std.json.Value) -> Option<i64> fails { Error } {
-    if !value.is_array() { return value.as_i64() }
+    if !value.is_array() { return whole_i64(value) }
     if value.len() > 1 {
         let zone = value.at(1) ?? return .None
         let .Some(name) = zone.as_str() else { return .None }
@@ -64,7 +64,7 @@ priv fn time_operand(value: std.json.Value) -> Option<i64> fails { Error } {
         }
     }
     if value.len() > 2 && !(value.at(2) ?? .Null).is_str() { return .None }
-    (value.at(0) ?? .Null).as_i64()
+    whole_i64((value.at(0) ?? .Null))
 }
 
 priv fn parse_instant(layout: str, s: str) -> Option<i64> fails { Error } {
@@ -89,9 +89,9 @@ priv fn parse_instant(layout: str, s: str) -> Option<i64> fails { Error } {
 }
 
 priv fn shift_date(dt: std.time.DateTime, args: Vec<std.json.Value>) -> Option<i64> {
-    let .Some(years) = args[1].as_i64() else { return .None }
-    let .Some(months) = args[2].as_i64() else { return .None }
-    let .Some(days) = args[3].as_i64() else { return .None }
+    let .Some(years) = whole_i64(args[1]) else { return .None }
+    let .Some(months) = whole_i64(args[2]) else { return .None }
+    let .Some(days) = whole_i64(args[3]) else { return .None }
     let count = std.i64.checked_mul(years, 12) ?? return .None
     count = std.i64.checked_add(count, months) ?? return .None
     // Start at the first of the target month, then overflow excess days

@@ -110,8 +110,8 @@ test "unit conversions keep integer precision and distinguish milli from mega" {
     assert (query(policy, "data.p.bytes", string("3.2E2MiB"))? ?? .Null).encode() == "335544320"
     assert (query(policy, "data.p.amount", string("1000m"))? ?? .Null).encode() == "1"
     assert (query(policy, "data.p.amount", string("1M"))? ?? .Null).encode() == "1000000"
-    assert (try query(policy, "data.p.amount", string("1m"))) is .Err(.UnsupportedNumber(_))
-    assert (try query(policy, "data.p.bytes", string("10EiB"))) is .Err(.UnsupportedNumber(_))
+    assert (query(policy, "data.p.amount", string("1m"))? ?? .Null).encode() == "0.001"
+    assert (query(policy, "data.p.bytes", string("10EiB"))? ?? .Null).encode() == "11529215046068469760"
     for source in ["1.2.3k", "", "5 KB", "MB", "bad"] {
         assert query(policy, "data.p.bytes", string(source))?.is_none()
     }

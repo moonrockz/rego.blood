@@ -72,6 +72,16 @@ blood run eval.main -- examples/access.rego data.access examples/access.json
 # All defined documents, including allow, preview and the filtered audit record
 ```
 
+The [workload policy](examples/workload.rego) reads an artifact URI, matches
+the path against a release pattern and reports missing labels. The [example
+input](examples/workload.json) requests exactly 1.5 CPU cores. Change
+`750m` to `751m` to exceed the limit.
+
+```sh
+blood run eval.main -- examples/workload.rego data.workload.allow examples/workload.json
+# true
+```
+
 The CLI accepts `POLICY.rego data.package.rule INPUT.json [DATA.json [MORE.rego ...]]`.
 A package path such as `data.access` returns its defined documents and omits functions.
 Supply a file containing `{}` for empty base data when passing extra modules.
@@ -141,21 +151,26 @@ test "only reviewers may approve" {
 | Bodies | Ordered `:=` bindings, `=` with name, array and object patterns, function output operands, `some` and `every` over values or key/value pairs, `not`, comparisons and `in` |
 | Logic | Import `future.keywords.and` or `future.keywords.or` for logical conditions. Blocks have local bindings. `and` binds more tightly than `or` |
 | Comprehensions | Arrays, sets and objects with string keys, including nested queries over outer variables |
-| Values | JSON null, booleans, strings, signed 64-bit integers, arrays, objects with quoted string keys, set literals and `set()` |
+| Values | JSON null, booleans, strings, integers and decimals with optional exponents, arrays, objects with quoted string keys, set literals and `set()` |
 | References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access, `input.items[i]` and `input.items[_]` iteration in positive body expressions |
 | Overrides | `with input as value`, dotted input and base-data fields, matching leaf documents, and scoped function replacements with a value or a function of matching arity |
-| Arithmetic | Integer `to_number`, checked `+`, `-`, `*`, exact `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
-| Quantities | `units.parse` and `units.parse_bytes` for decimal and binary prefixes with checked integer intermediates |
+| Arithmetic | `to_number`, `round`, `ceil`, `floor`, checked `+`, `-`, `*`, exact `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
+| Quantities | `units.parse` and `units.parse_bytes` for decimal and binary prefixes, including fractional amounts |
+| Bitwise operations | `bits.and`, `bits.or`, `bits.xor`, `bits.negate`, `bits.lsh`, `bits.rsh` |
+| Sets | Difference (`-`), intersection (`&`), union (`&#124;`), `intersection` and `union` on literal sets of sets |
+| Traversal | `walk(document, [path, value])` over JSON documents, key-value membership with `key, value in collection` |
 | Collections | `count`, `sort`, `min`, `max`, `object.get` with a key or path, `array.concat`, `array.slice`, `array.reverse`, `array.flatten` |
 | Objects | `object.keys`, `object.union`, `object.union_n`, `object.filter`, `object.remove`, `object.subset` |
 | Networks | `net.cidr_is_valid`, `net.cidr_contains`, `net.cidr_intersects`, `net.cidr_contains_matches`, `net.cidr_merge` and `net.cidr_expand` for IPv4 and IPv6 |
 | JSON | `json.filter`, `json.remove`, `json.is_valid`, `json.marshal`, `json.marshal_with_options`, `json.unmarshal` |
 | Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
 | Time | `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns` and RFC 3339 layouts for `time.parse_ns` |
+| Regular expressions | `regex.match`, `regex.is_valid`, `regex.find_n`, `regex.find_all_string_submatch_n`, `regex.split`, `regex.replace`, `regex.template_match` |
+| URIs | `uri.parse` and `uri.is_valid` for absolute and relative references |
 | Matching | `glob.match` with delimiters, wildcards, alternatives and character classes, `semver.is_valid`, `semver.compare` |
 | Encodings | `base64`, `base64url` and `hex` encode/decode, `base64.is_valid`, `base64url.encode_no_pad`, `json.pointer_escape`, `urlquery` string and object encode/decode |
 | Strings | `startswith`, `endswith`, `contains`, `concat`, `upper`, `lower`, `substring`, `indexof`, `indexof_n`, `replace`, `strings.replace_n`, `split`, trim functions, `strings.count`, `strings.reverse`, `strings.split_n`, `strings.any_prefix_match`, `strings.any_suffix_match` |
-| Formatting | Quoted and raw multiline strings, interpolation such as `$"Hello {input.name}"`, `format_int`, `sprintf` with %s, %d, %x, %X, %v, %% and zero-padded integers |
+| Formatting | Quoted and raw multiline strings, interpolation such as `$"Hello {input.name}"`, `format_int`, `sprintf` with %s, %d, %x, %X, %v, %f, %%, width and selected precision formats |
 | Types | `type_name`, `is_string`, `is_number`, `is_boolean`, `is_array`, `is_object`, `is_null`, `is_set` on JSON values |
 
 A single fresh name on either side of `=` binds to the other expression.
@@ -164,9 +179,22 @@ Each `[_]` scans independently. Use sets for membership, indexing by value,
 equality, iteration and aggregates. Sets are distinct from arrays during
 evaluation and become arrays on JSON export. Functions accept JSON values.
 Use dotted references to read set fields directly. Missing references and most built-in type
-mismatches yield undefined. Numeric inputs with fractions or exponents are
-rejected even in unused fields. Overflow and fractional quotients raise
-`UnsupportedNumber`. Division by zero is undefined. Metadata comments are ignored.
+mismatches yield undefined. Metadata comments are ignored.
+
+Numeric comparisons and arithmetic use exact decimal digits and Blood big
+integers. For example, `0.1 + 0.2 == 0.3` succeeds. A value supports up to
+4,096 significant digits and a normalized decimal exponent from −32,768 to
+32,768. Aligning operands can add up to 4,096 zeros. Division by zero is
+undefined. A repeating quotient such as `1 / 3` or a division needing more
+than 128 extra decimal places raises `UnsupportedNumber`. The `%f` formatter
+uses binary64 rounding and supports up to 18 decimal places.
+
+Regex patterns support Unicode literals, ranges, anchors, alternation,
+numbered captures, greedy and lazy repetitions, and the i, m and s flags.
+The matcher charges the evaluation budget. Patterns are limited to 4,096
+bytes and 32 captures. Named groups, Unicode properties and POSIX classes
+remain unsupported. Some unsupported syntax raises `UnsupportedRegex` and
+invalid patterns generally yield undefined, or false for `regex.is_valid`.
 
 Calendar operations use UTC. Supply an instant through input, or use
 `with time.now_ns as instant` for a scoped replacement. Unmocked calls to
@@ -176,9 +204,9 @@ expansion is limited to 65,536 addresses and the remaining evaluation budget.
 
 The engine does not yet support arbitrary query expressions,
 statement reordering, general two-way unification, arbitrary nested
-sets, regex or the OPA Wasm ABI. Numeric values and intermediate
-calculations must fit signed 64-bit integers. Quantity strings can contain a
-decimal or exponent. Only `units.parse_bytes` truncates fractional results. The parser and built-in diagnostics can differ from OPA.
+sets or the OPA Wasm ABI. Quantity strings can contain a decimal or
+exponent. Only `units.parse_bytes` truncates fractional results. The parser
+and built-in diagnostics can differ from OPA.
 A policy can have up to 64 modules of 64 KiB each, 1 MiB of combined source
 and 64 statements per body. Nesting limits
 apply to parsing, evaluation and JSON. Steps charge rule branches, expression
@@ -203,7 +231,7 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-1,504 of 2,538 cases in OPA 1.23.0. Another 708 return errors and 326
+1,763 of 2,538 cases in OPA 1.23.0. Another 470 return errors and 305
 are outside the adapter.
 
 ## Website

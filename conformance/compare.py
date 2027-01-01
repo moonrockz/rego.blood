@@ -6,8 +6,9 @@ import subprocess
 import sys
 import tempfile
 
+from decisions import UNDEFINED, canonical, decode
+
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
-UNDEFINED = object()
 
 
 def run(*command):
@@ -23,20 +24,12 @@ def compare(binary, policy, query, path, data=None, *, partial=False, modules=()
     for module in modules:
         blood.append(module)
         opa.extend(["-d", module])
-    result = json.loads(run(*opa, query)).get("result", [])
+    result = decode(run(*opa, query)).get("result", [])
     expected = result[0]["expressions"][0]["value"] if result else UNDEFINED
     output = run(*blood)
-    actual = UNDEFINED if output == "undefined" else json.loads(output)
+    actual = UNDEFINED if output == "undefined" else decode(output)
 
-    # Compare JSON types strictly (Python otherwise equates True and 1).
-    def canonical(value):
-        if value is UNDEFINED:
-            return "undefined"
-        if partial:
-            return sorted(json.dumps(item, sort_keys=True) for item in value)
-        return json.dumps(value, sort_keys=True)
-
-    if canonical(expected) != canonical(actual):
+    if canonical(expected, partial) != canonical(actual, partial):
         raise AssertionError(f"{query} for {path.read_text()}: OPA {expected!r}, Blood {actual!r}")
 
 
@@ -136,6 +129,43 @@ def main(binary, root):
         for rule in ("valid", "merged"):
             compare(binary, policy, f"data.networks.{rule}", path, partial=rule == "merged")
             count += 1
+
+    workload = json.loads((EXAMPLES / "workload.json").read_text())
+    for changes in (
+        {},
+        {"containers": [{"cpu": "500m"}, {"cpu": "1001m"}]},
+        {"containers": [{"cpu": "bad"}]},
+        {"containers": [{"cpu": "0.1"}, {"cpu": "0.2"}]},
+        {"containers": []},
+        {"labels": {"team": "ops", "service": ""}},
+        {"artifact": "https://releases.example.org/builds/lander%2Fv12.tar"},
+        {"artifact": "https://releases.example.org/builds/lander/v2.tar?source=ci"},
+        {"artifact": "https://releases.example.org/builds/lander/v2.tar.bak"},
+        {"artifact": "https://other.example.org/builds/lander/v2.tar"},
+    ):
+        path.write_text(json.dumps(workload | changes))
+        for rule in ("allow", "missing", "cpu"):
+            compare(binary, EXAMPLES / "workload.rego", f"data.workload.{rule}", path,
+                    partial=rule == "missing")
+            count += 1
+
+    # Exercise each pattern against every text in a single query, including
+    # zero-width matches at boundaries and repeated optional captures.
+    policy.write_text("""package patterns
+        results := [[regex.find_all_string_submatch_n(input.pattern, s, -1),
+                     regex.split(input.pattern, s),
+                     regex.replace(s, input.pattern, "$1:$0")] | some s in input.texts]
+    """)
+    texts = ["", "aaa", "aaabccc", "abcabc", "abcd-42", "fée", "a\nabc", "ABC", "日abc日", "abc123", " x "]
+    for pattern in (
+        "a|aa", "(aa|a)+", "^$", "^", "$", "(a+)?(b*)", "ab.*?c", r"(\w+)(\s+)?",
+        r"\b\w+\b", "[é日]+", "(?i)abc", "a{0,3}", "a{2,4}?", "a{2,}", "[^a]+",
+        ".*?", "", "x*", "(?m)^.", "(?:ab|bc)*", "([a-z]+)-([0-9]+)", r"\d+",
+        "(a*)*", "(a|b)*", "[a-zA-Z]+", "(ab)?c*", "(a)?a+", "[0-9]+|abc",
+    ):
+        path.write_text(json.dumps(dict(pattern=pattern, texts=texts)))
+        compare(binary, policy, "data.patterns.results", path)
+        count += 1
     print(f"{count} decisions matched OPA")
 
 

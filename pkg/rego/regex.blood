@@ -1,0 +1,264 @@
+namespace rego
+
+// Each instruction has explicit successors, with the preferred alternative
+// first. The program is built backwards from a shared accept instruction.
+priv enum ReInst {
+    Accept
+    Match(ReClass, u64)
+    Check(str, u64)
+    Mark(u64, u64)
+    Fork(u64, u64)
+}
+
+priv fn re_compile(node: ReNode, next: u64, mut code: Vec<ReInst>, mut remaining: u64) -> u64 fails { Error } {
+    spend(mut remaining)?
+    if code.len() >= 4096 { fail .Limit }
+    let pc = code.len()
+    match node {
+        .Consume(class) => code.push(.Match(class.clone(), next)),
+        .Assert(kind) => code.push(.Check(kind.clone(), next)),
+        .Group(id, body) => {
+            code.push(.Mark(id * 2 + 1, next))
+            let entry = re_compile(body[0], pc, mut code, mut remaining)?
+            pc = code.len()
+            code.push(.Mark(id * 2, entry))
+        },
+        .Sequence(nodes) | .Choice(nodes) => {
+            pc = next
+            let i = nodes.len()
+            while i > 0 {
+                i -= 1
+                if node is .Sequence(_) { pc = re_compile(nodes[i], pc, mut code, mut remaining)? }
+                else {
+                    let entry = re_compile(nodes[i], next, mut code, mut remaining)?
+                    if i + 1 == nodes.len() { pc = entry }
+                    else { code.push(.Fork(entry, pc)); pc = code.len() - 1 }
+                }
+            }
+        },
+        .Repeat(min, max, lazy, body) => {
+            pc = next
+            if max == 1001 {
+                pc = code.len()
+                code.push(.Accept)
+                let entry = re_compile(body[0], pc, mut code, mut remaining)?
+                code[pc] = if lazy { .Fork(next, entry) } else { .Fork(entry, next) }
+            } else {
+                for i in min..max {
+                    let entry = re_compile(body[0], pc, mut code, mut remaining)?
+                    code.push(if lazy { .Fork(next, entry) } else { .Fork(entry, next) })
+                    pc = code.len() - 1
+                }
+            }
+            for i in 0..min { pc = re_compile(body[0], pc, mut code, mut remaining)? }
+        },
+    }
+    pc
+}
+
+priv fn re_in_range(r: ReRange, ch: str) -> bool {
+    match r.low {
+        "\\d" | "\\D" => re_digit(ch) == (r.low == "\\d"),
+        "\\w" | "\\W" => re_word(ch) == (r.low == "\\w"),
+        "\\s" | "\\S" => (" \t\n\r\u{c}".contains(ch)) == (r.low == "\\s"),
+        _ => std.text.cmp(r.low, ch) != .Greater && std.text.cmp(ch, r.high) != .Greater,
+    }
+}
+
+priv fn re_accepts(class: ReClass, ch: str, mut remaining: u64) -> bool fails { Error } {
+    for r in class.ranges {
+        spend(mut remaining)?
+        if re_in_range(r, ch) || (class.fold && (re_in_range(r, std.text.lower(ch)) || re_in_range(r, std.text.upper(ch)))) {
+            return !class.invert
+        }
+    }
+    class.invert
+}
+
+priv fn re_assertion(kind: str, chars: Vec<str>, pos: u64) -> bool {
+    let left = if pos == 0 { "" } else { chars[pos - 1].clone() }
+    let right = chars.get_cloned(pos) ?? ""
+    match kind {
+        "start" => pos == 0, "end" => pos == chars.len(),
+        "line-start" => pos == 0 || left == "\n",
+        "line-end" => pos == chars.len() || right == "\n",
+        _ => (re_word(left) != re_word(right)) == (kind == "b"),
+    }
+}
+
+priv struct ReThread { pc: u64, pos: u64, captures: Vec<u64> }
+priv struct ReProgram { code: Vec<ReInst>, entry: u64, blank: Vec<u64> }
+
+// Captures cannot affect future transitions. Visiting a (pc, position)
+// pair only once rules out exponential backtracking and empty-match loops.
+priv fn re_search(program: ReProgram, chars: Vec<str>, start: u64, mut remaining: u64) -> Option<Vec<u64>> fails { Error } {
+    let visited: Set<u64> = Set.new()
+    let pending: Vec<ReThread> = []
+    for first in start..(chars.len() + 1) {
+        let initial = program.blank.clone()
+        initial[0] = first
+        pending.push(ReThread { pc: program.entry, pos: first, captures: initial })
+        while !pending.is_empty() {
+            let thread = pending.pop() ?? fail .Format
+            loop {
+                spend(mut remaining)?
+                if !visited.insert(thread.pos * program.code.len() + thread.pc) { break }
+                match program.code[thread.pc] {
+                    .Accept => {
+                        thread.captures[1] = thread.pos
+                        return .Some(thread.captures)
+                    },
+                    .Mark(slot, next) => { thread.captures[slot] = thread.pos; thread.pc = next },
+                    .Fork(left, right) => {
+                        pending.push(ReThread { pc: right, pos: thread.pos, captures: thread.captures.clone() })
+                        thread.pc = left
+                    },
+                    .Check(kind, next) => {
+                        if !re_assertion(kind, chars, thread.pos) { break }
+                        thread.pc = next
+                    },
+                    .Match(class, next) => {
+                        if thread.pos == chars.len() || !re_accepts(class, chars[thread.pos], mut remaining)? { break }
+                        thread.pos += 1
+                        thread.pc = next
+                    },
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn re_template(pattern: str, start: str, end: str) -> Option<str> {
+    if start.len() != 1 || end.len() != 1 || start == end { return .None }
+    let out = "^"
+    let level = 0u64
+    for ch in scalars(pattern) {
+        if ch == start {
+            level += 1
+            out.push(if level == 1 { "(" } else { ch.clone() })
+        } else if ch == end {
+            if level == 0 { return .None }
+            level -= 1
+            out.push(if level == 0 { ")" } else { ch.clone() })
+        } else {
+            if level == 0 && "\\.+*?()|[]{}^$".contains(ch) { out.push("\\") }
+            out.push(ch)
+        }
+    }
+    if level != 0 { return .None }
+    .Some("$out$")
+}
+
+priv fn re_replace(mut out: str, replacement: Vec<str>, groups: Vec<str>, mut remaining: u64) fails { Error } {
+    let i = 0u64
+    while i < replacement.len() {
+        spend(mut remaining)?
+        let ch = replacement[i]
+        i += 1
+        if ch != "$" || i == replacement.len() { out.push(ch); continue }
+        if replacement[i] == "$" { out.push("$"); i += 1; continue }
+        let braced = replacement[i] == "{"
+        let start = if braced { i + 1 } else { i }
+        let end = start
+        let index = 0u64
+        while end < replacement.len() && re_word(replacement[end]) {
+            let digit = replacement[end]
+            if !re_digit(digit) || (end > start && replacement[start] == "0") { index = groups.len() }
+            else if index < groups.len() { index = index * 10 + (digit.byte(0).to_u64() - 48) }
+            end += 1
+        }
+        if start == end || (braced && replacement.get_cloned(end) != .Some("}")) { out.push("$"); continue }
+        if index < groups.len() {
+            if out.len() + groups[index].len() > 1048576 { fail .Limit }
+            out.push(groups[index])
+        }
+        i = if braced { end + 1 } else { end }
+    }
+}
+
+priv fn regex_op(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    let replace = op == "regex.replace"
+    let valid = op == "regex.is_valid"
+    let .Some(source) = args[if replace { 1 } else { 0 }].as_str() else {
+        if valid { return .Some(boolean(false)) }
+        return .None
+    }
+    if source.len() > 4096 { fail .Limit }
+    let pattern = source.clone()
+    if op == "regex.template_match" {
+        let .Some(start) = args[2].as_str() else { return .None }
+        let .Some(end) = args[3].as_str() else { return .None }
+        let .Some(tpl) = re_template(pattern, start, end) else { return .None }
+        pattern = tpl.clone()
+    }
+    let p = ReParser { tokens: scalars(pattern) }
+    let parsed = re_expression(mut p, 0)?
+    if valid { return .Some(boolean(parsed.is_some() && p.pos == p.tokens.len())) }
+    let .Some(node) = parsed else { return .None }
+    if p.pos != p.tokens.len() { return .None }
+    let code: Vec<ReInst> = [.Accept]
+    let entry = re_compile(node, 0, mut code, mut remaining)?
+    let blank: Vec<u64> = []
+    for i in 0..(2 * (p.groups + 1)) { blank.push(0) }
+    let program = ReProgram { code, entry, blank }
+    let .Some(text) = args[if replace { 0 } else { 1 }].as_str() else { return .None }
+    if text.len() > 1048576 { fail .Limit }
+    let chars = scalars(text)
+    if op == "regex.match" || op == "regex.template_match" {
+        return .Some(boolean(re_search(program, chars, 0, mut remaining)?.is_some()))
+    }
+    let split = op == "regex.split"
+    let replacement: Vec<str> = []
+    let limit = -1i64
+    if replace {
+        let .Some(s) = args[2].as_str() else { return .None }
+        if s.len() > 1048576 { fail .Limit }
+        replacement = scalars(s)
+    } else if !split {
+        let .Some(n) = whole_i64(args[2]) else { return .None }
+        limit = n
+    }
+    let offsets: Vec<u64> = [0]
+    for ch in chars { offsets.push(offsets[offsets.len() - 1] + ch.len()) }
+    let result: Vec<std.json.Value> = []
+    let out = ""
+    let pos = 0u64
+    let previous = 0u64
+    let empty_end = false
+    while pos <= chars.len() && limit != 0 {
+        let .Some(match_at) = re_search(program, chars, pos, mut remaining)? else { break }
+        let lo = match_at[0]
+        let hi = match_at[1]
+        let empty = lo == hi
+        pos = if empty { hi + 1 } else { hi }
+        if empty && lo != 0 && lo == previous { continue }
+        if split {
+            if hi > 0 { result.push(string(text[offsets[previous]..offsets[lo]].clone())) }
+            empty_end = empty && hi == chars.len()
+        } else {
+            let groups: Vec<str> = []
+            for i in 0..(match_at.len() / 2) {
+                groups.push(text[offsets[match_at[i * 2]]..offsets[match_at[i * 2 + 1]]].clone())
+            }
+            if replace {
+                out.push(text[offsets[previous]..offsets[lo]])
+                re_replace(mut out, replacement, groups, mut remaining)?
+            } else if op == "regex.find_n" { result.push(string(groups[0])) }
+            else {
+                let row: Vec<std.json.Value> = []
+                for group in groups { row.push(string(group)) }
+                result.push(array(row))
+            }
+        }
+        previous = hi
+        if limit > 0 { limit -= 1 }
+    }
+    if replace {
+        out.push(text[offsets[previous]..])
+        if out.len() > 1048576 { fail .Limit }
+        return .Some(string(out))
+    }
+    if split && (!empty_end || (text.is_empty() && !pattern.is_empty())) { result.push(string(text[offsets[previous]..].clone())) }
+    .Some(array(result))
+}

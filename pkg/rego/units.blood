@@ -7,7 +7,7 @@ priv fn quantity(value: std.json.Value, bytes: bool) -> Option<std.json.Value> f
     let s = raw.replace("\"", "")
     let negative = s.starts_with("-")
     let pos = if negative || s.starts_with("+") { 1u64 } else { 0u64 }
-    let amount = 0i64
+    let amount = ""
     let power = 0i64
     let decimal = false
     let digits = false
@@ -16,8 +16,7 @@ priv fn quantity(value: std.json.Value, bytes: bool) -> Option<std.json.Value> f
         if c == '.' && !decimal { decimal = true }
         else if std.text.is_ascii_digit(c) {
             digits = true
-            let digit = c.to_i64() - 48
-            amount = calculate("+", calculate("*", amount, 10)?, if negative { -digit } else { digit })?
+            amount.push(s[pos..pos + 1])
             if decimal { power -= 1 }
         } else { break }
         pos += 1
@@ -52,19 +51,15 @@ priv fn quantity(value: std.json.Value, bytes: bool) -> Option<std.json.Value> f
         "t" | "ti" => 4, "p" | "pi" => 5, "e" | "ei" => 6,
         _ => return .None,
     }
+    let n = normalized(amount, power, negative)
+    if !supported(n) { return .None }
     if unit.ends_with("i") {
-        for _ in 0..order { amount = calculate("*", amount, 1024)? }
-    } else if !bytes && suffix == "m" { power -= 3 }
-    else { power += order * 3 }
-    // These loops end on overflow or zero even for extreme exponents.
-    while power > 0 && amount != 0 {
-        amount = calculate("*", amount, 10)?
-        power -= 1
-    }
-    while power < 0 && amount != 0 {
-        if !bytes && amount % 10 != 0 { fail .UnsupportedNumber(raw.clone()) }
-        amount = amount / 10
-        power += 1
-    }
-    .Some(std.json.Value.from_i64(amount))
+        let multiplier = std.bigint.BigInt.from_i64(1024)
+        let mantissa = coefficient(n, n.power)?
+        for _ in 0..order { mantissa = mantissa.mul(multiplier) }
+        n = from_big(mantissa, n.power)?
+    } else if !bytes && suffix == "m" { n.power -= 3 }
+    else { n.power += order * 3 }
+    if bytes { n = integral(n, "truncate")? }
+    .Some(decimal_json(n)?)
 }

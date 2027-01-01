@@ -1,0 +1,125 @@
+namespace rego
+
+// Exact base-ten value. Removing leading and trailing zeroes lets comparisons
+// work directly on significant digits without expanding large exponents.
+priv struct Decimal {
+    digits: str
+    power: i64
+    negative: bool
+}
+
+priv fn normalized(digits: str, power: i64, negative: bool) -> Decimal {
+    let start = 0u64
+    let end = digits.len()
+    while start < end && digits.byte(start) == '0' { start += 1 }
+    if start == end { return Decimal { digits: "0", power: 0, negative: false } }
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    Decimal { digits: digits[start..end].clone(), power: power + (digits.len() - end).to_i64(), negative }
+}
+
+// The JSON parser has checked the grammar. Saturate huge exponents before
+// the domain check so a long exponent can never overflow an intermediate.
+priv fn decimal_value(value: std.json.Value) -> Decimal {
+    let s = value.encode()
+    let negative = s.starts_with("-")
+    let pos = if negative { 1u64 } else { 0u64 }
+    let digits = ""
+    let point = false
+    let power = 0i64
+    while pos < s.len() {
+        let ch = s.byte(pos)
+        if ch == 'e' || ch == 'E' { break }
+        if ch == '.' { point = true }
+        else {
+            digits.push(s[pos..pos + 1])
+            if point { power -= 1 }
+        }
+        pos += 1
+    }
+    if pos < s.len() {
+        pos += 1
+        let minus = s.byte(pos) == '-'
+        if minus || s.byte(pos) == '+' { pos += 1 }
+        let exponent = 0i64
+        while pos < s.len() && exponent < 1000000 {
+            exponent = exponent * 10 + s.byte(pos).to_i64() - 48
+            pos += 1
+        }
+        power += if minus { -exponent } else { exponent }
+    }
+    normalized(digits, power, negative)
+}
+
+priv fn supported(n: Decimal) -> bool {
+    n.digits.len() <= 4096 && n.power >= -32768 && n.power <= 32768
+}
+
+priv fn magnitude_order(x: Decimal, y: Decimal) -> Ordering {
+    if x.digits == "0" { return if y.digits == "0" { .Equal } else { .Less } }
+    if y.digits == "0" { return .Greater }
+    let width = (x.power + x.digits.len().to_i64()).cmp(y.power + y.digits.len().to_i64())
+    if width != .Equal { return width }
+    std.text.cmp(x.digits, y.digits)
+}
+
+priv fn compare_numbers(a: std.json.Value, b: std.json.Value) -> Ordering {
+    if a.as_i64() is .Some(i) && b.as_i64() is .Some(j) { return i.cmp(j) }
+    let x = decimal_value(a)
+    let y = decimal_value(b)
+    if x.negative != y.negative { return if x.negative { .Less } else { .Greater } }
+    if x.negative { return magnitude_order(y, x) }
+    magnitude_order(x, y)
+}
+
+priv fn zeros(n: u64) -> str {
+    let result = ""
+    for i in 0..n { result.push("0") }
+    result
+}
+
+priv fn decimal_text(n: Decimal) -> str {
+    let sign = if n.negative { "-" } else { "" }
+    let point = n.digits.len().to_i64() + n.power
+    if n.power > 4096 || n.power < -4096 { return "$sign${n.digits}e${n.power}" }
+    if n.power >= 0 { return "$sign${n.digits}${zeros(n.power.to_u64())}" }
+    if point <= 0 { return "${sign}0.${zeros((-point).to_u64())}${n.digits}" }
+    "$sign${n.digits[0..point.to_u64()]}.${n.digits[point.to_u64()..]}"
+}
+
+priv fn decimal_json(n: Decimal) -> std.json.Value fails { Error } {
+    if !supported(n) { fail .UnsupportedNumber("Decimal limit exceeded") }
+    std.json.Value.parse(decimal_text(n)) ?? fail .Format
+}
+
+priv fn coefficient(n: Decimal, power: i64) -> std.bigint.BigInt fails { Error } {
+    let delta = n.power - power
+    if delta < 0 || delta > 4096 { fail .UnsupportedNumber("Decimal alignment limit exceeded") }
+    let value = std.bigint.BigInt.parse("${n.digits}${zeros(delta.to_u64())}") ?? fail .Format
+    if n.negative { return value.neg() }
+    value
+}
+
+priv fn from_big(n: std.bigint.BigInt, power: i64) -> Decimal fails { Error } {
+    let result = normalized(n.abs().to_str(), power, n.is_neg())
+    if !supported(result) { fail .UnsupportedNumber("Decimal limit exceeded") }
+    result
+}
+
+priv fn integral(n: Decimal, mode: str) -> Decimal fails { Error } {
+    if n.power >= 0 { return n.clone() }
+    let point = n.digits.len().to_i64() + n.power
+    let more = (mode == "floor" && n.negative) || (mode == "ceil" && !n.negative) ||
+        (mode == "round" && point >= 0 && n.digits.byte(point.to_u64()) >= '5')
+    let part = if point <= 0 { "0" } else { n.digits[0..point.to_u64()].clone() }
+    if !more { return normalized(part, 0, n.negative) }
+    let num = std.bigint.BigInt.parse(part) ?? fail .Format
+    normalized(num.add(std.bigint.BigInt.one()).to_str(), 0, n.negative)
+}
+
+priv fn whole_i64(v: std.json.Value) -> Option<i64> {
+    if !v.is_number() { return .None }
+    if v.as_i64() is .Some(number) { return .Some(number) }
+    let n = decimal_value(v)
+    if n.power < 0 || n.power + n.digits.len().to_i64() > 19 { return .None }
+    (try std.json.decode<i64>(decimal_text(n))).ok()
+}

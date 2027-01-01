@@ -1,0 +1,170 @@
+namespace rego
+
+priv struct ReRange { low: str, high: str }
+priv struct ReClass {
+    ranges: Vec<ReRange> = []
+    invert: bool = false
+    fold: bool = false
+}
+
+priv enum ReNode {
+    Consume(ReClass)
+    Assert(str)
+    Sequence(Vec<ReNode>)
+    Choice(Vec<ReNode>)
+    Group(u64, Vec<ReNode>)
+    Repeat(u64, u64, bool, Vec<ReNode>)
+}
+
+priv struct ReParser {
+    tokens: Vec<str>
+    pos: u64 = 0
+    groups: u64 = 0
+    fold: bool = false
+    dot_all: bool = false
+    lines: bool = false
+}
+
+priv fn re_peek(p: ReParser) -> str { p.tokens.get_cloned(p.pos) ?? "" }
+
+priv fn re_take(mut p: ReParser, token: str) -> bool {
+    if re_peek(p) != token { return false }
+    p.pos += 1
+    true
+}
+
+priv fn re_digit(s: str) -> bool { s.len() == 1 && std.text.is_ascii_digit(s.byte(0)) }
+
+priv fn re_word(s: str) -> bool {
+    s == "_" || (s.len() == 1 && std.text.is_ascii_alnum(s.byte(0)))
+}
+
+priv fn re_bound(mut p: ReParser) -> Option<u64> {
+    if !re_digit(re_peek(p)) { return .None }
+    let start = p.pos
+    let n = 0u64
+    while re_digit(re_peek(p)) {
+        if n > 1000 { return .None }
+        n = n * 10 + (p.tokens[p.pos].byte(0).to_u64() - 48)
+        p.pos += 1
+    }
+    if n > 1000 || (p.pos > start + 1 && p.tokens[start] == "0") { return .None }
+    .Some(n)
+}
+
+// Two-character tokens are shorthand classes. Literal tokens always
+// contain exactly one Unicode scalar, including escaped punctuation.
+priv fn re_literal(mut p: ReParser) -> Option<str> fails { Error } {
+    let escaped = re_take(mut p, "\\")
+    let ch = re_peek(p)
+    if ch.is_empty() { return .None }
+    p.pos += 1
+    if !escaped { return .Some(ch) }
+    match ch {
+        "n" => .Some("\n"), "t" => .Some("\t"), "r" => .Some("\r"),
+        "a" => .Some("\u{7}"), "f" => .Some("\u{c}"), "v" => .Some("\u{b}"),
+        "d" | "s" | "w" | "D" | "S" | "W" => .Some("\\$ch"),
+        "p" | "P" | "Q" | "x" | "0" => fail .UnsupportedRegex,
+        _ => if re_word(ch) && ch != "_" { .None } else { .Some(ch) },
+    }
+}
+
+priv fn re_class(mut p: ReParser) -> Option<ReNode> fails { Error } {
+    let class = ReClass { invert: re_take(mut p, "^"), fold: p.fold }
+    loop {
+        if !class.ranges.is_empty() && re_take(mut p, "]") { break }
+        if re_peek(p) == "[" && p.tokens.get_cloned(p.pos + 1) == .Some(":") { fail .UnsupportedRegex }
+        let .Some(low) = re_literal(mut p)? else { return .None }
+        let high = low.clone()
+        if re_peek(p) == "-" && p.tokens.get_cloned(p.pos + 1) != .Some("]") {
+            p.pos += 1
+            let .Some(end) = re_literal(mut p)? else { return .None }
+            if std.text.char_count(low) != 1 || std.text.char_count(end) != 1 || std.text.cmp(low, end) == .Greater { return .None }
+            high = end.clone()
+        }
+        class.ranges.push(ReRange { low: low.clone(), high })
+    }
+    .Some(.Consume(class))
+}
+
+priv fn re_atom(mut p: ReParser, depth: u64) -> Option<ReNode> fails { Error } {
+    if re_take(mut p, "(") {
+        let group = 0u64
+        let prior_fold = p.fold
+        let prior_lines = p.lines
+        let prior_dot = p.dot_all
+        if re_take(mut p, "?") {
+            let start = p.pos
+            loop {
+                if re_take(mut p, "i") { p.fold = true }
+                else if re_take(mut p, "s") { p.dot_all = true }
+                else if re_take(mut p, "m") { p.lines = true }
+                else { break }
+            }
+            if p.pos > start && re_take(mut p, ")") { return .Some(.Sequence([])) }
+            if !re_take(mut p, ":") {
+                if re_peek(p) == "P" || re_peek(p) == "U" || re_peek(p) == "-" || re_peek(p) == "<" { fail .UnsupportedRegex }
+                return .None
+            }
+        } else {
+            p.groups += 1
+            if p.groups > 32 { fail .Limit }
+            group = p.groups
+        }
+        let .Some(body) = re_expression(mut p, depth + 1)? else { return .None }
+        if !re_take(mut p, ")") { return .None }
+        p.fold = prior_fold
+        p.lines = prior_lines
+        p.dot_all = prior_dot
+        if group == 0 { return .Some(body.clone()) }
+        return .Some(.Group(group, [body.clone()]))
+    }
+    if re_take(mut p, "[") { return re_class(mut p)? }
+    if re_take(mut p, "^") { return .Some(.Assert(if p.lines { "line-start" } else { "start" })) }
+    if re_take(mut p, "$") { return .Some(.Assert(if p.lines { "line-end" } else { "end" })) }
+    if re_take(mut p, ".") {
+        let class = ReClass { invert: true }
+        if !p.dot_all { class.ranges.push(ReRange { low: "\n", high: "\n" }) }
+        return .Some(.Consume(class))
+    }
+    if re_peek(p) == "\\" {
+        let next = p.tokens.get_cloned(p.pos + 1) ?? ""
+        if next == "A" || next == "z" || next == "b" || next == "B" {
+            p.pos += 2
+            return .Some(.Assert(if next == "A" { "start" } else if next == "z" { "end" } else { next }))
+        }
+    }
+    if re_peek(p) == "*" || re_peek(p) == "+" || re_peek(p) == "?" { return .None }
+    let .Some(ch) = re_literal(mut p)? else { return .None }
+    .Some(.Consume(ReClass { fold: p.fold, ranges: [ReRange { low: ch.clone(), high: ch.clone() }] }))
+}
+
+priv fn re_expression(mut p: ReParser, depth: u64) -> Option<ReNode> fails { Error } {
+    if depth > 40 { fail .Limit }
+    let choices: Vec<ReNode> = []
+    loop {
+        let nodes: Vec<ReNode> = []
+        while p.pos < p.tokens.len() && re_peek(p) != ")" && re_peek(p) != "|" {
+            let .Some(node) = re_atom(mut p, depth)? else { return .None }
+            let min = 0u64
+            let max = 1001u64 // unbounded, counted repetitions stop at 1000
+            if re_take(mut p, "+") { min = 1 }
+            else if re_take(mut p, "?") { max = 1 }
+            else if re_peek(p) == "{" && re_digit(p.tokens.get_cloned(p.pos + 1) ?? "") {
+                p.pos += 1
+                let .Some(n) = re_bound(mut p) else { return .None }
+                min = n
+                if !re_take(mut p, ",") { max = min }
+                else if re_peek(p) != "}" {
+                    let .Some(m) = re_bound(mut p) else { return .None }
+                    max = m
+                }
+                if !re_take(mut p, "}") || max < min { return .None }
+            } else if !re_take(mut p, "*") { nodes.push(node.clone()); continue }
+            nodes.push(.Repeat(min, max, re_take(mut p, "?"), [node.clone()]))
+        }
+        choices.push(.Sequence(nodes))
+        if !re_take(mut p, "|") { break }
+    }
+    .Some(.Choice(choices))
+}

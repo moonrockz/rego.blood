@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
@@ -11,10 +12,13 @@ import tempfile
 
 import yaml
 
+from decisions import UNDEFINED, canonical, decode
+
 REVISION = "7c0ba9de299900febb624e46c8255fdf97847b12"
 BASELINE = Path(__file__).with_name("passing.txt")
 QUERY = re.compile(r"(data(?:\.\w+)+)\s*=\s*(\w+)")
-UNDEFINED = object()
+ASSIGNMENT = re.compile(r"([a-zA-Z_]\w*)\s*=\s*[^=;][^;]*")
+OUTPUT_CALL = re.compile(r"[\w.]+\(.*?,\s*([a-zA-Z_]\w*)\)")
 
 
 class Loader(yaml.SafeLoader):
@@ -26,6 +30,7 @@ Loader.yaml_implicit_resolvers = {
     for key, rules in yaml.SafeLoader.yaml_implicit_resolvers.items()
 }
 Loader.add_implicit_resolver("tag:yaml.org,2002:bool", re.compile(r"^(true|false)$"), list("tf"))
+Loader.add_constructor("tag:yaml.org,2002:float", lambda loader, node: Decimal(node.value))
 
 
 def inventory(checkout):
@@ -43,20 +48,9 @@ def inventory(checkout):
     return cases
 
 
-def canonical(value, unordered):
-    if value is UNDEFINED:
-        return "undefined"
-    if unordered and isinstance(value, list):
-        # OPA's sort_bindings applies to the binding, not nested arrays.
-        value = sorted(value, key=lambda item: json.dumps(item, sort_keys=True))
-    return json.dumps(value, sort_keys=True, allow_nan=False)
-
-
 def evaluate(binary, root, case):
     if "want_result" not in case or case.get("strict_error"):
         return "outside: error contract", ""
-    if not case.get("modules"):
-        return "outside: module count", ""
     if "input_term" in case:
         # Preserve the original number spelling and document bytes. Some
         # Rego terms contain sets or trailing commas and aren't JSON.
@@ -65,11 +59,22 @@ def evaluate(binary, root, case):
         except json.JSONDecodeError:
             return "outside: Rego input", ""
     match = QUERY.fullmatch(case["query"])
-    if not match:
-        return "outside: query", ""
-    path, binding = match.groups()
     rows = case["want_result"]
-    module = case["modules"][0]
+    modules = case.get("modules") or ["package conformance\n"]
+    module = modules[0]
+    if match:
+        path, binding = match.groups()
+    else:
+        # Evaluate simple assignments and relation-style output calls in
+        # Blood. A module-free case gets an otherwise empty package.
+        query = case["query"]
+        projection = ASSIGNMENT.fullmatch(query) or OUTPUT_CALL.fullmatch(query)
+        package = re.search(r"(?m)^package\s+([\w.]+)", module)
+        if not projection or projection[1] in {"input", "data"} or not package or "__conformance_result" in module:
+            return "outside: query", ""
+        binding = projection[1]
+        module += f"\n__conformance_result := {binding} if {{ {query} }}\n"
+        path = f"data.{package[1]}.__conformance_result"
     if binding == "input" or binding.isdecimal():
         # A ground equality produces a success row with no variable bindings.
         # Run the equality in Blood, including any nested path dereferences.
@@ -95,9 +100,9 @@ def evaluate(binary, root, case):
         if key == "input" and key not in case:
             args.append("--no-input")
             continue
-        doc.write_text(json.dumps(case.get(key, default), ensure_ascii=False, allow_nan=False))
+        doc.write_text(canonical(case.get(key, default), source=True))
         args.append(doc)
-    for index, extra in enumerate(case["modules"][1:], 1):
+    for index, extra in enumerate(modules[1:], 1):
         path = root / f"module-{index}.rego"
         path.write_text(extra)
         args.append(path)
@@ -105,7 +110,7 @@ def evaluate(binary, root, case):
     if result.returncode == 1 and result.stderr.startswith("Error."):
         return "rejected", result.stderr.strip()
     result.check_returncode()
-    actual = UNDEFINED if result.stdout.strip() == "undefined" else json.loads(result.stdout)
+    actual = UNDEFINED if result.stdout.strip() == "undefined" else decode(result.stdout)
     sort = case.get("sort_bindings", False)
     if canonical(actual, sort) != canonical(expected, sort):
         return "mismatch", f"expected {canonical(expected, sort)}, got {canonical(actual, sort)}"

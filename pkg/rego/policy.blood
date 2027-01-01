@@ -41,7 +41,6 @@ pub struct Options {
 
 priv enum Expr {
     Literal(std.json.Value)
-    Grounded(Ground)
     Name(str)
     Qualified(str)
     Apply(str, Vec<Expr>)
@@ -83,7 +82,6 @@ pub struct Policy {
     pub package_name: str
     priv rules: Vec<Rule>
     priv keyed: Set<str> = Set.new()
-    priv set_parents: Set<str> = Set.new()
     priv sets: Set<str> = Set.new()
     priv branches: Set<str> = Set.new()
     priv trees: Set<str> = Set.new()

@@ -45,7 +45,7 @@ priv struct StaticValue {
 }
 
 priv struct LiteralShape {
-    fields: Vec<str> = []
+    fields: Vec<std.json.Value> = []
     items: Vec<StaticValue>
 }
 
@@ -78,7 +78,7 @@ priv fn static_call(op: str, args: Vec<Expr>, actual: Vec<str>, mut scope: TypeS
     if op == "#entry" || op == "keys" || op == "#walk" { return "array" }
     if op == "#interpolate" || op == "#format-set" { return "string" }
     if op == "#with" { return "any" }
-    if op == "index" || op == "data-index" {
+    if op == "index" || op == "#pattern-index" || op == "data-index" {
         let base = outer_type(actual[0])
         if base != "any" && base != "object" && base != "array" && base != "set" {
             fail invalid(line, "rego_type_error: undefined ref on $base")
@@ -97,7 +97,7 @@ priv fn static_call(op: str, args: Vec<Expr>, actual: Vec<str>, mut scope: TypeS
         return "boolean"
     }
     let name = match op {
-        "+" => "plus", "-" | "set-minus" | "number-minus-set" | "set-minus-number" => "minus",
+        "+" => "plus", "-" => "minus",
         "*" => "mul", "/" => "div", "%" => "rem",
         "set-subset" | "invalid-subset" => "object.subset",
         _ => if op.starts_with("net.cidr_contains_matches#") { "net.cidr_contains_matches" } else { op.clone() },
@@ -105,7 +105,6 @@ priv fn static_call(op: str, args: Vec<Expr>, actual: Vec<str>, mut scope: TypeS
     let signature: Vec<str> = match name {
         "plus" | "mul" | "div" | "rem" => ["number", "number", "number"],
         "minus" => [outer_type(actual[0]), "number|set", "number|set"],
-        "union" | "intersection" => ["set", "array:set"],
         "&" | "|" => ["set", "set", "set"],
         "in" | "#member" | "not" | "and" | "or" | "!=" | "<" | ">" | "<=" | ">=" => return "boolean",
         _ => if op.starts_with("call:") { (documents.get(op[5..]) ?? fail .Format).signature } else { static_signature(name) },
@@ -130,9 +129,9 @@ priv fn literal_field(shape: LiteralShape, kind: str, key: std.json.Value, line:
         if whole_i64(key) is .Some(i) && i >= 0 && i.to_u64() < shape.items.len() {
             return shape.items[i.to_u64()].clone()
         }
-    } else if key.as_str() is .Some(field) {
+    } else {
         for i in 0..shape.fields.len() {
-            if shape.fields[i] == field { return shape.items[i].clone() }
+            if compare(shape.fields[i], key) == .Equal { return shape.items[i].clone() }
         }
     }
     fail invalid(line, "rego_type_error: undefined ref, no such field or index")
@@ -141,7 +140,6 @@ priv fn literal_field(shape: LiteralShape, kind: str, key: std.json.Value, line:
 priv fn infer_expr(expr: Expr, mut scope: TypeScope, mut checker: TypeChecker, line: u64) -> StaticValue fails { Error } {
     match expr {
         .Literal(value) => StaticValue { kind: type_name(value) },
-        .Grounded(term) => StaticValue { kind: if term.as_set { "set" } else { type_name(term.value) } },
         .Name(name) => scope.locals.get(name) ?? document_type(name, checker),
         .Qualified(name) => document_type(name, checker),
         .Array(args) | .Object(_, args) | .Apply(_, args) => {
@@ -153,16 +151,42 @@ priv fn infer_expr(expr: Expr, mut scope: TypeScope, mut checker: TypeChecker, l
                 items.push(item)
             }
             if expr is .Object(_, _) || expr is .Array(_) {
-                let fields: Vec<str> = []
-                if expr is .Object(keys, _) { fields = keys.clone() }
+                let fields: Vec<std.json.Value> = []
+                if expr is .Object(keys, _) {
+                    for key in keys { fields.push(string(key)) }
+                }
                 let kind = if expr is .Object(_, _) { "object" } else { "array" }
                 let index = checker.shapes.len()
                 checker.shapes.push(LiteralShape { fields, items })
                 return StaticValue { kind: collection_type(kind, types), shape: .Some(index) }
             }
             let .Apply(op, _) = expr else { fail .Format }
-            if op == "index" && items[0].shape is .Some(i) && args[1] is .Literal(key) {
-                return literal_field(checker.shapes[i], items[0].kind, key, line)?
+            if op == "#object" {
+                // Retain a closed shape only when every key is constant.
+                let fields: Vec<std.json.Value> = []
+                let values: Vec<StaticValue> = []
+                let remaining = 65536u64
+                for i in 0..args.len() {
+                    let .Array(pair) = args[i] else { fail .Format }
+                    let key = ground_term(pair[0], mut remaining, 0) catch {
+                        Error.Invalid { .. } => return StaticValue { kind: "object" },
+                        error => fail error,
+                    }
+                    fields.push(key.value)
+                    let shape = items[i].shape ?? fail .Format
+                    values.push(checker.shapes[shape].items[1].clone())
+                }
+                let index = checker.shapes.len()
+                checker.shapes.push(LiteralShape { fields, items: values })
+                return StaticValue { kind: "object", shape: .Some(index) }
+            }
+            if (op == "index" || op == "#pattern-index") && items[0].shape is .Some(i) {
+                if args[1] is .Literal(key) { return literal_field(checker.shapes[i], items[0].kind, key, line)? }
+                // OPA rejects a direct set subscript on a closed object.
+                // A key in a unification pattern is instead matched by value.
+                if op == "index" && outer_type(types[1]) == "set" && outer_type(types[0]) == "object" {
+                    fail invalid(line, "rego_type_error: undefined ref, set key on literal object")
+                }
             }
             let kind = static_call(op, args, types, mut scope, checker.documents, line)?
             StaticValue { kind }

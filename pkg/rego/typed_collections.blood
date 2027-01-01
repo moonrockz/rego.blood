@@ -43,18 +43,15 @@ priv fn typed_array(op: str, args: Vec<std.json.Value>, types: Map<u64, Ground>,
 priv fn merge_terms(left: Ground, right: Ground, mut state: Evaluation, depth: u64) -> Ground fails { Error } {
     if depth > 64 { fail .Limit }
     if !left.value.is_object() || !right.value.is_object() { return right.clone() }
-    let rows: Vec<std.json.Value> = []
-    let children: Vec<Ground> = []
-    let labels: Vec<std.json.Value> = []
-    let fields: Vec<str> = []
+    let rows: Vec<Ground> = []
     let i = 0u64
     let j = 0u64
     while i < left.children.len() || j < right.children.len() {
         spend(mut state.remaining)?
         let order = if i == left.children.len() { Ordering.Greater }
             else if j == right.children.len() { Ordering.Less }
-            else { compare(field_key(left, i), field_key(right, j)) }
-        let key = if order == .Less { field_key(left, i) } else { field_key(right, j) }
+            else { ground_order(field_term(left, i), field_term(right, j)) }
+        let key = if order == .Less { field_term(left, i) } else { field_term(right, j) }
         let child = match order {
             .Less => left.children[i].clone(),
             .Greater => right.children[j].clone(),
@@ -62,13 +59,9 @@ priv fn merge_terms(left: Ground, right: Ground, mut state: Evaluation, depth: u
         }
         if order != .Greater { i += 1 }
         if order != .Less { j += 1 }
-        fields.push(key.as_str() ?? key.encode())
-        rows.push(array([key.clone(), child.value.clone()]))
-        labels.push(key)
-        children.push(child)
+        rows.push(sequence_term([key, child], false))
     }
-    let value = object_pairs(rows, state.options.detailed_conflicts, true)?
-    Ground { value, labels, fields, children }
+    object_term(rows, state.options.detailed_conflicts)?
 }
 
 priv fn typed_union(op: str, args: Vec<std.json.Value>, types: Map<u64, Ground>, mut state: Evaluation) -> Option<Ground> fails { Error } {
@@ -88,6 +81,32 @@ priv fn typed_union(op: str, args: Vec<std.json.Value>, types: Map<u64, Ground>,
     .Some(result)
 }
 
+priv fn set_algebra(op: str, values: Vec<std.json.Value>, types: Map<u64, Ground>, mut remaining: u64) -> Ground fails { Error } {
+    let name = match op { "&" => "and", "|" => "or", "-" => "minus", _ => op.clone() }
+    let groups: Vec<Ground> = []
+    for i in 0..values.len() {
+        if types.lookup(i) is .Some(term) && term.as_set {
+            if values.len() == 1 {
+                for child in term.children {
+                    spend(mut remaining)?
+                    if !child.as_set { fail type_error(name, "operand 1 must be set but got ${type_name(child.value)}") }
+                }
+                groups = term.children.clone()
+            } else { groups.push(term.clone()) }
+        } else {
+            if op == "-" {
+                if values[0].is_number() { fail type_error(name, "operand 2 must be number but got set") }
+                if i == 0 { fail type_error(name, "operand 1 must be one of {number, set} but got ${type_name(values[0])}") }
+                // OPA diagnoses non-numeric operands before checking the
+                // specific number/set mismatch of a mixed pair.
+                if !values[1].is_number() { fail type_error(name, "operand 2 must be number but got ${type_name(values[1])}") }
+            }
+            fail type_error(name, "operand ${i + 1} must be set but got ${type_name(values[i])}")
+        }
+    }
+    combine_terms(op, groups, mut remaining)?
+}
+
 // Sets are sorted and unique by ground_order, including nested collections.
 priv fn combine_terms(op: str, groups: Vec<Ground>, mut remaining: u64) -> Ground fails { Error } {
     let result: Vec<Ground> = []
@@ -105,9 +124,9 @@ priv fn combine_terms(op: str, groups: Vec<Ground>, mut remaining: u64) -> Groun
                 else if j == group.children.len() { Ordering.Less }
                 else { ground_order(result[i], group.children[j]) }
             match order {
-                .Less => if union || op == "set-minus" { merged.push(result[i].clone()) },
+                .Less => if union || op == "-" { merged.push(result[i].clone()) },
                 .Greater => if union { merged.push(group.children[j].clone()) },
-                .Equal => if op != "set-minus" { merged.push(result[i].clone()) },
+                .Equal => if op != "-" { merged.push(result[i].clone()) },
             }
             if order != .Greater { i += 1 }
             if order != .Less { j += 1 }

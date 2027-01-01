@@ -72,14 +72,13 @@ priv fn type_name(value: std.json.Value) -> str {
     }
 }
 
-priv fn object_pairs(pairs: Vec<std.json.Value>, detailed: bool = false, export_keys: bool = false) -> std.json.Value fails { Error } {
+priv fn object_pairs(pairs: Vec<std.json.Value>, detailed: bool = false) -> std.json.Value fails { Error } {
     let seen: Set<str> = Set.new()
     let names: Vec<str> = []
     let values: Vec<std.json.Value> = []
     for pair in pairs {
         let key = pair.at(0) ?? fail .Format
-        if !key.is_str() && !export_keys { fail invalid(0, "Use a direct reference to a non-string key") }
-        let field = key.as_str() ?? key.encode()
+        let field = key.as_str() ?? fail invalid(0, "Expected a string key")
         if !seen.insert(field.clone()) {
             if detailed {
                 let message = "object keys must be unique"

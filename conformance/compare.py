@@ -41,6 +41,17 @@ def compare(binary, policy, query, path, data=None, *, partial=False, modules=()
         raise AssertionError(f"{query} for {path.read_text()}: OPA {expected!r}, Blood {actual!r}")
 
 
+def compare_strict(binary, policy, query, path):
+    blood = subprocess.run([binary, "--strict-builtin-errors", policy, query, path],
+                           capture_output=True, text=True, timeout=5)
+    opa = subprocess.run(["opa", "eval", "--strict-builtin-errors", "-d", policy, "-i", path, query],
+                         capture_output=True, text=True, timeout=5)
+    error, = json.loads(opa.stdout)["errors"]
+    wanted = f"{policy}:{error['location']['row']}: {error['code']}: {error['message']}"
+    if blood.returncode != 1 or not opa.returncode or blood.stderr.strip() != wanted:
+        raise AssertionError((blood.stderr, wanted))
+
+
 def disposable_pair(root, algorithm):
     """Only test data. The enclosing temporary directory owns all key files."""
     path = root / (algorithm + ".pem")
@@ -1146,14 +1157,7 @@ nested.item := [rego.metadata.rule() | some x in [1, 2]; x == 2]
         policy.write_text(f"package strictdemo\nanswer := {expression}\n")
         query = "data.strictdemo.answer"
         compare(binary, policy, query, path)
-        blood = subprocess.run([binary, "--strict-builtin-errors", policy, query, path],
-                               capture_output=True, text=True, timeout=5)
-        opa = subprocess.run(["opa", "eval", "--strict-builtin-errors", "-d", policy, "-i", path, query],
-                             capture_output=True, text=True, timeout=5)
-        error, = json.loads(opa.stdout)["errors"]
-        wanted = f"{policy}:{error['location']['row']}: {error['code']}: {error['message']}"
-        if blood.returncode != 1 or not opa.returncode or blood.stderr.strip() != wanted:
-            raise AssertionError((expression, blood.stderr, wanted))
+        compare_strict(binary, policy, query, path)
     print(f"{count + len(errors)} decisions matched OPA")
     print(f"{len(errors)} strict diagnostics matched OPA")
 

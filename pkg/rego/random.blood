@@ -50,7 +50,7 @@ priv fn uuid_key(mut out: str, term: Ground, depth: u64, mut remaining: u64) fai
         for i in 0..term.children.len() {
             if i != 0 { out.push(",") }
             if map {
-                uuid_key(mut out, json_ground(field_key(term, i), mut remaining, 0)?, depth + 1, mut remaining)?
+                uuid_key(mut out, field_term(term, i), depth + 1, mut remaining)?
                 out.push(":")
             }
             uuid_key(mut out, term.children[i], depth + 1, mut remaining)?

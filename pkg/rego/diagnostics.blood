@@ -42,11 +42,6 @@ priv fn dispatch_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluati
     if op.starts_with("graphql.") { return graphql(op, args, strict, mut state.remaining)? }
     if op == "units.parse" || op == "units.parse_bytes" { return quantity(args[0], op, strict)? }
     if op == "uri.is_valid" || op == "uri.parse" { return uri_op(op, args[0], strict)? }
-    if op == "set-minus-number" || op == "number-minus-set" {
-        if !strict { return .None }
-        if op == "set-minus-number" { fail type_error("minus", "operand 2 must be set but got ${type_name(args[1])}") }
-        fail type_error("minus", "operand 2 must be number but got set")
-    }
     let result = builtin(op, args, mut state.remaining)?
     if strict && result.is_none() {
         diagnose(op, args, mut state.remaining)?

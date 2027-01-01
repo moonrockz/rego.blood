@@ -46,7 +46,9 @@ jobs:
       - name: Compare unification, grammar and syntax trees with OPA
         run: python3 conformance/unification.py "$RUNNER_TEMP/eval"
       - name: Compare typed collection decisions with OPA
-        run: python3 conformance/typed_values.py "$RUNNER_TEMP/eval"
+        run: |
+          python3 conformance/typed_values.py "$RUNNER_TEMP/eval"
+          python3 conformance/nested_sets.py "$RUNNER_TEMP/eval"
       - name: Fetch OPA v1.23.0 test cases
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

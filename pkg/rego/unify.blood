@@ -34,6 +34,65 @@ priv fn pattern_inputs(expr: Expr, mut scope: Scope, kinds: Map<str, bool>) fail
     }
 }
 
+// Object patterns pair values only when their key terms match before
+// evaluation. Encode the syntax as tagged tuples, normalizing reference
+// spelling and unordered collections without substituting variable values.
+// Calls are evaluated separately by Rego and cannot establish a key match.
+priv fn pattern_key(expr: Expr) -> Option<std.json.Value> fails { Error } {
+    match expr {
+        .Literal(value) => .Some(value.clone()),
+        .Name(name) | .Qualified(name) => {
+            let parts = name.split(".")
+            let key = array([string("var"), string(parts[0])])
+            for i in 1..parts.len() { key = array([string("index"), key, string(parts[i])]) }
+            .Some(key)
+        },
+        .Array(items) | .Object(_, items) | .Apply(_, items) => {
+            let kind = "array"
+            if expr is .Apply(op, _) {
+                if op != "index" && op != "set" && op != "#object" { return .None }
+                kind = op.clone()
+            }
+            if expr is .Object(_, _) { kind = "#object" }
+            let terms: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let item = pattern_key(items[i])? ?? return .None
+                if expr is .Object(names, _) { item = array([string("array"), array([string(names[i]), item])]) }
+                terms.push(item)
+            }
+            if kind == "#object" || kind == "set" {
+                terms.sort_by { a, b => compare(a, b) }
+            }
+            if kind == "index" { return .Some(array([string(kind), terms[0].clone(), terms[1].clone()])) }
+            if kind == "set" {
+                let distinct: Vec<std.json.Value> = []
+                for i in 0..terms.len() {
+                    if i == 0 || compare(terms[i-1], terms[i]) != .Equal { distinct.push(terms[i].clone()) }
+                }
+                terms = distinct
+            }
+            .Some(array([string(kind), array(terms)]))
+        },
+        _ => .None,
+    }
+}
+
+priv struct PatternField {
+    key: std.json.Value
+    index: u64
+}
+
+priv fn pattern_order(entries: Vec<Expr>) -> Vec<PatternField> fails { Error } {
+    let order: Vec<PatternField> = []
+    for i in 0..entries.len() {
+        let .Array(pair) = entries[i] else { fail .Format }
+        let key = pattern_key(pair[0])? ?? return []
+        order.push(PatternField { key, index: i })
+    }
+    order.sort_by { a, b => compare(a.key, b.key) }
+    order
+}
+
 // Collect possible bindings in both directions. A variable opposite an
 // entire pattern can supply its children once another pair binds it.
 priv fn candidates(pattern: Expr, source: Expr, scope: Scope, kinds: Map<str, bool>, mut pending: Vec<Step>) fails { Error } {
@@ -65,26 +124,22 @@ priv fn candidates(pattern: Expr, source: Expr, scope: Scope, kinds: Map<str, bo
             }
         }
     } else if pattern is .Apply(op, entries) && op == "#object" {
-        for entry in entries {
-            let .Array(pair) = entry else { fail .Format }
-            // Keep non-string keys typed. Matching literal keys directly also
-            // lets a value bind before the rest of the object is ground.
-            if source is .Apply(method, fields) && method == "#object" {
-                if fields.len() != entries.len() { return }
-                for field in fields {
-                    let .Array(other) = field else { fail .Format }
-                    let same = match pair[0] {
-                        .Literal(key) => other[0] is .Literal(label) && compare(key, label) == .Equal,
-                        .Name(key) => other[0] is .Name(label) && key == label,
-                        _ => false,
-                    }
-                    if same {
-                        candidates(pair[1], other[1], scope, kinds, mut pending)?
-                        break
-                    }
+        if source is .Apply(method, fields) && method == "#object" {
+            if fields.len() != entries.len() { return }
+            let left = pattern_order(entries)?
+            let right = pattern_order(fields)?
+            if left.is_empty() || right.is_empty() { return }
+            for i in 0..left.len() {
+                let .Array(pair) = entries[left[i].index] else { fail .Format }
+                let .Array(other) = fields[right[i].index] else { fail .Format }
+                if compare(left[i].key, right[i].key) == .Equal {
+                    candidates(pair[1], other[1], scope, kinds, mut pending)?
                 }
-            } else if !(source is .Object(_, _)) {
-                let child = Expr.Apply("index", [source.clone(), pair[0].clone()])
+            }
+        } else if !(source is .Object(_, _)) {
+            for entry in entries {
+                let .Array(pair) = entry else { fail .Format }
+                let child = Expr.Apply("#pattern-index", [source.clone(), pair[0].clone()])
                 candidates(pair[1], child, scope, kinds, mut pending)?
             }
         }

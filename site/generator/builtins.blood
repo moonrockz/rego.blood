@@ -146,8 +146,8 @@ priv fn topics() -> Vec<Topic> {
                 ("array.reverse(items)", "Return the array in reverse order."),
                 ("array.flatten(items)", "Remove one level of nested arrays. Each nested set stays a single set element."),
                 ("set()", "Create an empty set. The literal {} creates an empty object."),
-                ("union(sets)", "Combine a literal set of sets. Use a | b for two sets."),
-                ("intersection(sets)", "Keep members common to every set in a literal set of sets. Use a & b for two sets.")
+                ("union(sets)", "Combine the members of a set of sets. Use a | b for two sets."),
+                ("intersection(sets)", "Keep members common to every set in a set of sets. Use a & b for two sets.")
             ]
             example: r#"required := {"team", "service"}
 result := sort(required - {"team"})"#

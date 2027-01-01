@@ -271,7 +271,7 @@ the body with runtime values. Variable safety applies inside the body.
 | Arithmetic | `to_number`, `round`, `ceil`, `floor`, checked `+`, `-`, `*`, `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
 | Quantities | `units.parse` and `units.parse_bytes` for decimal and binary prefixes, including fractional amounts |
 | Bitwise operations | `bits.and`, `bits.or`, `bits.xor`, `bits.negate`, `bits.lsh`, `bits.rsh` |
-| Sets | Difference (`-`), intersection (`&`), union (`&#124;`), `intersection` and `union` on literal sets of sets |
+| Sets | Difference (`-`), intersection (`&`), union (`&#124;`), `intersection` and `union` on sets of sets from literals, rules, functions or comprehensions |
 | Traversal | `walk(document, [path, value])` over JSON documents and Rego sets, key-value membership with `key, value in collection` |
 | Collections | `count`, `sort`, `min`, `max`, `object.get` with a key or path, `array.concat`, `array.slice`, `array.reverse`, `array.flatten` |
 | Objects | `object.keys`, `object.union`, `object.union_n`, `object.filter`, `object.remove`, `object.subset` |
@@ -334,7 +334,39 @@ Direct indexing and key enumeration of keyed rules preserve numeric and boolean
 keys. JSON export converts these keys to strings and rejects collisions. You can
 store computed keys in locals and comprehensions, pass them to `object.get`,
 `object.filter` and `object.remove`, and enumerate them with `object.keys`.
-Aliases of objects whose keys collide in JSON remain limited.
+Array, object and set keys retain their Rego types in aliases, patterns and
+nested rules. For example, a policy can look up both `[1]` and `{1}` in one
+object. Returning that whole object as JSON raises `Conflict("[1]")`.
+Select the values first or export an array of key/value pairs with type tags.
+
+The following policy computes one set per team. The union contains every
+available role and the intersection contains roles shared by all teams.
+The computed key in `{key: roles} = permissions` matches the entire one-entry
+object and binds its value. For a single lookup in a larger object use
+`permissions[key]`.
+
+```rego
+package access
+
+groups := {{role | some role in row} | some row in input.teams}
+common := intersection(groups)
+available := union(groups)
+permissions := {["ops", "prod"]: available}
+
+result := [sort(roles), sort(common)] if {
+  key := [input.team, input.stage]
+  {key: roles} = permissions
+}
+```
+
+With `{"teams":[["read","deploy"],["read"]],"team":"ops","stage":"prod"}`,
+`data.access.result` returns `[["deploy","read"],["read"]]`. The two sets
+can be nested inside further sets, arrays or objects within the evaluator's
+depth and step limits. When both sides of `=` are object patterns, match
+the key expressions structurally. A free key cannot enumerate an object.
+Use `some k, v in obj` for that.
+
+
 A query can select a field below a declared document. Missing fields give
 undefined and an unknown top-level rule still raises `UnknownRule`.
 
@@ -633,8 +665,7 @@ it reports `UnmockedBuiltin`. Hosts opting into this test protocol use
 `Options.completed_test_sleeps` and handle `Error.TestSleep(u64)`.
 Callers exhaustively matching `rego.Error` must include this new variant.
 
-The engine does not yet support arbitrary query expressions,
-all computed object-key patterns, arbitrary nested sets or the OPA Wasm ABI.
+The engine does not yet support arbitrary query expressions or the OPA Wasm ABI.
 Quantity strings can contain a decimal or exponent. Only `units.parse_bytes` truncates fractional results. The parser
 and built-in diagnostics can differ from OPA.
 A policy can have up to 64 modules of 64 KiB each, 1 MiB of combined source
@@ -657,6 +688,7 @@ python3 conformance/compiler.py /tmp/rego-eval
 python3 conformance/unification.py /tmp/rego-eval
 python3 conformance/compare.py /tmp/rego-eval
 python3 conformance/typed_values.py /tmp/rego-eval
+python3 conformance/nested_sets.py /tmp/rego-eval
 ```
 
 The comparison commands need Python 3 and OPA 1.23.0 on PATH. The
@@ -668,7 +700,9 @@ undefined from null. The [typed value suite](conformance/typed_values.py)
 checks 105 decisions, including authorization after merges and array
 operations. The [unification and parser suite](conformance/unification.py)
 checks 73 structural matches, 38 grammar decisions, 10 complete syntax
-trees and 24 rejected policies. Passing these cases establishes compatibility for the
+trees and 24 rejected policies. The [nested collection suite](conformance/nested_sets.py)
+compares 159 decisions, 10 strict diagnostics and 15 rejected policies for
+computed keys and set algebra. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The native CLI matches
 all 2,538 pinned cases in OPA 1.23.0, including 2,270 decisions and

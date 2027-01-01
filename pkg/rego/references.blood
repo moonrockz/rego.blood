@@ -41,156 +41,43 @@ priv fn lower_paths(mut rules: Vec<Rule>) fails { Error } {
 
 // Equal rows were already deduplicated by solve. Only set leaves may
 // contribute more than one distinct value at exactly the same path.
-priv fn path_conflict(a: std.json.Value, b: std.json.Value) -> bool fails { Error } {
-    let left = a.at(0) ?? fail .Format
-    let right = b.at(0) ?? fail .Format
+priv fn path_conflict(a: Ground, b: Ground) -> bool {
+    let left = a.children[0].children
+    let right = b.children[0].children
     for i in 0..std.num.min(left.len(), right.len()) {
-        if compare(left.at(i) ?? .Null, right.at(i) ?? .Null) != .Equal { return false }
+        if ground_order(left[i], right[i]) != .Equal { return false }
     }
-    left.len() != right.len() || (a.at(2) ?? .Null).as_bool() != .Some(true) || (b.at(2) ?? .Null).as_bool() != .Some(true)
+    left.len() != right.len() || a.children[2].value.as_bool() != .Some(true) || b.children[2].value.as_bool() != .Some(true)
 }
 
-// Resolve a typed leaf before testing its type or enumerating its keys.
-// A missing path must leave any object.get fallback untouched.
-priv fn select_term(mut state: Evaluation, move item: Ground, path: Vec<std.json.Value>, start: u64, op: str, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
-    for i in start..path.len() {
-        item = ground_lookup(item, path[i], false, mut state.remaining)? ?? return .None
-    }
-    if op == "index" || op == "object.get" { return emit_term(item, mut output) }
-    if op == "keys" && item.as_set { return emit_term(sequence_term(item.children, false), mut output) }
-    if (op == "keys" || op == "object.keys") && !item.labels.is_empty() { return .Some(array(item.labels.clone())) }
-    select_leaf(mut state, item.value, item.as_set, [], 0, op, 0)?
-}
-
-// Sorted paths make all descendants of a key contiguous. The offset maps
-// the current slice back to its original typed rows.
-priv fn project_tree(mut state: Evaluation, rows: Vec<std.json.Value>, types: Map<u64, Ground>, path: Vec<std.json.Value>, op: str, depth: u64, mut output: Option<Ground>, level: u64 = 0, offset: u64 = 0) -> Option<std.json.Value> fails { Error } {
+// Build a typed document once from sorted [path, value, isSet] rows.
+// Each child occupies a contiguous range, even when different keys have
+// the same JSON representation. Normal reference evaluation handles reads.
+priv fn project_tree(mut state: Evaluation, rows: Vec<Ground>, start: u64, end: u64, level: u64, depth: u64) -> Ground fails { Error } {
     tick(mut state, depth)?
-    let scan = op == "keys" || op == "object.keys"
-    if !rows.is_empty() && (rows[0].at(0) ?? fail .Format).len() == level {
-        let as_set = (rows[0].at(2) ?? fail .Format).as_bool() ?? false
-        if as_set {
-            let items: Vec<Ground> = []
-            for i in 0..rows.len() {
-                if types.lookup(offset + i) is .Some(row) { items.push(row.children[1].clone()) }
-                else { items.push(json_ground(rows[i].at(1) ?? fail .Format, mut state.remaining, 0)?) }
-            }
-            return select_term(mut state, sequence_term(items, true), path, level, op, mut output)?
-        }
-        if types.lookup(offset) is .Some(row) {
-            return select_term(mut state, row.children[1].clone(), path, level, op, mut output)?
-        }
-        let item = rows[0].at(1) ?? fail .Format
-        return select_leaf(mut state, item, false, path, level, op, depth)?
+    let items: Vec<Ground> = []
+    if start < end && rows[start].children[0].children.len() == level {
+        if rows[start].children[2].value.as_bool() != .Some(true) { return rows[start].children[1].clone() }
+        for i in start..end { items.push(rows[i].children[1].clone()) }
+        return sequence_term(items, true)
     }
-    if level == path.len() {
-        if op == "is_set" || op == "is_array" { return .Some(boolean(false)) }
-        if op == "type_name" { return .Some(string("object")) }
-    }
-    let entries: Vec<std.json.Value> = []
-    let pairs: Map<u64, Ground> = Map.new()
-    let i = 0u64
-    while i < rows.len() {
-        let key = (rows[i].at(0) ?? fail .Format).at(level) ?? fail .Format
-        let start = i
-        while i < rows.len() {
+    let i = start
+    while i < end {
+        let first = i
+        let key = rows[i].children[0].children[level].clone()
+        while i < end {
             tick(mut state, depth)?
-            let field = (rows[i].at(0) ?? fail .Format).at(level) ?? fail .Format
-            if compare(key, field) != .Equal { break }
+            if ground_order(key, rows[i].children[0].children[level]) != .Equal { break }
             i += 1
         }
-        if level < path.len() && compare(key, path[level]) != .Equal { continue }
-        if level >= path.len() && scan { entries.push(key); continue }
-        let term: Option<Ground> = .None
-        let child = project_tree(mut state, rows.slice(start, i), types, path, op, depth + 1, mut term, level + 1, offset + start)?
-        if level < path.len() { output = term; return child }
-        if term is .Some(t) { pairs.insert(entries.len(), sequence_term([Ground { value: key.clone() }, t.clone()], false)) }
-        entries.push(array([key, child ?? fail .Format]))
+        let child = project_tree(mut state, rows, first, i, level + 1, depth + 1)?
+        items.push(sequence_term([key, child], false))
     }
-    if level < path.len() { return .None }
-    if scan { return .Some(array(entries)) }
-    .Some(pair_result(entries, pairs, mut state, mut output)?)
+    object_term(items, state.options.detailed_conflicts)?
 }
 
 priv fn base_at(data: std.json.Value, path: str) -> Option<std.json.Value> {
     let current = data.clone()
     for field in path.split(".") { current = current.get(field) ?? return .None }
     .Some(current)
-}
-
-priv fn reference_root(expr: Expr, mut indices: Vec<Expr>) -> str {
-    match expr {
-        .Name(name) | .Qualified(name) => name.clone(),
-        .Grounded(_) => "#literal",
-        .Apply(op, args) => {
-            if op != "index" { return "" }
-            let root = reference_root(args[0], mut indices)
-            if !root.is_empty() { indices.push(args[1].clone()) }
-            root
-        },
-        _ => "",
-    }
-}
-
-priv fn select_leaf(mut state: Evaluation, move item: std.json.Value, as_set: bool, path: Vec<std.json.Value>, start: u64, op: str, depth: u64) -> Option<std.json.Value> fails { Error } {
-    for i in start..path.len() {
-        tick(mut state, depth)?
-        if as_set && i == start {
-            item = builtin("set-index", [item, path[i].clone()], mut state.remaining)? ?? return .None
-        } else { item = lookup(item, path[i]) ?? return .None }
-    }
-    let leaf_set = as_set && start == path.len()
-    match op {
-        "is_set" => .Some(boolean(leaf_set)),
-        "is_array" => .Some(boolean(!leaf_set && item.is_array())),
-        "type_name" => .Some(string(if leaf_set { "set" } else { type_name(item) })),
-        "object.keys" => if item.is_object() { .Some(keys(item)) } else { .None },
-        "keys" => if leaf_set { .Some(item) } else { .Some(keys(item)) },
-        _ => .Some(item),
-    }
-}
-
-priv fn read_path(policy: Policy, mut state: Evaluation, locals: Bindings, root: str, indices: Vec<Expr>, op: str, args: Vec<Expr>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
-    let path: Vec<std.json.Value> = []
-    for index in indices { path.push(evaluate_expr(policy, mut state, locals, index, depth + 1)? ?? return .None) }
-    let fallback: Option<std.json.Value> = .None
-    if op == "index" || op == "object.get" {
-        let key = evaluate_expr(policy, mut state, locals, args[1], depth + 1)? ?? return .None
-        if op == "object.get" {
-            fallback = evaluate_term(policy, mut state, locals, args[2], depth + 1, mut output)?
-            if fallback.is_none() { return .None }
-        }
-        if op == "object.get" && key.is_array() {
-            for part in members(key) { path.push(part.clone()) }
-        } else { path.push(key) }
-    }
-    // Follow a computed package path only while its child has special
-    // semantics. Ordinary JSON subtrees can use the cached parent.
-    let name = root.clone()
-    let start = 0u64
-    while start < path.len() && policy.set_parents.contains(name) {
-        let .Some(key) = path[start].as_str() else { break }
-        if key.contains(".") { break }
-        let child = "$name.$key"
-        if !policy.set_parents.contains(child) && !policy.sets.contains(child) && !policy.trees.contains(child) { break }
-        name = child
-        start += 1
-    }
-    let selected: Option<Ground> = .None
-    let result = if policy.trees.contains(name) && !state.overrides.contains(name) {
-        let rows = cached_result(policy, mut state, name, depth)? ?? return fallback
-        let types = state.row_types.get(name) ?? Map.new()
-        project_tree(mut state, members(rows), types, path.slice(start, path.len()), op, depth, mut selected)?
-    } else {
-        let item = document(policy, mut state, name, depth)? ?? return fallback
-        if (try state.terms.get(name)).ok() is .Some(t) {
-            select_term(mut state, t.clone(), path, start, op, mut selected)?
-        } else if policy.sets.contains(name) && !state.overrides.contains(name) && item.is_array() {
-            let term = sorted_set_term(item, mut state.remaining)?
-            select_term(mut state, term, path, start, op, mut selected)?
-        } else { select_leaf(mut state, item, false, path, start, op, depth)? }
-    }
-    if result.is_none() { return fallback }
-    output = selected
-    result
 }

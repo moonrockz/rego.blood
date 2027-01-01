@@ -22,23 +22,47 @@ priv fn declare_name(name: str, mut seen: Set<str>, line: u64) fails { Error } {
     }
 }
 
-priv fn declare_pattern(pattern: Expr, mut seen: Set<str>, line: u64) fails { Error } {
+// In an assignment, only the values are declaration targets. OPA leaves
+// the key expressions outside the renaming of lexical locals, so a key
+// variable must be supplied by unification or a reference.
+priv struct Declarations {
+    locals: Set<str>
+    keys: Map<str, u64> = Map.new()
+}
+
+priv fn declare_pattern(pattern: Expr, mut seen: Set<str>, mut declarations: Declarations, line: u64) fails { Error } {
     match pattern {
-        .Name(name) => declare_name(name, mut seen, line)?,
+        .Name(name) => {
+            declare_name(name, mut seen, line)?
+            let _ = declarations.locals.insert(name.clone())
+        },
         .Object(_, items) | .Array(items) => {
-            for item in items { declare_pattern(item, mut seen, line)? }
+            for item in items { declare_pattern(item, mut seen, mut declarations, line)? }
+        },
+        .Apply("#object", entries) => {
+            for entry in entries {
+                let .Array(pair) = entry else { fail .Format }
+                let refs: Set<str> = Set.new()
+                read_names(pair[0], mut refs)
+                for name in refs.items_view() { declarations.keys.insert(name.clone(), line) }
+                declare_pattern(pair[1], mut seen, mut declarations, line)?
+            }
         },
         _ => fail invalid(line, "rego_compile_error: expected variable in assignment"),
     }
 }
 
-priv fn check_names(step: Step, mut seen: Set<str>, outer: Set<str>, line: u64) fails { Error } {
+priv fn check_names(step: Step, mut seen: Set<str>, mut declarations: Declarations, outer: Set<str>, line: u64) fails { Error } {
     match step {
         .At(_) => (),
         .Declare(names) => {
-            for name in names { declare_name(name, mut seen, line)? }
+            for name in names {
+                declare_name(name, mut seen, line)?
+                let _ = declarations.locals.insert(name.clone())
+            }
         },
         .Each(name, expr) | .Bind(name, expr) => {
+            let _ = declarations.locals.insert(name.clone())
             // A nested assignment may read the outer value it shadows.
             if outer.contains(name) { declare_name(name, mut seen, line)? }
             read_names(expr, mut seen)
@@ -46,19 +70,22 @@ priv fn check_names(step: Step, mut seen: Set<str>, outer: Set<str>, line: u64) 
         },
         .Modified(inner, changes) => {
             for item in changes { read_names(item, mut seen) }
-            for sub in inner { check_names(sub, mut seen, outer, line)? }
+            for sub in inner { check_names(sub, mut seen, mut declarations, outer, line)? }
         },
         .Check(_, expr) => read_names(expr, mut seen),
         .Unify(left, right) => {
             if left is .Apply(op, args) && op == "#assign" {
                 read_names(right, mut seen)
-                declare_pattern(args[0], mut seen, line)?
+                declare_pattern(args[0], mut seen, mut declarations, line)?
             } else if left is .Apply(op, args) && op == "#some" && right is .Apply(_, source) {
                 read_names(source[0], mut seen)
                 let names: Set<str> = Set.new()
                 read_names(source[1], mut names)
                 read_names(args[0], mut names)
-                for name in names.items_view() { declare_name(name, mut seen, line)? }
+                for name in names.items_view() {
+                    declare_name(name, mut seen, line)?
+                    let _ = declarations.locals.insert(name.clone())
+                }
             } else {
                 read_names(left, mut seen)
                 read_names(right, mut seen)
@@ -76,6 +103,7 @@ priv fn unsafe_variable(name: str, line: u64) -> Error {
 // bindings. Commit them together only when the whole statement is safe.
 priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>, head: Option<Expr> = .None) -> Vec<Step> fails { Error } {
     let seen = scope.bound.clone()
+    let declarations = Declarations { locals: scope.locals.clone() }
     let declared: Map<str, u64> = Map.new()
     let start = scope.line
     let lines: Vec<u64> = []
@@ -84,7 +112,7 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>, he
     for i in 0..steps.len() {
         lines.push(line)
         if steps[i] is .At(n) { line = n; continue }
-        check_names(steps[i], mut seen, scope.locals, if line == 0 { start } else { line })?
+        check_names(steps[i], mut seen, mut declarations, scope.locals, if line == 0 { start } else { line })?
         if steps[i] is .Declare(names) {
             for name in names {
                 if name.contains(".") || name == "data" || name == "input" || kinds.contains(name) || scope.bound.contains(name) {
@@ -106,6 +134,9 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>, he
             }
             pending.push(i)
         }
+    }
+    for name in declarations.keys.keys_view() {
+        if declarations.locals.contains(name) { fail unsafe_variable(name, declarations.keys.get(name) ?? start) }
     }
     let body: Vec<Step> = []
     let markers = 0u64

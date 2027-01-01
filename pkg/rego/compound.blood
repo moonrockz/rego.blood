@@ -22,8 +22,14 @@ priv fn sequence_term(move items: Vec<Ground>, as_set: bool) -> Ground {
     Ground { value: array(values), children, as_set }
 }
 
-priv fn field_key(term: Ground, i: u64) -> std.json.Value {
-    if term.labels.is_empty() { string(term.fields[i]) } else { term.labels[i].clone() }
+priv fn field_term(term: Ground, i: u64) -> Ground {
+    if term.labels.is_empty() { Ground { value: string(term.fields[i]) } } else { term.labels[i].clone() }
+}
+
+priv fn object_keys(term: Ground) -> Vec<Ground> {
+    let result: Vec<Ground> = []
+    for i in 0..term.fields.len() { result.push(field_term(term, i)) }
+    result
 }
 
 priv fn emit_term(move term: Ground, mut output: Option<Ground>) -> Option<std.json.Value> {
@@ -32,47 +38,65 @@ priv fn emit_term(move term: Ground, mut output: Option<Ground>) -> Option<std.j
     .Some(value)
 }
 
-// Keep the original key next to its JSON spelling. In particular a lookup
-// of 1 must not start matching "1" after an object is assigned to a local.
-priv fn pair_result(rows: Vec<std.json.Value>, types: Map<u64, Ground>, mut state: Evaluation, mut output: Option<Ground>) -> std.json.Value fails { Error } {
-    let value = object_pairs(rows, state.options.detailed_conflicts, true)?
-    let labels: Vec<std.json.Value> = []
-    let order: Vec<u64> = []
-    let typed = !types.is_empty()
-    for i in 0..rows.len() {
-        let key = rows[i].at(0) ?? fail .Format
-        if !key.is_str() { typed = true }
-        labels.push(key)
-        order.push(i)
-    }
-    if !typed { return value }
-    order.sort_by { a, b => compare(labels[a], labels[b]) }
-    let sorted: Vec<std.json.Value> = []
-    let fields: Vec<str> = []
+// Order and compare the keys as Rego terms before generating JSON field
+// names. Distinct keys can share a spelling, e.g. [1] and {1}. Only a
+// decision exporting that object has to reject the ambiguous projection.
+priv fn object_term(move pairs: Vec<Ground>, detailed: bool) -> Ground fails { Error } {
+    let labels: Vec<Ground> = []
     let children: Vec<Ground> = []
-    for i in order {
-        spend(mut state.remaining)?
-        sorted.push(labels[i].clone())
-        fields.push(labels[i].as_str() ?? labels[i].encode())
-        if types.lookup(i) is .Some(row) { children.push(row.children[1].clone()) }
-        else { children.push(json_ground(rows[i].at(1) ?? fail .Format, mut state.remaining, 0)?) }
+    let fields: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    pairs.sort_by { a, b => ground_order(a.children[0], b.children[0]) }
+    for pair in pairs {
+        let key = pair.children[0]
+        let child = pair.children[1]
+        let field = key.value.as_str() ?? key.value.encode()
+        if !labels.is_empty() && ground_order(labels[labels.len() - 1], key) == .Equal {
+            if ground_order(children[children.len() - 1], child) == .Equal { continue }
+            if detailed {
+                fail .Evaluation { code: "eval_conflict_error", message: "object keys must be unique", module_index: 0, line: 0 }
+            }
+            fail .Conflict(field.clone())
+        }
+        labels.push(key.clone())
+        fields.push(field.clone())
+        children.push(child.clone())
+        values.push(child.value.clone())
     }
-    output = .Some(Ground { value: value.clone(), fields, children, labels: sorted })
+    let value = std.json.Value.Object { keys: fields.clone().items, values: values.items }
+    Ground { value, fields, children, labels }
+}
+
+priv fn pair_result(rows: Vec<std.json.Value>, types: Map<u64, Ground>, mut state: Evaluation, mut output: Option<Ground>) -> std.json.Value fails { Error } {
+    let typed = !types.is_empty()
+    if !typed {
+        for row in rows {
+            if !(row.at(0) ?? fail .Format).is_str() { typed = true; break }
+        }
+    }
+    if !typed { return object_pairs(rows, state.options.detailed_conflicts)? }
+    for _ in rows { spend(mut state.remaining)? }
+    let pairs = term_children(rows, types, mut state.remaining)?
+    let term = object_term(pairs, state.options.detailed_conflicts)?
+    let value = term.value.clone()
+    output = .Some(term)
     value
 }
 
-priv fn typed_filter(op: str, term: Ground, wanted: Vec<std.json.Value>, mut state: Evaluation, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
-    let rows: Vec<std.json.Value> = []
-    let types: Map<u64, Ground> = Map.new()
+priv fn typed_filter(op: str, term: Ground, selector: Ground, mut state: Evaluation, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
+    let wanted = if selector.value.is_object() { object_keys(selector) } else { selector.children.clone() }
+    let rows: Vec<Ground> = []
     for i in 0..term.children.len() {
-        let key = field_key(term, i)
-        if has_member(wanted, key, mut state.remaining)? == (op == "object.filter") {
-            let pair = sequence_term([json_ground(key, mut state.remaining, 0)?, term.children[i].clone()], false)
-            types.insert(rows.len(), pair.clone())
-            rows.push(pair.value)
+        let key = field_term(term, i)
+        let found = for candidate in wanted {
+            spend(mut state.remaining)?
+            if ground_order(candidate, key) == .Equal { break true }
+        } else { false }
+        if found == (op == "object.filter") {
+            rows.push(sequence_term([key, term.children[i].clone()], false))
         }
     }
-    .Some(pair_result(rows, types, mut state, mut output)?)
+    emit_term(object_term(rows, state.options.detailed_conflicts)?, mut output)
 }
 
 priv fn walk_term(term: Ground, mut path: Vec<Ground>, mut rows: Vec<Ground>, mut remaining: u64) fails { Error } {
@@ -82,7 +106,7 @@ priv fn walk_term(term: Ground, mut path: Vec<Ground>, mut rows: Vec<Ground>, mu
     for i in 0..term.children.len() {
         let child = term.children[i]
         if term.as_set { path.push(child.clone()) }
-        else if term.value.is_object() { path.push(json_ground(field_key(term, i), mut remaining, 0)?) }
+        else if term.value.is_object() { path.push(field_term(term, i)) }
         else { path.push(Ground { value: std.json.Value.from_u64(i) }) }
         walk_term(child, mut path, mut rows, mut remaining)?
         let _ = path.pop() ?? fail .Format
@@ -90,6 +114,19 @@ priv fn walk_term(term: Ground, mut path: Vec<Ground>, mut rows: Vec<Ground>, mu
 }
 
 priv fn apply_values(op: str, values: Vec<std.json.Value>, types: Map<u64, Ground>, mut state: Evaluation, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+    // A set may come from a parameter, reference, comprehension or override.
+    // Only the evaluated operands can distinguish it from a JSON array.
+    if op == "union" || op == "intersection" || op == "&" || op == "|" ||
+        (op == "-" && ((types.lookup(0) is .Some(a) && a.as_set) || (types.lookup(1) is .Some(b) && b.as_set))) {
+        let result = set_algebra(op, values, types, mut state.remaining) catch {
+            Error.Evaluation { code, message, module_index, line } => {
+                if !state.options.strict_builtin_errors { return .None }
+                fail .Evaluation { code, message, module_index, line }
+            },
+            error => fail error,
+        }
+        return emit_term(result, mut output)
+    }
     if op == "uuid.rfc4122" { return .Some(random_uuid(values[0], types, mut state)?) }
     if op == "json.patch" {
         let patched = json_patch(values, types, mut state) catch {
@@ -106,7 +143,7 @@ priv fn apply_values(op: str, values: Vec<std.json.Value>, types: Map<u64, Groun
         let key = types.get(0) ?? json_ground(values[0], mut state.remaining, 0)?
         let value = types.get(1) ?? json_ground(values[1], mut state.remaining, 0)?
         if container.as_set && ground_order(key, value) != .Equal { return .Some(boolean(false)) }
-        let item = ground_lookup(container, key.value, key.as_set, mut state.remaining)? ?? return .Some(boolean(false))
+        let item = ground_lookup(container, key, mut state.remaining)? ?? return .Some(boolean(false))
         return .Some(boolean(ground_order(item, value) == .Equal))
     }
     if !types.is_empty() {
@@ -124,17 +161,21 @@ priv fn apply_values(op: str, values: Vec<std.json.Value>, types: Map<u64, Groun
         }
         if values[0].is_object() && (op == "object.remove" || op == "object.filter") && (values[1].is_object() || values[1].is_array()) {
             let term = types.get(0) ?? json_ground(values[0], mut state.remaining, 0)?
-            let wanted = if values[1].is_object() { members(keys(values[1])) } else { members(values[1]) }
-            if types.lookup(1) is .Some(selector) && !selector.labels.is_empty() { wanted = selector.labels.clone() }
-            return typed_filter(op, term, wanted, mut state, mut output)?
+            let selector = types.get(1) ?? json_ground(values[1], mut state.remaining, 0)?
+            return typed_filter(op, term, selector, mut state, mut output)?
         }
         if op == "object.get" && values[0].is_object() {
             let term = types.get(0) ?? json_ground(values[0], mut state.remaining, 0)?
-            let path: Vec<std.json.Value> = [values[1].clone()]
-            if values[1].is_array() { path = members(values[1]) }
-            output = (try types.get(2)).ok()
-            let selected = select_term(mut state, term, path, 0, op, mut output)?
-            return .Some(selected ?? values[2].clone())
+            let key = types.get(1) ?? json_ground(values[1], mut state.remaining, 0)?
+            let path: Vec<Ground> = if key.value.is_array() && !key.as_set { key.children.clone() } else { [key] }
+            for segment in path {
+                let .Some(item) = ground_lookup(term, segment, mut state.remaining)? else {
+                    output = (try types.get(2)).ok()
+                    return .Some(values[2].clone())
+                }
+                term = item.clone()
+            }
+            return emit_term(term, mut output)
         }
         if types.lookup(0) is .Some(t) {
             if op == "#walk" {
@@ -144,27 +185,22 @@ priv fn apply_values(op: str, values: Vec<std.json.Value>, types: Map<u64, Groun
                 return emit_term(sequence_term(rows, false), mut output)
             }
             if op == "index" || op == "data-index" {
-                if t.as_set {
-                    let needle = types.get(1) ?? json_ground(values[1], mut state.remaining, 0)?
-                    for member in t.children {
-                        spend(mut state.remaining)?
-                        if ground_order(member, needle) == .Equal { return emit_term(member.clone(), mut output) }
-                    }
-                    return .None
-                }
-                let set_key = types.lookup(1) is .Some(key) && key.as_set
-                let segment = if op == "data-index" && t.value.is_object() && t.labels.is_empty() && values[1].is_number() {
-                    string(values[1].encode())
-                } else { values[1].clone() }
-                let item = ground_lookup(t, segment, set_key, mut state.remaining)? ?? return .None
+                let key = if op == "data-index" && t.value.is_object() && t.labels.is_empty() && values[1].is_number() {
+                    Ground { value: string(values[1].encode()) }
+                } else { types.get(1) ?? json_ground(values[1], mut state.remaining, 0)? }
+                let item = ground_lookup(t, key, mut state.remaining)? ?? return .None
                 return emit_term(item, mut output)
             }
-            if op == "is_set" || op == "is_array" || op == "type_name" || op == "keys" || op == "object.keys" {
-                return select_term(mut state, t.clone(), [], 0, op, mut output)?
+            if op == "is_set" { return .Some(boolean(t.as_set)) }
+            if op == "is_array" { return .Some(boolean(!t.as_set && t.value.is_array())) }
+            if op == "type_name" { return .Some(string(if t.as_set { "set" } else { type_name(t.value) })) }
+            if op == "keys" && t.as_set { return emit_term(sequence_term(t.children.clone(), false), mut output) }
+            if (op == "keys" || op == "object.keys") && t.value.is_object() {
+                return emit_term(sequence_term(object_keys(t), op == "object.keys"), mut output)
             }
             if op == "strings.replace_n" {
                 for key in t.labels {
-                    if !key.is_str() {
+                    if !key.value.is_str() {
                         if state.options.strict_builtin_errors { fail type_error(op, "operand 1 non-string key found in pattern object") }
                         return .None
                     }

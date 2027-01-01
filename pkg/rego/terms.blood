@@ -7,7 +7,7 @@ priv struct Ground {
     as_set: bool = false
     children: Vec<Ground> = []
     fields: Vec<str> = []
-    labels: Vec<std.json.Value> = []
+    labels: Vec<Ground> = []
 }
 
 priv fn ground_order(a: Ground, b: Ground) -> Ordering {
@@ -17,7 +17,7 @@ priv fn ground_order(a: Ground, b: Ground) -> Ordering {
     }
     for i in 0..std.num.min(a.children.len(), b.children.len()) {
         if a.value.is_object() {
-            let by_key = compare(field_key(a, i), field_key(b, i))
+            let by_key = ground_order(field_term(a, i), field_term(b, i))
             if by_key != .Equal { return by_key }
         }
         let order = ground_order(a.children[i], b.children[i])
@@ -51,6 +51,11 @@ priv fn ground_term(expr: Expr, mut remaining: u64, depth: u64) -> Ground fails 
         },
         .Array(args) | .Apply(_, args) => {
             let as_set = expr is .Apply(_, _)
+            if expr is .Apply("#object", _) {
+                let pairs: Vec<Ground> = []
+                for pair in args { pairs.push(ground_term(pair, mut remaining, depth + 1)?) }
+                return object_term(pairs, false)?
+            }
             if expr is .Apply(op, _) && op != "set" { fail error }
             let items: Vec<Ground> = []
             for arg in args { items.push(ground_term(arg, mut remaining, depth + 1)?) }
@@ -60,51 +65,17 @@ priv fn ground_term(expr: Expr, mut remaining: u64, depth: u64) -> Ground fails 
     }
 }
 
-priv fn contains_set(expr: Expr) -> bool {
-    match expr {
-        .Apply(op, _) => op == "set",
-        .Array(args) | .Object(_, args) => {
-            for arg in args { if contains_set(arg) { return true } }
-            false
-        },
-        _ => false,
-    }
-}
-
-// Resolve constant collections with nested sets as one typed literal.
-// Ordinary expressions and dynamically computed collections still pass
-// through the normal name resolution and safety checks.
-priv fn nested_literal(expr: Expr) -> Option<Ground> fails { Error } {
-    let nested = match expr {
-        .Object(_, args) | .Array(args) | .Apply(_, args) => {
-            if expr is .Apply(op, _) && op != "set" { return .None }
-            for item in args { if contains_set(item) { break true } } else { false }
-        },
-        _ => false,
-    }
-    if !nested { return .None }
-    let remaining = 65536u64
-    let term = ground_term(expr, mut remaining, 0) catch {
-        Error.Invalid { .. } => return .None,
-        error => fail error,
-    }
-    .Some(term)
-}
-
-priv fn ground_lookup(term: Ground, key: std.json.Value, set_key: bool, mut remaining: u64) -> Option<Ground> fails { Error } {
-    if term.as_set {
-        let target = if set_key { array_op("sort", [key.clone()]) ?? return .None } else { key.clone() }
-        for child in term.children {
+priv fn ground_lookup(term: Ground, key: Ground, mut remaining: u64) -> Option<Ground> fails { Error } {
+    if term.as_set || term.value.is_object() {
+        for i in 0..term.children.len() {
             spend(mut remaining)?
-            if child.as_set == set_key && compare(child.value, target) == .Equal { return .Some(child.clone()) }
+            let order = if term.as_set { ground_order(term.children[i], key) }
+                else { ground_order(field_term(term, i), key) }
+            if order == .Equal { return .Some(term.children[i].clone()) }
+            if order == .Greater { break }
         }
-    } else if !set_key && term.value.is_object() {
-        for i in 0..term.fields.len() {
-            spend(mut remaining)?
-            if compare(field_key(term, i), key) == .Equal { return .Some(term.children[i].clone()) }
-        }
-    } else if !set_key && term.value.is_array() {
-        let n = whole_i64(key) ?? return .None
+    } else if term.value.is_array() {
+        let n = whole_i64(key.value) ?? return .None
         if n >= 0 { return term.children.get_cloned(n.to_u64()) }
     }
     .None
@@ -150,7 +121,7 @@ priv fn ground_subset(a: Ground, b: Ground, mut remaining: u64) -> bool fails { 
     if a.value.is_object() && b.value.is_object() {
         for i in 0..b.fields.len() {
             spend(mut remaining)?
-            let child = ground_lookup(a, field_key(b, i), false, mut remaining)? ?? return false
+            let child = ground_lookup(a, field_term(b, i), mut remaining)? ?? return false
             if !ground_subset(child, b.children[i], mut remaining)? { return false }
         }
         return true
@@ -199,11 +170,6 @@ priv fn typed_builtin(op: str, values: Vec<std.json.Value>, types: Map<u64, Grou
             let term = typed_union(op, values, types, mut state)? ?? return .None
             return emit_term(term, mut output)
         },
-        "|" | "&" | "set-minus" | "union" | "intersection" => {
-            let groups = if op == "union" || op == "intersection" { (types.get(0) ?? fail .Format).children.clone() }
-                else { term_children(values, types, mut state.remaining)? }
-            return emit_term(combine_terms(op, groups, mut state.remaining)?, mut output)
-        },
         "in" => {
             let container = types.get(1) ?? json_ground(values[1], mut state.remaining, 0)?
             let item = types.get(0) ?? json_ground(values[0], mut state.remaining, 0)?
@@ -239,7 +205,7 @@ priv fn update_ground(original: Ground, updated: std.json.Value, parts: Vec<str>
     let children: Vec<Ground> = []
     for field in fields {
         spend(mut remaining)?
-        let prior = ground_lookup(original, string(field), false, mut remaining)?
+        let prior = ground_lookup(original, Ground { value: string(field) }, mut remaining)?
         if field == parts[pos] {
             let item = updated.get(field) ?? fail .Format
             children.push(update_ground(prior ?? Ground { value: .Null }, item, parts, pos + 1, mut remaining, replacement)?)

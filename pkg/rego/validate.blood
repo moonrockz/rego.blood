@@ -18,7 +18,7 @@ priv struct Scope {
 }
 
 priv fn set_operation(op: str) -> bool {
-    op == "union" || op == "intersection" || op == "set-minus" || op == "&" || op == "|" ||
+    op == "union" || op == "intersection" || op == "&" || op == "|" ||
         op == "graph.reachable" || op == "graph.reachable_paths" || op == "set" ||
         op == "object.keys" || op == "net.cidr_merge" ||
         op == "net.lookup_ip_addr" || op == "net.cidr_expand" || op.starts_with("net.cidr_contains_matches")
@@ -54,7 +54,6 @@ priv fn set_expr(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> bool {
     match expr {
         .Name(name) => scope.sets.contains(name) || (!scope.locals.contains(name) && (kinds.get(name) ?? false)),
         .Qualified(name) => kinds.get(name) ?? false,
-        .Grounded(term) => term.as_set,
         .Apply(op, args) => {
             let method = op.clone()
             if op.starts_with("call:") && !scope.functions.contains(op[5..]) && infix_call(op[5..]) is .Some(symbol) {
@@ -87,9 +86,8 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
         }
         fail invalid(scope.line, "Expected a JSON value, got a set")
     }
-    if nested_literal(expr)? is .Some(term) { return .Grounded(term.clone()) }
     match expr {
-        .Literal(_) | .Grounded(_) => (),
+        .Literal(_) => (),
         .Name(name) | .Qualified(name) => {
             if scope.fallback { fail invalid(scope.line, "Expected a constant default") }
             if expr is .Name(_) && (name == "input" || name == "data" || scope.locals.contains(name)) {
@@ -161,7 +159,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             return .Query(kind.clone(), [head], compiled, names.clone())
         },
         .Apply(op, args) => {
-            if scope.fallback { fail invalid(scope.line, "Expected a constant default") }
+            if scope.fallback && op != "set" && op != "#object" { fail invalid(scope.line, "Expected a constant default") }
             // OPA metadata is bound to the enclosing rule, even inside a
             // comprehension or a function invoked from another package.
             if op == "rego.metadata.rule" { return .Literal(scope.annotation.clone()) }
@@ -185,16 +183,6 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 return .Apply(op.clone(), changes)
             }
             if op == "walk" { fail invalid(scope.line, "walk requires a result binding") }
-            if op == "union" || op == "intersection" {
-                let .Apply(kind, groups) = args[0] else { fail invalid(scope.line, "Expected a literal set of sets") }
-                if kind != "set" { fail invalid(scope.line, "Expected a set of sets") }
-                let children: Vec<Expr> = []
-                for group in groups {
-                    if !set_expr(group, scope, kinds) { fail invalid(scope.line, "Expected a member set") }
-                    children.push(resolve(group, mut scope, kinds, .Collection)?)
-                }
-                return .Apply(op.clone(), [.Array(children)])
-            }
             // Implicit logical operands are predicates. Only an explicit
             // block can introduce new variables local to the operand.
             if op == "=" { return resolve(.Apply("==", args.clone()), mut scope, kinds, context)? }
@@ -219,15 +207,6 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             let compiled: Vec<Expr> = []
             let method = op.clone()
             let is_set = !args.is_empty() && set_expr(args[0], scope, kinds)
-            if op == "&" || op == "|" {
-                if !is_set || !set_expr(args[1], scope, kinds) { fail invalid(scope.line, "Expected two sets") }
-            }
-            if op == "-" {
-                let right_set = set_expr(args[1], scope, kinds)
-                if is_set && right_set { method = "set-minus" }
-                else if is_set { method = "set-minus-number" }
-                else if right_set { method = "number-minus-set" }
-            }
             if op == "net.cidr_contains_matches" {
                 if is_set { method.push("#left") }
                 if set_expr(args[1], scope, kinds) { method.push("#right") }
@@ -247,11 +226,11 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                     "count" | "sum" | "product" | "min" | "max" | "sort" | "is_set" | "type_name" |
                     "is_array" | "is_number" | "is_boolean" | "is_string" | "is_object" | "is_null" |
                     "==" | "!=" | "keys" => true,
-                    "object.get" => i == 2,
+                    "object.get" => i > 0,
                     "#member" => true,
-                    "&" | "|" => true,
+                    "union" | "intersection" | "&" | "|" => true,
                     "-" => true,
-                    "index" | "in" | "set" | "#walk" | "json.patch" => true,
+                    "index" | "#pattern-index" | "in" | "set" | "#walk" | "json.patch" => true,
                     "graph.reachable" | "graph.reachable_paths" | "json.filter" | "json.remove" | "concat" | "object.filter" | "object.remove" | "#entry" => i == 1,
                     _ => false,
                 }
@@ -288,6 +267,12 @@ priv fn pattern_variables(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> bo
     match expr {
         .Object(_, items) | .Array(items) => {
             for item in items { if pattern_variables(item, scope, kinds) { return true } }
+            false
+        },
+        .Apply("#object", entries) => {
+            for entry in entries {
+                if entry is .Array(pair) && pattern_variables(pair[1], scope, kinds) { return true }
+            }
             false
         },
         _ => fresh(expr, scope, kinds).is_some(),
@@ -467,10 +452,6 @@ priv fn validate(mut policy: Policy, metadata: MetadataIndex, imports: Vec<Map<s
     for rule in mut policy.rules {
         rule.set_result = kinds.get(rule.name) ?? false
         if rule.set_result { let _ = policy.sets.insert(rule.name.clone()) }
-        if (rule.set_result || rule.tree) && rule.name.contains(".") {
-            let parts = rule.name.split(".")
-            for i in 1..parts.len() { let _ = policy.set_parents.insert(std.text.join(parts.slice(0, i), ".")) }
-        }
     }
     let edges: Map<str, Vec<str>> = Map.new()
     // Shared package metadata can expand into many literal expressions.

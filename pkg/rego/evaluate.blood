@@ -30,7 +30,6 @@ priv fn evaluate_term(policy: Policy, mut state: Evaluation, locals: Bindings, e
     let value = evaluate_inner(policy, mut state, locals, expr, depth, mut output)? ?? return .None
     if output.is_none() && (value.is_object() || value.is_array()) {
         output = match expr {
-            .Grounded(t) => .Some(t.clone()),
             .Name(n) | .Qualified(n) => {
                 if n == "input" { state.input_term.clone() }
                 else if n == "data" { state.data_term.clone() }
@@ -59,7 +58,6 @@ priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, 
     tick(mut state, depth)?
     match expr {
         .Literal(value) => .Some(value.clone()),
-        .Grounded(term) => .Some(term.value.clone()),
         .Qualified(name) => document(policy, mut state, name, depth + 1)?,
         .Name(name) => {
             if name == "input" { return state.input.clone() }
@@ -78,12 +76,13 @@ priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, 
                 let set_domain = typed is .Some(t) && t.as_set
                 let pos = 0u64
                 for raw in members(keys(domain)) {
-                    let key = if typed is .Some(t) && domain.is_object() { field_key(t, pos) } else { raw.clone() }
+                    let key = if typed is .Some(t) && domain.is_object() { field_term(t, pos).value } else { raw.clone() }
                     let item = if typed is .Some(t) { t.children[pos].value.clone() } else { lookup(domain, key) ?? fail .Format }
                     let branch = locals.clone()
                     if names.len() == 2 {
                         let _ = branch.terms.remove(names[0])
                         if set_domain && typed is .Some(t) { branch.terms.insert(names[0].clone(), t.children[pos].clone()) }
+                        if domain.is_object() && typed is .Some(t) { branch.terms.insert(names[0].clone(), field_term(t, pos)) }
                         branch.values.insert(names[0].clone(), if set_domain { item.clone() } else { key.clone() })
                     }
                     let last = names[names.len() - 1]
@@ -108,43 +107,6 @@ priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, 
             .Some(array(answers.values))
         },
         .Object(_, args) | .Array(args) | .Apply(_, args) => {
-            // Resolve direct paths before converting set leaves and typed
-            // object keys to the JSON representation of their parent.
-            if expr is .Apply(op, _) && !state.mocks.contains(op) &&
-                (op == "index" || op == "keys" || op == "object.keys" || op == "object.get" ||
-                    op == "is_array" || op == "is_set" || op == "type_name") {
-                let indices: Vec<Expr> = []
-                let root = reference_root(args[0], mut indices)
-                if (policy.trees.contains(root) || policy.set_parents.contains(root)) && !state.overrides.contains(root) && !locals.values.contains(root) {
-                    return read_path(policy, mut state, locals, root, indices, op, args, depth + 1, mut output)?
-                }
-            }
-            if expr is .Apply(op, _) && (op == "index" || op == "keys" || op == "object.keys" || op == "object.get") && !state.mocks.contains(op) {
-                let source = args[0]
-                let name = match source { .Name(n) | .Qualified(n) => n.clone(), _ => "" }
-                if policy.keyed.contains(name) && !state.overrides.contains(name) && !locals.values.contains(name) {
-                    let rows = cached_result(policy, mut state, name, depth + 1)? ?? return .None
-                    let types = state.row_types.get(name) ?? Map.new()
-                    return read_entries(policy, mut state, locals, op, members(rows), types, args, depth + 1, mut output)?
-                }
-                if source is .Apply(kind, entries) && kind == "#object" {
-                    let rows: Vec<std.json.Value> = []
-                    let types: Map<u64, Ground> = Map.new()
-                    for entry in entries {
-                        let term: Option<Ground> = .None
-                        let pair = evaluate_term(policy, mut state, locals, entry, depth + 1, mut term)? ?? return .None
-                        if term is .Some(t) { types.insert(rows.len(), t.clone()) }
-                        for prior in rows {
-                            tick(mut state, depth)?
-                            if compare(prior.at(0) ?? .Null, pair.at(0) ?? .Null) == .Equal {
-                                fail .Conflict((pair.at(0) ?? .Null).encode())
-                            }
-                        }
-                        rows.push(pair)
-                    }
-                    return read_entries(policy, mut state, locals, op, rows, types, args, depth + 1, mut output)?
-                }
-            }
             if expr is .Apply(op, _) && op == "#with" {
                 return overridden(policy, mut state, locals, args, depth + 1, mut output)?
             }
@@ -199,7 +161,8 @@ priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, 
                     }
                 }
                 if op.starts_with("call:") { return invoke(policy, mut state, op[5..].clone(), values, types, depth + 1, mut output)? }
-                return apply_values(op, values, types, mut state, mut output)?
+                let method = if op == "#pattern-index" { "index" } else { op.clone() }
+                return apply_values(method, values, types, mut state, mut output)?
             }
             if !types.is_empty() { return emit_term(sequence_term(term_children(values, types, mut state.remaining)?, false), mut output) }
             .Some(array(values))
@@ -271,6 +234,7 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
     }
     let term: Option<Ground> = .None
     let .Some(value) = evaluate_at(policy, mut state, locals, rule.head, depth + 1, rule, rule.line, mut term)? else { return }
+    if rule.tree && term.is_none() { term = .Some(json_ground(value, mut state.remaining, 0)?) }
     answers.matched = true
     if answers.sequence {
         if term is .Some(t) { answers.members.insert(answers.values.len(), t.clone()) }
@@ -287,13 +251,20 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
             if ground_order(prior, current) == .Equal { return }
         }
         if rule.tree {
-            if path_conflict(previous, value)? {
+            let prior = answers.members.get(i) ?? fail .Format
+            let current = term.clone() ?? fail .Format
+            if path_conflict(prior, current) {
                 if !state.options.detailed_conflicts { fail .Conflict(rule.name.clone()) }
                 fail .Evaluation { code: "eval_conflict_error", message: "object keys must be unique", module_index: rule.module_index, line: rule.line }
             }
         } else if rule.keyed {
             let key = value.at(0) ?? fail .Format
             if compare(key, previous.at(0) ?? fail .Format) == .Equal {
+                if term.is_some() || answers.members.contains(i) {
+                    let current = term ?? json_ground(value, mut state.remaining, 0)?
+                    let prior = answers.members.get(i) ?? json_ground(previous, mut state.remaining, 0)?
+                    if ground_order(prior.children[0], current.children[0]) != .Equal { continue }
+                }
                 let field = key.as_str() ?? key.encode()
                 if !state.options.detailed_conflicts { fail .Conflict(field.clone()) }
                 let message = if rule.head is .Array(pair) && pair[0] is .Literal(_) {
@@ -314,54 +285,13 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
     answers.values.push(value.clone())
 }
 
-// Keep typed key/value pairs in the document cache. JSON conversion happens
-// only when the whole document is requested. Direct indexing distinguishes
-// e.g. 1, "1" and true, even if a string conversion would collide.
-priv fn read_entries(policy: Policy, mut state: Evaluation, locals: Bindings, op: str, rows: Vec<std.json.Value>, types: Map<u64, Ground>, args: Vec<Expr>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
-    tick(mut state, depth)?
-    if op == "keys" || op == "object.keys" {
-        let names: Vec<std.json.Value> = []
-        for row in rows { names.push(row.at(0) ?? fail .Format) }
-        names.sort_by { a, b => compare(a, b) }
-        return .Some(array(names))
-    }
-    let key = evaluate_expr(policy, mut state, locals, args[1], depth + 1)? ?? return .None
-    let fallback: Option<std.json.Value> = .None
-    let path: Vec<std.json.Value> = [key.clone()]
-    if op == "object.get" {
-        fallback = evaluate_term(policy, mut state, locals, args[2], depth + 1, mut output)?
-        if fallback.is_none() { return .None }
-        if key.is_array() { path = members(key) }
-    }
-    if path.is_empty() {
-        output = .None
-        return .Some(pair_result(rows, types, mut state, mut output)?)
-    }
-    for j in 0..rows.len() {
-        tick(mut state, depth)?
-        let row = rows[j]
-        if compare(row.at(0) ?? .Null, path[0]) != .Equal { continue }
-        if types.lookup(j) is .Some(t) {
-            let selected = select_term(mut state, t.children[1].clone(), path, 1, op, mut output)?
-            return if selected.is_some() { selected } else { fallback }
-        }
-        let item = row.at(1) ?? fail .Format
-        for i in 1..path.len() { item = lookup(item, path[i]) ?? return fallback }
-        output = .None
-        return .Some(item)
-    }
-    fallback
-}
-
 priv fn document(policy: Policy, mut state: Evaluation, name: str, depth: u64) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
     if state.overrides.lookup(name) is .Some(value) { return .Some(value.clone()) }
     let result = cached_result(policy, mut state, name, depth)?
-    if policy.keyed.contains(name) && result is .Some(rows) {
+    if policy.keyed.contains(name) && !policy.trees.contains(name) && result is .Some(rows) {
         let term: Option<Ground> = .None
         let types = state.row_types.get(name) ?? Map.new()
-        let value = if policy.trees.contains(name) {
-            project_tree(mut state, members(rows), types, [], "index", depth, mut term)? ?? fail .Format
-        } else { pair_result(members(rows), types, mut state, mut term)? }
+        let value = pair_result(members(rows), types, mut state, mut term)?
         if term is .Some(t) { state.terms.insert(name.clone(), t.clone()) }
         return .Some(value)
     }
@@ -432,18 +362,9 @@ priv fn invoke(policy: Policy, mut state: Evaluation, name: str, args: Vec<std.j
     }
     if keyed {
         if policy.trees.contains(name) {
-            // Keep each row's metadata attached while grouping equal prefixes.
-            let order: Vec<u64> = []
-            for i in 0..answers.values.len() { order.push(i) }
-            order.sort_by { a, b => compare(answers.values[a], answers.values[b]) }
-            let sorted: Vec<std.json.Value> = []
-            let sorted_types: Map<u64, Ground> = Map.new()
-            for i in order {
-                if answers.members.lookup(i) is .Some(row) { sorted_types.insert(sorted.len(), row.clone()) }
-                sorted.push(answers.values[i].clone())
-            }
-            answers.values = sorted
-            answers.members = sorted_types
+            let rows = term_children(answers.values, answers.members, mut state.remaining)?
+            rows.sort_by { a, b => ground_order(a.children[0], b.children[0]) }
+            return emit_term(project_tree(mut state, rows, 0, rows.len(), 0, depth)?, mut output)
         }
         if !answers.members.is_empty() { state.row_types.insert(name.clone(), answers.members.clone()) }
         return .Some(array(answers.values))
@@ -498,6 +419,13 @@ pub fn evaluate_with_signer(policy: Policy, query: str, input: Option<std.json.V
 }
 
 priv fn run_query(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options, move input_term: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+    let result = query_value(policy, query, input, data, options, input_term)?
+    // JSON cannot represent two distinct Rego keys with the same spelling.
+    if result is .Some(value) { check_document(value, 0)? }
+    result
+}
+
+priv fn query_value(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options, move input_term: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
     let prefix = if policy.roots.is_empty() { "data.${policy.package_name}." } else { "data." }
     let package_query = policy.roots.is_empty() && query.starts_with("data.") && !query.ends_with(".") && prefix.starts_with("$query.")
     if query != "data" && !package_query && !query.starts_with(prefix) { fail .UnknownRule(query.clone()) }
@@ -506,7 +434,9 @@ priv fn run_query(policy: Policy, query: str, input: Option<std.json.Value>, dat
         if data.get_view(policy.package_name.split(".")[0]).is_some() { fail .InvalidData }
         for root in policy.roots.items_view() { if data.get_view(root).is_some() { fail .InvalidData } }
     }
-    if input is .Some(doc) { check_document(doc, 0)? }
+    // Parsed Rego terms were validated while reading each literal. Their
+    // internal JSON projection can contain spelling collisions by design.
+    if input_term.is_none() && input is .Some(doc) { check_document(doc, 0)? }
     check_document(data, 0)?
     let state = Evaluation { input: input.clone(), input_term, data: data.clone(), remaining: options.budget, options }
     if query == "data" && !policy.roots.is_empty() {
@@ -547,32 +477,16 @@ priv fn run_query(policy: Policy, query: str, input: Option<std.json.Value>, dat
     }
     let fields = target[parent.len() + 1..].clone().split(".")
     if fields.contains("") { fail .UnknownRule(target.clone()) }
-    let first = 0u64
-    let selected: Option<Ground> = .None
-    let current = if policy.keyed.contains(parent) {
-        let rows = cached_result(policy, mut state, parent, 0)? ?? return .None
-        if policy.trees.contains(parent) {
-            let path: Vec<std.json.Value> = []
-            for field in fields { path.push(string(field)) }
-            let types = state.row_types.get(parent) ?? Map.new()
-            let ignored: Option<Ground> = .None
-            return project_tree(mut state, members(rows), types, path, "index", 1, mut ignored)?
-        }
-        first = 1
-        let types = state.row_types.get(parent) ?? Map.new()
-        read_entries(policy, mut state, Bindings {}, "index", members(rows), types, [.Name(parent.clone()), .Literal(string(fields[0]))], 1, mut selected)? ?? return .None
-    } else {
-        let value = document(policy, mut state, parent, 0)? ?? return .None
-        selected = (try state.terms.get(parent)).ok()
-        value
-    }
+    let current = document(policy, mut state, parent, 0)? ?? return .None
+    let selected = (try state.terms.get(parent)).ok()
     if selected is .Some(term) {
-        let path: Vec<std.json.Value> = []
-        for field in fields { path.push(string(field)) }
-        let ignored: Option<Ground> = .None
-        return select_term(mut state, term.clone(), path, first, "index", mut ignored)?
+        let item = term.clone()
+        for field in fields {
+            item = ground_lookup(item, Ground { value: string(field) }, mut state.remaining)? ?? return .None
+        }
+        return .Some(item.value)
     }
-    for i in first..fields.len() {
+    for i in 0..fields.len() {
         let field = fields[i]
         tick(mut state, 0)?
         if as_set {

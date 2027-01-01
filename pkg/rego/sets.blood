@@ -8,32 +8,6 @@ priv fn has_member(values: Vec<std.json.Value>, needle: std.json.Value, mut rema
     false
 }
 
-priv fn combine_sets(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> std.json.Value fails { Error } {
-    let result: Vec<std.json.Value> = []
-    let first = true
-    for group in args {
-        spend(mut remaining)?
-        let values = members(group)
-        if first {
-            result = values.clone()
-            first = false
-        } else if op == "union" || op == "|" {
-            for item in values {
-                if !has_member(result, item, mut remaining)? { result.push(item.clone()) }
-            }
-        } else {
-            let kept: Vec<std.json.Value> = []
-            for item in result {
-                spend(mut remaining)?
-                if has_member(values, item, mut remaining)? == (op != "set-minus") { kept.push(item.clone()) }
-            }
-            result = kept
-        }
-    }
-    result.sort_by { a, b => compare(a, b) }
-    array(result)
-}
-
 priv fn walk(value: std.json.Value, mut path: Vec<std.json.Value>, mut rows: Vec<std.json.Value>, mut remaining: u64) fails { Error } {
     spend(mut remaining)?
     if path.len() > 64 { fail .Limit }

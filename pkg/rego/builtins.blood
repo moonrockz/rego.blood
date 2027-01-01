@@ -74,8 +74,6 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
     if op == "net.lookup_ip_addr" { return .Some(lookup_address(args, mut remaining)?) }
     if op.starts_with("net.cidr_") { return cidr(op, args, mut remaining)? }
     let a = args[0]
-    if op == "union" || op == "intersection" { return .Some(combine_sets(op, members(a), mut remaining)?) }
-    if op == "|" || op == "&" || op == "set-minus" { return .Some(combine_sets(op, args, mut remaining)?) }
     if op == "#walk" {
         let path: Vec<std.json.Value> = []
         let rows: Vec<std.json.Value> = []

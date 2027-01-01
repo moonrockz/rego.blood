@@ -1,7 +1,7 @@
 # OPA Rego v1 conformance
 
 The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/workflows/ci.yml)
-runs five checks against the public example CLI. The Blood library itself needs
+runs six checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
 - [compare.py](compare.py) runs 1,440 decisions through both the Blood CLI and
@@ -97,6 +97,13 @@ neither OPA nor Python.
   Fourteen unsafe cases must agree on error category
   and source line. Another 10 malformed policies must fail compilation in
   both engines. Exact parser message text is outside this check.
+- [nested_sets.py](nested_sets.py) compares 159 decisions involving computed
+  keys, structural assignments, rule trees and nested sets. The same set
+  operations run against literals, comprehensions, partial rules and
+  function results. Tests check types and counts inside Rego so arrays
+  and sets with identical JSON remain distinguishable. Ten dynamic errors
+  must also match OPA in strict mode. Fifteen unsafe or ill-typed modules
+  must fail compilation with the same category and source line.
 - [typed_values.py](typed_values.py) compares 105 decisions outside the
   pinned corpus. It checks access for a blocked user and an allowed user
   after collection transformations, including a dynamic rule tree. The
@@ -209,6 +216,7 @@ python3 conformance/compiler.py "$work/eval"
 python3 conformance/unification.py "$work/eval"
 python3 conformance/compare.py "$work/eval"
 python3 conformance/typed_values.py "$work/eval"
+python3 conformance/nested_sets.py "$work/eval"
 
 git clone --depth 1 --filter=blob:none --sparse --branch v1.23.0 \
   https://github.com/open-policy-agent/opa.git "$work/opa"

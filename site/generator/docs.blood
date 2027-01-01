@@ -102,14 +102,14 @@ passing contains i if {
 }"#)
     v.p { v => v.text("With scores [3, 5, 4] and a bonus of 1, only the score at index 1 passes. Query data.scores.passing to get [1].") }
     v.h3(id: "collections") { v => v.text("Collections and conditions") }
-    v.p { v => v.text("Use some to find a match and every to check all members. Both can bind a key and a value. Array comprehensions keep duplicate values. Set comprehensions remove them. Object comprehensions require string keys.") }
+    v.p { v => v.text("Use some to find a match and every to check all members. Both can bind a key and a value. Array comprehensions keep duplicate values. Set comprehensions remove them. Object comprehensions can use computed Rego keys.") }
     snippet(mut v, "index.rego", r#"package lookup
 
 by_id[i] := name if { name := input[i] }
 first := by_id[0]
 indices := sort(object.keys(by_id))"#)
     snippet(mut v, "input.json", r#"["worker","agent"]"#)
-    v.p { v => v.text("Query data.lookup.first to get worker or data.lookup.indices to get [0, 1]. Direct lookup keeps numeric and string keys distinct. JSON export converts keys to strings and rejects collisions. Non-string keys still have limited support in nested objects and aliases.") }
+    v.p { v => v.text("Query data.lookup.first to get worker or data.lookup.indices to get [0, 1]. Direct lookup keeps numeric and string keys distinct. JSON export converts keys to strings and rejects collisions. Array and set keys retain their distinct types even when their JSON looks the same.") }
     v.h3(id: "reference-heads") { v => v.text("Nested rule paths") }
     v.p { v => v.text("Use a variable in a rule path to group results. Here each team gets a set of members. A second rule adds Ada to ops, even when the input omits that team.") }
     snippet(mut v, "teams.rego", r#"package teams
@@ -132,6 +132,21 @@ doc := wrap(roles)
 paths := [p | walk(doc, [p, v]); is_string(v)]
 result := [is_set(doc.roles), is_array(sort(doc.roles)), paths]
 # [true, true, [["roles", "ops"], ["roles", "qa"]]]"#)
+    v.h3(id: "nested-sets") { v => v.text("Nested sets and computed keys") }
+    v.p { v => v.text("Build a set of roles for each team. The union includes every available role. The intersection includes only roles shared by all teams. Both operations accept sets produced by rules, functions and comprehensions.") }
+    snippet(mut v, "access.rego", r#"package access
+
+groups := {{role | some role in row} | some row in input.teams}
+common := intersection(groups)
+available := union(groups)
+permissions := {["ops", "prod"]: available}
+
+result := [sort(roles), sort(common)] if {
+  key := [input.team, input.stage]
+  {key: roles} = permissions
+}"#)
+    snippet(mut v, "input.json", r#"{"teams":[["read","deploy"],["read"]],"team":"ops","stage":"prod"}"#)
+    v.p { v => v.text("Query data.access.result to get [[\"deploy\",\"read\"],[\"read\"]]. The computed array key matches the one-entry object and binds roles. Matching checks the entire object. Use permissions[key] to read one entry in a larger object.") }
     v.h3(id: "composite-keys") { v => v.text("Matching composite keys") }
     v.p { v => v.text("A pattern inside brackets binds the unknown fields of a key. This policy matches two-element arrays whose second element is 2. A set with the same numbers has a different type and does not match.") }
     snippet(mut v, "pairs.rego", r#"package pairs
@@ -206,9 +221,9 @@ allow if {
     v.p { v => v.text("Input and base data support up to 64 levels of JSON nesting. Evaluation depth is limited to 128. CIDR expansion stops at 65,536 addresses or the remaining budget, whichever comes first.") }
     v.p { v => v.text("The engine accepts up to 64 modules, 64 KiB per module, 1 MiB of combined source and 64 statements per body. The playground accepts one module. Steps count branches, expression visits, range elements and deduplication. Bound input sizes and use trusted policies. The budget does not cap memory or elapsed time.") }
     v.p { v => v.text("Numbers support up to 4,096 significant digits and normalized exponents from −32,768 to 32,768. Aligning operands can add up to 4,096 zeros. Regex patterns support up to 4,096 bytes and 32 captures. Named groups, Unicode properties and POSIX classes are unsupported.") }
-    v.p { v => v.text("Support for nested sets and computed keys in object patterns is partial. Functions accept JSON values and sets and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
+    v.p { v => v.text("Nested sets follow the usual evaluation limits. If two Rego keys would export as the same JSON field, select their values separately to avoid an export conflict. Functions accept JSON values and sets and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
     v.p { v => v.text("GraphQL parsing charges one step per source byte and allows 24 levels of nesting below a root selection, value or type. Validation costs additional steps. Pass query text when using fragments. Introspection beyond __typename, some field merging rules and diagnostic messages remain incomplete.") }
-    v.p { v => v.text("The native CLI matches all 2,538 pinned Rego v1 cases from OPA 1.23.0, including 2,270 decisions and 268 expected errors. Two cases use the native OpenSSL signer. Compiler checks cover 64 rejected policies and 31 accepted decisions. The unification and parser suite checks 145 cases, including complete syntax trees. Another 105 comparisons check typed keys, nested collections and access decisions after merges. These checks cover a subset of Rego behavior.") }
+    v.p { v => v.text("The native CLI matches all 2,538 pinned Rego v1 cases from OPA 1.23.0, including 2,270 decisions and 268 expected errors. Two cases use the native OpenSSL signer. Compiler checks cover 64 rejected policies and 31 accepted decisions. The unification and parser suite checks 145 cases, including complete syntax trees. The nested collection suite compares 159 decisions, 10 strict diagnostics and 15 rejected policies. Another 105 comparisons check typed keys, nested collections and access decisions after merges. These checks cover a subset of Rego behavior.") }
     v.p { v =>
         v.text("Compare your policy with OPA before adoption. See the ")
         v.link("$REPO/tree/main/conformance") { v => v.text("compatibility checks") }

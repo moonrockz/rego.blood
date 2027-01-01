@@ -3,7 +3,7 @@ namespace rego
 // A pointer is decoded once. Array-form paths retain Rego keys, including
 // array and set members, without converting them to strings.
 priv fn patch_path(operation: Ground, name: str, mut remaining: u64) -> Vec<Ground> fails { Error } {
-    let path = ground_lookup(operation, string(name), false, mut remaining)? ??
+    let path = ground_lookup(operation, Ground { value: string(name) }, mut remaining)? ??
         fail bad_call("json.patch", "missing required attribute '$name'")
     if path.value.is_array() && !path.as_set {
         if path.children.len() > 64 { fail .Limit }
@@ -42,7 +42,7 @@ priv fn patch_index(node: Ground, key: Ground, mut remaining: u64) -> u64 fails 
         spend(mut remaining)?
         if node.as_set {
             if ground_order(node.children[i], key) == .Equal { return i }
-        } else if !key.as_set && compare(field_key(node, i), key.value) == .Equal { return i }
+        } else if ground_order(field_term(node, i), key) == .Equal { return i }
     }
     n
 }
@@ -83,9 +83,9 @@ priv fn patch_edit(node: Ground, path: Vec<Ground>, pos: u64, op: str, item: Gro
         let types: Map<u64, Ground> = Map.new()
         for j in 0..n + 1 {
             if (j == n && i != n) || (j == i && remove) { continue }
-            let label = if j == i { key.value.clone() } else { field_key(node, j) }
+            let label = if j == i { key.clone() } else { field_term(node, j) }
             let value = if j == i { child.clone() } else { node.children[j].clone() }
-            let pair = sequence_term([Ground { value: label }, value], false)
+            let pair = sequence_term([label, value], false)
             types.insert(rows.len(), pair.clone())
             rows.push(pair.value)
         }
@@ -136,7 +136,7 @@ priv fn json_patch(values: Vec<std.json.Value>, types: Map<u64, Ground>, mut sta
                 action = "add"
             },
             "add" | "replace" | "test" => {
-                item = ground_lookup(operation, string("value"), false, mut state.remaining)? ?? fail bad_call(name, "missing required attribute 'value'")
+                item = ground_lookup(operation, Ground { value: string("value") }, mut state.remaining)? ?? fail bad_call(name, "missing required attribute 'value'")
                 if op == "test" {
                     let found = patch_read(doc, path, mut state.remaining)?
                     if ground_order(found, item) != .Equal {

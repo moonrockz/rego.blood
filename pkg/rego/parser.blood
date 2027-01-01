@@ -479,7 +479,7 @@ priv fn plain_statement(mut p: Parser, depth: u64) -> Step fails { Error } {
     let negated = p.keywords.is_empty() && keyword(mut p, "not")
     let left = if p.keywords.is_empty() { expression(mut p, depth)? } else { logic(mut p, depth, true)? }
     if take(mut p, ",") { return .Check(negated, pair_membership(mut p, left, depth)?) }
-    if !negated && (left is .Array(_) || left is .Object(_, _)) && take(mut p, ":=") {
+    if !negated && (left is .Array(_) || left is .Object(_, _) || left is .Apply("#object", _)) && take(mut p, ":=") {
         return .Unify(.Apply("#assign", [left]), expression(mut p, depth)?)
     }
     if left is .Apply(method, pair) && method == "=" { return .Unify(pair[0].clone(), pair[1].clone()) }

@@ -128,7 +128,12 @@ priv fn x509_extension(data: Vec<u8>, oid: str, mut value: DerRange, critical: b
         "2.5.29.19" => {
             let basic = der_take(data, mut value, 0x30)?
             ext.ca = x509_bool(data, mut basic)?
-            ext.path = if basic.pos == basic.end { -1i64 } else { x509_uint(data, mut basic)?.to_i64() }
+            ext.path = -1
+            if basic.pos < basic.end {
+                let limit = x509_uint(data, mut basic)?
+                if limit > 9223372036854775807u64 { fail .Format }
+                ext.path = limit.to_i64()
+            }
             ext.constraints = true
             x509_end(basic)?
         },

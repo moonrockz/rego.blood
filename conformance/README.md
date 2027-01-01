@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 1,367 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 1,428 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -16,7 +16,7 @@ neither OPA nor Python.
   limits, URIs and label sets. The suite also compares mixed-family CIDR
   merging and 28 regex patterns applied to 11 texts each, checking captures,
   splitting and replacement. It checks UUID parsing, glob escaping, virtual
-  documents, nested reference heads, merged package data and 75 invalid operations
+  documents, nested reference heads, merged package data and 84 invalid operations
   in both default and strict modes. The suite compares 1,800 quotients
   in 45 batches, including signed fractions and scaled operands. YAML
   checks cover document streams, ambiguous scalars and round trips.
@@ -60,6 +60,13 @@ neither OPA nor Python.
   entire parsed records, including the public keys, raw fields, requested
   extensions and alternative names. They also cover mixed bundles with
   the RSA fixture, CRLF line endings, base64 PEM and concatenated DER.
+  The [chain fixtures](chains.json) contain public certificates generated
+  with disposable OpenSSL keys. The verifier comparisons check complete
+  chains, alternate issuers, a wrong root with the same name, changed
+  signatures, CA and path constraints, unknown critical extensions,
+  server and client purposes, DNS and IP names, and validity boundaries
+  down to one nanosecond. The fixtures include an EC issuer using SHA-384
+  with P-256, an Ed25519 intermediate and a separate RSA signer.
   Private-key tests generate disposable RSA and Ed25519 keys with OpenSSL
   in a temporary directory. They compare complete key lists, JWKs and TLS
   records, including PEM bundles, DER inputs, mismatched pairs and damaged
@@ -76,9 +83,9 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,534 | 2,266 decisions and 268 expected errors matched. |
+| Pass | 2,536 | 2,268 decisions and 268 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 4 | Two decision cases require X.509 chain verification and two require RSA JWT signing. |
+| Rejected | 2 | Both decision cases require RSA JWT signing. |
 | Outside the adapter | 0 | CI fails if any case is skipped. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 

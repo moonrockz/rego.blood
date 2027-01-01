@@ -49,6 +49,9 @@ priv fn crypto_call(op: str, args: Vec<std.json.Value>, now_ns: Option<i64>, mut
     if op == "crypto.parse_private_keys" || op == "crypto.x509.parse_rsa_private_key" || op == "crypto.x509.parse_keypair" {
         return private_key_call(op, args, mut remaining)?
     }
+    if op == "crypto.x509.parse_and_verify_certificates" || op == "crypto.x509.parse_and_verify_certificates_with_options" {
+        return x509_verify_call(op, args, now_ns, mut remaining)?
+    }
     if op.starts_with("crypto.x509.") { return x509_call(op, args, mut remaining)? }
     if op == "providers.aws.sign_req" { return aws_sign(op, args, mut remaining)? }
     if op.starts_with("io.jwt.") { return jwt_op(op, args, now_ns, mut remaining)? }

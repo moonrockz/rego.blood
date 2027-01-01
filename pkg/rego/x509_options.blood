@@ -1,0 +1,122 @@
+namespace rego
+
+priv struct ChainOptions {
+    now: Option<i64>
+    dns: str = ""
+    usages: Vec<i64> = []
+}
+
+priv fn cert_options(op: str, options: std.json.Value, now: Option<i64>, mut remaining: u64) -> ChainOptions fails { Error } {
+    let result = ChainOptions { now }
+    for name in sorted_keys(options) {
+        spend(mut remaining)?
+        let value = options.get(name) ?? fail .Format
+        match name {
+            "DNSName" => {
+                result.dns = value.as_str() ?? fail bad_call(op, "'DNSName' should be a string")
+                charge_bytes(result.dns.len(), mut remaining)?
+            },
+            "CurrentTime" => {
+                if !value.is_number() { fail bad_call(op, "'CurrentTime' should be a number") }
+                result.now = .Some(value.as_i64() ?? fail bad_call(op, "'CurrentTime' should be a valid int64 number"))
+            },
+            "MaxConstraintComparisons" => {
+                // Name constraints are rejected during parsing, so no
+                // supported chain performs constraint comparisons.
+                if !value.is_number() { fail bad_call(op, "'MaxConstraintComparisons' should be a number") }
+                if value.as_i64().is_none() { fail bad_call(op, "'MaxConstraintComparisons' should be a valid number") }
+            },
+            "KeyUsages" => {
+                if !value.is_array() { fail bad_call(op, "'KeyUsages' should be an Array or Set") }
+                let names = ["KeyUsageAny", "KeyUsageServerAuth", "KeyUsageClientAuth", "KeyUsageCodeSigning",
+                    "KeyUsageEmailProtection", "KeyUsageIPSECEndSystem", "KeyUsageIPSECTunnel", "KeyUsageIPSECUser",
+                    "KeyUsageTimeStamping", "KeyUsageOCSPSigning", "KeyUsageMicrosoftServerGatedCrypto",
+                    "KeyUsageNetscapeServerGatedCrypto", "KeyUsageMicrosoftCommercialCodeSigning", "KeyUsageMicrosoftKernelCodeSigning"]
+                let invalid: Vec<str> = []
+                for item in members(value) {
+                    spend(mut remaining)?
+                    let .Some(s) = item.as_str() else { continue }
+                    let found = for i in 0..names.len() {
+                        if names[i] == s {
+                            if !result.usages.contains(i.to_i64()) { result.usages.push(i.to_i64()) }
+                            break true
+                        }
+                    } else { false }
+                    if !found { invalid.push(s.clone()) }
+                }
+                if !invalid.is_empty() { fail bad_call(op, "invalid entries for 'KeyUsages' found: [${std.text.join(invalid, " ")}]") }
+            },
+            _ => fail bad_call(op, "invalid key option"),
+        }
+    }
+    if result.usages.is_empty() { result.usages.push(1) }
+    result
+}
+
+priv fn cert_dns_name(name: str) -> bool {
+    for label in name.split(".") {
+        if label.is_empty() || label.starts_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false }
+        }
+    }
+    true
+}
+
+// Match only the appropriate subject alternative names, never the common
+// name. A wildcard consumes exactly one complete leftmost DNS label.
+priv fn cert_host(cert: std.json.Value, host: str) -> bool {
+    if host.is_empty() { return true }
+    if host.len() > 255 || !std.text.is_ascii(host) { return false }
+    let address = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if ip_bits(address) is .Some(bits) {
+        if bits.len() == 128 && bits.starts_with("${binary_digits(0, 80)}1111111111111111") { bits = bits[96..].clone() }
+        for ip in members(cert.get("IPAddresses") ?? .Null) {
+            if ip_bits(ip.as_str() ?? "") == .Some(bits.clone()) { return true }
+        }
+        return false
+    }
+    let name = std.text.ascii_lower_str(host)
+    if name.ends_with(".") { name = name[..name.len() - 1].clone() }
+    if !cert_dns_name(name) { return false }
+    for entry in members(cert.get("DNSNames") ?? .Null) {
+        let pattern = std.text.ascii_lower_str(entry.as_str() ?? "")
+        if name == pattern { return true }
+        if pattern.starts_with("*.") && (try name.find(".")).ok() is .Some(dot) && name[dot..] == pattern[1..] { return true }
+    }
+    false
+}
+
+priv fn invalid_chain() -> std.json.Value { array([boolean(false), array([])]) }
+
+priv fn x509_verify_call(op: str, args: Vec<std.json.Value>, now: Option<i64>, mut remaining: u64) -> std.json.Value fails { Error } {
+    require_type(op, args, 0, "string")?
+    if args.len() == 2 { require_type(op, args, 1, "object")? }
+    let source = args[0].as_str() ?? fail .Format
+    let parsed = x509_parse(op, source, false, mut remaining) catch {
+        Error.Format | Error.Evaluation { .. } => return invalid_chain(),
+        other => fail other,
+    }
+    let opts = if args.len() == 2 { args[1].clone() } else { std.json.object().finish() }
+    let options = cert_options(op, opts, now, mut remaining)?
+    if parsed.len() < 2 { return invalid_chain() }
+    let ns = options.now ?? fail .UnmockedBuiltin("time.now_ns")
+    let time = std.time.format_rfc3339(std.time.Timestamp { ns })
+    let pool = CertificatePool { certs: members(parsed), instant: "${time[..19]}Z", fractional: ns % 1000000000 != 0 }
+    let last = pool.certs.len() - 1
+    if !cert_host(pool.certs[last], options.dns) { return invalid_chain() }
+    // Go accepts a leaf directly pinned as its own trust anchor.
+    let start = if string_field(pool.certs[0], "Raw") == string_field(pool.certs[last], "Raw") { 0u64 } else { last }
+    // Issuer keys are checked when verifying signatures. Check the EC
+    // leaf as well, including when it is pinned directly.
+    if cert_int(pool.certs[last], "PublicKeyAlgorithm")? == 3 {
+        let spki = cert_bytes(pool.certs[last], "RawSubjectPublicKeyInfo")?
+        if (jwt_der(spki, false, true) ?? .None).is_none() { return invalid_chain() }
+    }
+    let attempts = 0u64
+    let path = cert_path(pool, [start], options.usages, mut attempts, mut remaining)? ?? return invalid_chain()
+    let chain: Vec<std.json.Value> = []
+    for index in path { chain.push(pool.certs[index].clone()) }
+    array([boolean(true), array(chain)])
+}

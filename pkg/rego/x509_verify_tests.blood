@@ -1,0 +1,94 @@
+namespace rego
+
+// Public test certificates from conformance/chains.json. An EC root signs
+// the Ed25519 intermediate, which signs the server certificate.
+priv fn test_cert_bundle(root: str) -> str {
+    let ca = r#"-----BEGIN CERTIFICATE-----
+MIIBJTCBzaADAgECAgEFMAoGCCqGSM49BAMDMA8xDTALBgNVBAMMBFJvb3QwIBcN
+MjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMBExDzANBgNVBAMMBklzc3Vl
+cjAqMAUGAytlcAMhAEGgzed1MxJ54tHPsQy0v7r1pJDNnZtu7YL/EWF6EVg1o0Uw
+QzASBgNVHRMBAf8ECDAGAQH/AgEAMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQU
+AfLV9mgT9X73gWyhFvvCVfIVEuIwCgYIKoZIzj0EAwMDRwAwRAIgNnG3lpcu/uDe
+2L71xKWEH4lxKQJm2zhrcPcJwt0JqN4CIGud1sB/Vw8NfyxyqY0Jsac6ntbCxOWe
+5oN4izDtvyyS
+-----END CERTIFICATE-----
+"#
+    let leaf = r#"-----BEGIN CERTIFICATE-----
+MIIBgzCCATWgAwIBAgIBCTAFBgMrZXAwETEPMA0GA1UEAwwGSXNzdWVyMCAXDTIw
+MDEwMTAwMDAwMFoYDzIxMDAwMTAxMDAwMDAwWjAeMRwwGgYDVQQDDBNzZXJ2aWNl
+LmV4YW1wbGUub3JnMCowBQYDK2VwAyEApessSB2IwkkpJvQWek4/VjBdeYHeEpLK
+96nInbtsGfOjgaIwgZ8wDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYD
+VR0lBAwwCgYIKwYBBQUHAwEwSwYDVR0RBEQwQoINKi5leGFtcGxlLm9yZ4cEwAAC
+AYcQIAENuAAAAAAAAAAAAAAAAoYZc3BpZmZlOi8vZXhhbXBsZS5vcmcvc2hpcDAd
+BgNVHQ4EFgQUhrgTiIT0uG5ykg3WSCqEfSNuDJEwBQYDK2VwA0EAyHCrShjLS62A
+s+yEGKlBv2t6ZWBxIeXXDpSXe3pAyk3Ur2OL49YKWYfmKx3tT+K4arBocLTUfwJt
+X6xRy3vHAg==
+-----END CERTIFICATE-----
+"#
+    "$root$ca$leaf"
+}
+
+test "certificate verification checks the supplied root, signatures, purpose, path and time" {
+    let root = r#"-----BEGIN CERTIFICATE-----
+MIIBUzCB+qADAgECAgEBMAoGCCqGSM49BAMCMA8xDTALBgNVBAMMBFJvb3QwIBcN
+MjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBFJvb3Qw
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQeAIhCgEwkZ2rldMN6DxF1hh8Xs7Ap
+Jq+KQD0UhNfimMrgppRMPRePgdbSgd510Yq36jZ3D1UvVwaaj3vJlI47o0UwQzAS
+BgNVHRMBAf8ECDAGAQH/AgEBMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUH7o2
+XwVGggMgDWqM0dq9u8C/3JgwCgYIKoZIzj0EAwIDSAAwRQIhAL6QbPIh3Xcc9i/w
+Wz4Mjo77O9Y+G/OkMDjvFonLYnEHAiBm2HQ35MY8cEzvYWTGPaeN3UK0FFK5llvv
+m+PEwrQNwA==
+-----END CERTIFICATE-----
+"#
+    let other = r#"-----BEGIN CERTIFICATE-----
+MIIBVDCB+qADAgECAgECMAoGCCqGSM49BAMCMA8xDTALBgNVBAMMBFJvb3QwIBcN
+MjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBFJvb3Qw
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATq3jaT/LmNkqnQqleFzkSV4MfgfWRg
+JHaZuHqn96hwODg4c+jnAyAK7l6yrCX0cbxf3tZADNXxhCDhLIvjB7xgo0UwQzAS
+BgNVHRMBAf8ECDAGAQH/AgEBMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUkzCF
+bq0SMoioJnEFzSR5Nw5F2VwwCgYIKoZIzj0EAwIDSQAwRgIhAMVvBWo0KSno8dmq
+SoYkopAdVOICOowut9sPWMBsMmBdAiEAg8lKPFQhaMTqVBkuQquIjmgbxVOuu8dN
+K5+1CcfLnTs=
+-----END CERTIFICATE-----
+"#
+    let policy = compile(r#"package gate
+        chain := crypto.x509.parse_and_verify_certificates(input)
+        summary := [chain[0], [c.Subject.CommonName | some c in chain[1]]]
+        named := crypto.x509.parse_and_verify_certificates_with_options(input, {
+            "CurrentTime": 1800000000000000000, "DNSName": "api.example.org"
+        })[0]
+        client := crypto.x509.parse_and_verify_certificates_with_options(input, {
+            "CurrentTime": 1800000000000000000, "KeyUsages": ["KeyUsageClientAuth"]
+        })[0]
+    "#)?
+    let valid = test_cert_bundle(root)
+    let data = std.json.object().finish()
+    let options = Options { now_ns: .Some(1800000000000000000) }
+    let input = string(valid)
+    let result = evaluate_with_options(policy, "data.gate.summary", .Some(input.clone()), data, options)?
+    assert (result ?? .Null).encode() == r#"[true,["service.example.org","Issuer","Root"]]"#
+    assert (query(policy, "data.gate.named", input)? ?? .Null).as_bool() == .Some(true)
+    assert (query(policy, "data.gate.client", input)? ?? .Null).as_bool() == .Some(false)
+    assert (try query(policy, "data.gate.chain", input)) is .Err(.UnmockedBuiltin("time.now_ns"))
+    let expired = Options { now_ns: .Some(4102444800000000001) }
+    let denied = evaluate_with_options(policy, "data.gate.chain", .Some(input.clone()), data, expired)?
+    assert (denied ?? .Null).encode() == "[false,[]]"
+    let small = Options { now_ns: options.now_ns, budget: 4000 }
+    assert (try evaluate_with_options(policy, "data.gate.chain", .Some(input), data, small)) is .Err(.Limit)
+    for invalid in [root, test_cert_bundle(other), valid.replace("X6xRy3vHAg==", "X6xRy3vHAw=="), "malformed"] {
+        let value = evaluate_with_options(policy, "data.gate.chain", .Some(string(invalid)), data, options)?
+        assert (value ?? .Null).encode() == "[false,[]]"
+    }
+}
+
+test "invalid verification options yield undefined or a strict builtin error" {
+    let policy = compile(r#"package gate
+        check := crypto.x509.parse_and_verify_certificates_with_options(input, {"KeyUsages": ["invalid"]})
+    "#)?
+    let input = string(test_cert_bundle(""))
+    assert query(policy, "data.gate.check", input)?.is_none()
+    let strict = Options { strict_builtin_errors: true }
+    let data = std.json.object().finish()
+    assert (try evaluate_with_options(policy, "data.gate.check", .Some(input), data, strict)) is
+        .Err(.Evaluation { code: "eval_builtin_error", line: 2, .. })
+}

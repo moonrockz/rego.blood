@@ -219,9 +219,11 @@ priv fn x509_parse(op: str, source: str, request: bool, mut remaining: u64) -> s
         return result
     }
     let certificates: Vec<std.json.Value> = []
+    // OPA's options variant returns Go certificate records without URIStrings.
+    let extended = op != "crypto.x509.parse_and_verify_certificates_with_options"
     while root.pos < root.end {
         if certificates.len() >= 64 { fail .Limit }
-        certificates.push(x509_record(data, mut root, false, true, mut remaining)?)
+        certificates.push(x509_record(data, mut root, false, extended, mut remaining)?)
     }
     array(certificates)
 }

@@ -97,8 +97,13 @@ priv fn ec_public(width: u64, x: Vec<u8>, y: Vec<u8>) -> EcPublic fails { Error 
 }
 
 priv fn ec_check(key: EcPublic, alg: str, digest: Vec<u8>, tag: Vec<u8>, mut remaining: u64) -> bool fails { Error } {
-    let width = ec_width(alg)
-    if key.width != width || tag.len() != 2 * width { return false }
+    if key.width != ec_width(alg) { return false }
+    ec_verify_raw(key, digest, tag, mut remaining)?
+}
+
+priv fn ec_verify_raw(key: EcPublic, digest: Vec<u8>, tag: Vec<u8>, mut remaining: u64) -> bool fails { Error } {
+    let width = key.width
+    if tag.len() != 2 * width || digest.len() > width { return false }
     // Bound repeated attempts in a JWK set, including failed signatures.
     let cost = width * width * 8
     if remaining < cost { fail .Limit }
@@ -108,7 +113,7 @@ priv fn ec_check(key: EcPublic, alg: str, digest: Vec<u8>, tag: Vec<u8>, mut rem
     let s = unsigned_big(tag.slice(width, 2 * width))?
     if r.is_zero() || s.is_zero() || r >= curve.n || s >= curve.n { return false }
 
-    // All three JWA hashes fit the order bit length (ES512 uses P-521).
+    // Callers supply a digest that fits the order bit length.
     let w = ec_inverse(s, curve.n)?
     let u = ec_mod(unsigned_big(digest)?.mul(w), curve.n)?.to_str_radix(2)
     let v = ec_mod(r.mul(w), curve.n)?.to_str_radix(2)

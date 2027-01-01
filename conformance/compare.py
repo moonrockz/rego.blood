@@ -180,9 +180,69 @@ def glob_pattern(rng):
                    for _ in range(rng.randrange(8)))
 
 
+def chain_cases(binary, policy, path):
+    """Compare complete paths, including the variant that omits URIStrings."""
+    certs = json.loads(Path(__file__).with_name("chains.json").read_text())
+    policy.write_text("""package chains
+        standard := crypto.x509.parse_and_verify_certificates(input)
+        options := crypto.x509.parse_and_verify_certificates_with_options(input.bundle, input.options)
+    """)
+
+    def bundle(*names):
+        return "".join(certs[name] for name in names)
+
+    def der(pem):
+        return base64.b64decode("".join(pem.splitlines()[1:-1]))
+
+    def encoded(raw):
+        return base64.b64encode(raw).decode()
+
+    chain = bundle("root", "ca", "leaf")
+    raw = b"".join(der(certs[name]) for name in ("root", "ca", "leaf"))
+    damaged = raw[:-1] + bytes([raw[-1] ^ 1])
+    cases = [
+        chain, encoded(raw), encoded(chain.encode()), encoded(damaged),
+        chain.replace("\n", "\r\n"), "", "bad PEM", "YQ==", certs["leaf"],
+        bundle("root", "direct"), bundle("rsa", "rsa_leaf"),
+        bundle("ca", "leaf"), bundle("fake", "ca", "leaf"),
+        bundle("leaf", "ca", "root"), bundle("root", "leaf"),
+        bundle("root", "unknown", "leaf"), bundle("root", "non_ca", "leaf"),
+        bundle("root", "ca", "client"), bundle("short", "ca", "leaf"),
+        bundle("root", "client_ca", "leaf"), bundle("root", "non_ca", "ca", "leaf"),
+        bundle("root", "ca", "fake", "leaf"), bundle("root", "client_ca", "ca", "leaf"),
+        bundle("root", "root"), bundle("root", "ca", "ca", "leaf"),
+    ]
+    for pem in cases:
+        path.write_text(json.dumps(pem))
+        compare(binary, policy, "data.chains.standard", path)
+
+    options = [
+        (chain, {"CurrentTime": ns}) for ns in (
+            1577836800000000000 - 1, 1577836800000000000, 1800000000000000000,
+            4102444800000000000, 4102444800000000001, 0, -1)
+    ] + [
+        (chain, {"DNSName": host}) for host in (
+            "SERVICE.EXAMPLE.ORG.", "www.example.org", "example.org", "two.sub.example.org",
+            "192.0.2.1", "192.0.2.2", "[2001:db8::2]", "2001:db8::3", "bad.example.com")
+    ] + [
+        (chain, {"KeyUsages": usages}) for usages in (
+            [], ["KeyUsageAny"], ["KeyUsageClientAuth"], ["KeyUsageServerAuth"],
+            ["KeyUsageClientAuth", "KeyUsageServerAuth"], ["KeyUsageCodeSigning"])
+    ] + [
+        (bundle("root", "ca", "client"), {"KeyUsages": ["KeyUsageClientAuth"]}),
+        (bundle("root", "client_ca", "leaf"), {"KeyUsages": ["KeyUsageClientAuth", "KeyUsageServerAuth"]}),
+        (chain, {"MaxConstraintComparisons": 10}), (encoded(damaged), {}), ("invalid", {}),
+    ]
+    for pem, opts in options:
+        path.write_text(json.dumps(dict(bundle=pem, options=opts)))
+        compare(binary, policy, "data.chains.options", path)
+    return len(cases) + len(options)
+
+
 def main(binary, root):
     path = root / "input.json"
     count = key_cases(binary, root / "keys.rego", path)
+    count += chain_cases(binary, root / "chains.rego", path)
     count += host_cases(binary, root / "host.rego", path)
     for command in ("show", "compare", "delete", None):
         for roles in ([], ["reader"], ["unknown", "analyst"]):
@@ -951,7 +1011,12 @@ nested.item := [rego.metadata.rule() | some x in [1, 2]; x == 2]
     # Each of these is undefined in default mode. Strict mode must identify
     # the same failure at the same source line in both evaluators.
     sign = "providers.aws.sign_req(input.request, input.config, 0)"
-    errors = tuple(('regex.globs_match(input, "a")', value)
+    root_cert = json.loads(Path(__file__).with_name("chains.json").read_text())["root"]
+    verify = "crypto.x509.parse_and_verify_certificates_with_options(input.bundle, input.options)"
+    errors = tuple((verify, dict(bundle=root_cert, options=opts)) for opts in (
+        1, {"Invalid": True}, {"DNSName": 123}, {"CurrentTime": False}, {"CurrentTime": 1.5},
+        {"MaxConstraintComparisons": "bad"}, {"KeyUsages": True}, {"KeyUsages": ["bad"]},
+    )) + tuple(('regex.globs_match(input, "a")', value)
                    for value in (1, "é]", "[a", "a**", "[z-a]", "[a-]", "a\\")) + (
               ('rego.parse_module(input, "package p")', 4),
               ('rego.parse_module("nested.rego", input)', False),
@@ -983,6 +1048,7 @@ nested.item := [rego.metadata.rule() | some x in [1, 2]; x == 2]
               ('crypto.x509.parse_keypair(input, "")', "invalid"),
               ('crypto.x509.parse_keypair("", input)', 2),
               ('crypto.x509.parse_keypair(input, input)', ""),
+              ("crypto.x509.parse_and_verify_certificates(input)", 42),
               ("crypto.x509.parse_certificates(input)", "YmFkc3RyaW5n"),
               ("crypto.x509.parse_certificates(input)", "foobar"),
               ("crypto.x509.parse_certificates(input)", rsa["pem"]),

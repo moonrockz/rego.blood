@@ -1,0 +1,157 @@
+namespace rego
+
+// Verify public signatures over the original TBSCertificate bytes. Never
+// serialize a parsed certificate to reconstruct the signed message.
+priv fn cert_bytes(cert: std.json.Value, name: str) -> Vec<u8> fails { Error } {
+    decode64(string_field(cert, name), false) ?? fail .Format
+}
+
+priv fn cert_int(cert: std.json.Value, name: str) -> i64 fails { Error } {
+    (cert.get(name) ?? fail .Format).as_i64() ?? fail .Format
+}
+
+// X.509 uses a DER pair of positive integers. Our public ECDSA verifier
+// takes two fixed-width, unsigned big-endian scalars.
+priv fn cert_ec_pair(signature: Vec<u8>, width: u64) -> Vec<u8> fails { Error } {
+    let root = DerRange { pos: 0, end: signature.len() }
+    let pair = der_take(signature, mut root, 0x30)?
+    x509_end(root)?
+    let tag: Vec<u8> = []
+    for _ in 0..2 {
+        let part = der_integer(signature, mut pair)?
+        if part.len() > width { fail .Format }
+        for _ in part.len()..width { tag.push(0) }
+        for b in part { tag.push(b) }
+    }
+    x509_end(pair)?
+    tag
+}
+
+priv fn cert_signature(child: std.json.Value, issuer: std.json.Value, mut remaining: u64) -> bool fails { Error } {
+    let signature = cert_bytes(child, "Signature")?
+    let message = cert_bytes(child, "RawTBSCertificate")?
+    charge_bytes(message.len() + signature.len(), mut remaining)?
+    let kind = cert_int(issuer, "PublicKeyAlgorithm")?
+    let code = cert_int(child, "SignatureAlgorithm")?
+    if code == 16 {
+        if kind != 4 || signature.len() != 64 { return false }
+        // RFC 8410 requires absent parameters.
+        let alg = cert_bytes(child, "RawSignatureAlgorithm")?
+        if std.enc.hex_str(alg.view_of()) != "300506032b6570" { return false }
+        let bytes = cert_bytes(issuer, "PublicKey")?
+        if bytes.len() != 32 { return false }
+        let public = [0u8; 32]
+        for i in 0..32 { public[i] = bytes[i] }
+        jwt_ed_cost(mut remaining)?
+        return std.crypto.ed25519_verify_bytes(public, message.view_of(), signature.view_of()) == .Valid
+    }
+    let alg = match code {
+        4 => "RS256", 5 => "RS384", 6 => "RS512",
+        10 => "ES256", 11 => "ES384", 12 => "ES512",
+        _ => return false,
+    }
+    let ec = code >= 10
+    if (ec && kind != 3) || (!ec && kind != 1) { return false }
+    let spki = cert_bytes(issuer, "RawSubjectPublicKeyInfo")?
+    let key = jwt_der(spki, false, ec)? ?? return false
+    let digest = jwt_digest(alg, message)?
+    match key {
+        .Rsa(rsa) => rsa_check("crypto.x509.parse_and_verify_certificates", rsa, alg, digest, signature, mut remaining)?,
+        .Ec(point) => {
+            let tag = cert_ec_pair(signature, point.width)?
+            // Unlike JOSE the hash is independent of the signer curve.
+            // For P-521 all supported hashes already fit the order.
+            let truncated = digest.slice(0, std.num.min(point.width, digest.len()))
+            ec_verify_raw(point, truncated, tag, mut remaining)?
+        },
+    }
+}
+
+priv fn cert_valid_at(cert: std.json.Value, instant: str, fractional: bool) -> bool {
+    // x509_time emits fixed-width whole seconds in UTC. Some certificates
+    // extend beyond the signed Unix nanosecond range.
+    let start = string_field(cert, "NotBefore")
+    let end = string_field(cert, "NotAfter")
+    if std.text.cmp(instant, start) == .Less || std.text.cmp(instant, end) == .Greater { return false }
+    if fractional && instant == end { return false }
+    (cert.get("UnhandledCriticalExtensions") ?? .Null) is .Null
+}
+
+priv fn cert_authority(cert: std.json.Value, intermediates: u64) -> bool fails { Error } {
+    if !((cert.get("IsCA") ?? .Null).as_bool() ?? false) { return false }
+    let usage = cert_int(cert, "KeyUsage")?
+    if usage != 0 && (usage & 32) == 0 { return false }
+    let length = cert_int(cert, "MaxPathLen")?
+    length < 0 || intermediates.to_i64() <= length
+}
+
+// At least one requested usage must survive every certificate in the path.
+priv fn cert_purposes(cert: std.json.Value, wanted: Vec<i64>) -> Vec<i64> {
+    if wanted.contains(0) { return [0] }
+    let usages = members(cert.get("ExtKeyUsage") ?? .Null)
+    if usages.is_empty() && (cert.get("UnknownExtKeyUsage") ?? .Null) is .Null { return wanted.clone() }
+    let allowed: Vec<i64> = []
+    for usage in usages {
+        let code = usage.as_i64() ?? continue
+        if code == 0 { return wanted.clone() }
+        if wanted.contains(code) && !allowed.contains(code) { allowed.push(code) }
+    }
+    allowed
+}
+
+priv struct CertificatePool {
+    certs: Vec<std.json.Value>
+    instant: str
+    fractional: bool
+}
+
+// The first certificate is the sole trust anchor. Search the intermediate
+// pool by raw distinguished name, preferring matching authority identifiers.
+// A matching name or key identifier never substitutes for a signature.
+priv fn cert_path(pool: CertificatePool, path: Vec<u64>, wanted: Vec<i64>, mut attempts: u64, mut remaining: u64) -> Option<Vec<u64>> fails { Error } {
+    let index = path[path.len() - 1]
+    let child = pool.certs[index]
+    if !cert_valid_at(child, pool.instant, pool.fractional) { return .None }
+    let allowed = cert_purposes(child, wanted)
+    if allowed.is_empty() { return .None }
+    if index == 0 { return .Some(path.clone()) }
+    let issuer = string_field(child, "RawIssuer")
+    let authority = string_field(child, "AuthorityKeyId")
+    let candidates: Vec<u64> = []
+    let others: Vec<u64> = []
+    let mismatched: Vec<u64> = []
+    for i in 0..pool.certs.len() - 1 {
+        spend(mut remaining)?
+        if path.contains(i) { continue }
+        let parent = pool.certs[i]
+        if string_field(parent, "RawSubject") != issuer { continue }
+        let id = string_field(parent, "SubjectKeyId")
+        if i == 0 || id == authority { candidates.push(i) }
+        else if id.is_empty() || authority.is_empty() { others.push(i) }
+        else { mismatched.push(i) }
+    }
+    for i in others { candidates.push(i) }
+    for i in mismatched { candidates.push(i) }
+    for i in candidates {
+        let parent = pool.certs[i]
+        if !cert_authority(parent, path.len() - 1)? { continue }
+        let repeated = for j in path {
+            if string_field(pool.certs[j], "RawSubject") == issuer &&
+                string_field(pool.certs[j], "RawSubjectPublicKeyInfo") == string_field(parent, "RawSubjectPublicKeyInfo") {
+                break true
+            }
+        } else { false }
+        if repeated { continue }
+        if attempts >= 100 { fail .Limit }
+        attempts += 1
+        let valid = cert_signature(child, parent, mut remaining) catch {
+            Error.Format | Error.UnsupportedJwt(_) | Error.Evaluation { .. } => false,
+            other => fail other,
+        }
+        if !valid { continue }
+        let next = path.clone()
+        next.push(i)
+        if cert_path(pool, next, allowed, mut attempts, mut remaining)? is .Some(found) { return .Some(found.clone()) }
+    }
+    .None
+}

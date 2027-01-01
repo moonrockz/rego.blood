@@ -231,6 +231,7 @@ unsupported calls still return undefined or a library-specific error.
 | RSA verification | `io.jwt.verify_rs256`, `io.jwt.verify_rs384`, `io.jwt.verify_rs512`, `io.jwt.verify_ps256`, `io.jwt.verify_ps384`, `io.jwt.verify_ps512` |
 | Tokens | `io.jwt.decode`, `io.jwt.decode_verify`, `io.jwt.verify_hs256`, `io.jwt.verify_hs384`, `io.jwt.verify_hs512`, `io.jwt.verify_eddsa`, `io.jwt.encode_sign`, `io.jwt.encode_sign_raw` |
 | Private keys | `crypto.parse_private_keys`, `crypto.x509.parse_rsa_private_key` and `crypto.x509.parse_keypair` |
+| Chain verification | `crypto.x509.parse_and_verify_certificates` and `crypto.x509.parse_and_verify_certificates_with_options` |
 | X.509 | `crypto.x509.parse_certificates` and `crypto.x509.parse_certificate_request` |
 | Digests | `crypto.md5`, `crypto.sha1`, `crypto.sha256`, `crypto.hmac.md5`, `crypto.hmac.sha1`, `crypto.hmac.sha256`, `crypto.hmac.sha512`, `crypto.hmac.equal` |
 | Time | `time.now_ns`, `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns`, `time.parse_ns` and `time.format` |
@@ -412,6 +413,30 @@ diagnostics than OPA. Input is limited to 1 MiB, 64 certificates and
 65,535 bytes per DER field. Callers matching every `rego.Error` variant
 must handle both `UnsupportedTemplate` and `UnsupportedX509`.
 
+**Experimental chain verification.** Use test data only. For
+`crypto.x509.parse_and_verify_certificates(bundle)`, supply a trusted
+root first, any intermediates next and the leaf last. The result is
+`[true, chain]` in leaf-to-root order or `[false, []]` on failed
+verification. The caller chooses the trust anchor. Never let an untrusted
+request choose its own root. The evaluator uses no system trust store
+and performs no network access or revocation checks.
+
+`crypto.x509.parse_and_verify_certificates_with_options(bundle, options)`
+accepts `CurrentTime` in Unix nanoseconds, `DNSName` for DNS or IP subject
+alternative names and `KeyUsages` such as `["KeyUsageClientAuth"]`.
+The default purpose is server authentication. A requested purpose must
+be allowed along the entire path. Supply `Options.now_ns` when embedding
+unless you pass `CurrentTime`. The CLI supplies the current time. As in
+OPA 1.23, only the one-argument variant adds `URIStrings`.
+`MaxConstraintComparisons` is type-checked. Certificates with name
+constraints raise `UnsupportedX509`.
+
+The verifier checks validity dates, raw issuer and subject names,
+signatures, CA status, signing usage, path length and unhandled critical
+extensions. It supports Ed25519, RSA PKCS #1 v1.5 and ECDSA on P-256,
+P-384 or P-521. RSA and ECDSA support SHA-256, SHA-384 and SHA-512. The usual evaluation budget applies, with up to 100 signature
+attempts. This is a subset of OPA’s certificate verification behavior.
+
 **Use disposable test keys only.** Private-key parsing exposes secret
 components in the result. Keep real keys out of policies, logs and the
 playground. Parsing is experimental and uses variable-time arithmetic.
@@ -453,9 +478,9 @@ For JWKs, supply `kty: "EC"`, `crv` and base64url-encoded `x` and `y`.
 A verification attempt costs 8,192, 18,432 or 34,848 evaluation steps
 respectively, plus parsing costs. Large key sets may exhaust the budget.
 
-A PEM X.509 certificate can supply an RSA or ECDSA key. The parser extracts the
-public key only. Callers must establish trust separately since the evaluator
-does not validate chains, dates, extensions or certificate signatures.
+A PEM X.509 certificate can supply an RSA or ECDSA public key for JWT
+verification. Callers must establish trust separately. The JWT built-ins
+do not validate chains, dates, extensions or certificate signatures.
 
 Signing uses octet or Ed25519 JWKs. RSA and ECDSA signing and encrypted
 tokens remain unsupported. MD5 and SHA-1 are included for legacy compatibility only.
@@ -544,8 +569,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,534 of 2,538 cases in OPA 1.23.0, including 2,266 decision cases and
-268 expected errors. The evaluator rejects the other 4 cases. The runner skips none.
+2,536 of 2,538 cases in OPA 1.23.0, including 2,268 decision cases and
+268 expected errors. The evaluator rejects the other 2 cases. The runner skips none.
 
 ## Website
 

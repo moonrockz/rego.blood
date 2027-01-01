@@ -39,6 +39,10 @@ jobs:
           blood build eval.main --release -o "$RUNNER_TEMP/eval"
           python3 conformance/test_decisions.py
           python3 conformance/compare.py "$RUNNER_TEMP/eval"
+      - name: Check compiler signatures and compare policy validation with OPA
+        run: |
+          python3 tools/generate_signatures.py --check
+          python3 conformance/compiler.py "$RUNNER_TEMP/eval"
       - name: Compare typed collection decisions with OPA
         run: python3 conformance/typed_values.py "$RUNNER_TEMP/eval"
       - name: Fetch OPA v1.23.0 test cases

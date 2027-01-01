@@ -11,6 +11,8 @@ priv struct Scope {
     constants: Map<str, str> = Map.new()
     sets: Set<str> = Set.new()
     bound: Set<str> = Set.new()
+    used: Set<str> = Set.new()
+    retries: u64 = 0
     dependencies: Set<str> = Set.new()
 }
 
@@ -73,7 +75,10 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
         .Literal(_) | .Grounded(_) => (),
         .Name(name) | .Qualified(name) => {
             if scope.fallback { fail invalid(scope.line, "Expected a constant default") }
-            if expr is .Name(_) && (name == "input" || name == "data" || scope.locals.contains(name)) { return expr.clone() }
+            if expr is .Name(_) && (name == "input" || name == "data" || scope.locals.contains(name)) {
+                let _ = scope.used.insert(name.clone())
+                return expr.clone()
+            }
             if !kinds.contains(name) && name.contains(".") {
                 let path = name.split(".")
                 let root = path[0].clone()
@@ -96,13 +101,13 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 }
                 return resolve(value, mut scope, kinds, context)?
             }
-            if !kinds.contains(name) || scope.functions.contains(name) { fail invalid(scope.line, "Unbound name '$name'") }
+            if !kinds.contains(name) || scope.functions.contains(name) { fail unsafe_variable(name, scope.line) }
             let _ = scope.dependencies.insert(name.clone())
         },
         .Query(kind, args, steps, names) => {
             // A closed comprehension is legal in a default. Its local scope
             // can read input and base data when the fallback is evaluated.
-            let nested = Scope { annotation: scope.annotation.clone(), chain: scope.chain.clone(), line: scope.line, fallback: false, functions: scope.functions.clone(), branches: scope.branches.clone(), constants: scope.constants.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
+            let nested = Scope { retries: scope.retries, annotation: scope.annotation.clone(), chain: scope.chain.clone(), line: scope.line, fallback: false, functions: scope.functions.clone(), branches: scope.branches.clone(), constants: scope.constants.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
             let head = Expr.Literal(boolean(true))
             if kind == "every" {
                 head = resolve(args[0], mut scope, kinds, .Collection)?
@@ -115,8 +120,20 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                     let _ = nested.sets.remove(name)
                 }
             }
-            let compiled = check_body(steps, mut nested, kinds)?
+            let projection: Option<Expr> = if kind == "every" { .None } else { .Some(args[0].clone()) }
+            let compiled = check_body(steps, mut nested, kinds, projection) catch {
+                error => { scope.retries = nested.retries; fail error },
+            }
+            scope.retries = nested.retries
             if kind != "every" { head = resolve(args[0], mut nested, kinds, .Collection)? }
+            for name in names {
+                if !name.starts_with("#") && !nested.used.contains(name) {
+                    fail invalid(scope.line, "rego_compile_error: declared var $name unused")
+                }
+            }
+            for name in nested.used.items_view() {
+                if !nested.bound.contains(name) { let _ = scope.used.insert(name.clone()) }
+            }
             for name in nested.dependencies.items_view() { let _ = scope.dependencies.insert(name.clone()) }
             return .Query(kind.clone(), [head], compiled, names.clone())
         },
@@ -317,131 +334,95 @@ priv fn destructure(pattern: Expr, source: Expr, mut scope: Scope, kinds: Map<st
     }
 }
 
-priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) -> Vec<Step> fails { Error } {
-    let body: Vec<Step> = []
-    let markers = 0u64
-    let declared: Set<str> = Set.new()
-    let deferred: Vec<Step> = []
-    let source_line = scope.line
-    for original in steps {
-        if original is .At(n) { source_line = n; markers += 1; body.push(original.clone()); continue }
-        // Negative equality cannot introduce bindings. If a bare operand
-        // is still free, check it after the positive clauses have run.
-        if original is .Check(negated, expr) && negated && expr is .Apply(op, args) && op == "==" &&
-            (fresh(args[0], scope, kinds).is_some() || fresh(args[1], scope, kinds).is_some()) {
-            deferred.push(.At(source_line))
-            deferred.push(original.clone())
-            continue
+priv fn lower_statement(original: Step, mut scope: Scope, kinds: Map<str, bool>, mut body: Vec<Step>) fails { Error } {
+    if original is .Modified(inner, changes) {
+        let resolved = resolve_changes(changes, mut scope, kinds)?
+        // Evaluate the replacements once in the outer environment.
+        // All index scans generated for this statement see the same overlay.
+        let overlay: Vec<Expr> = []
+        let i = 0u64
+        while i < resolved.len() {
+            let local = "#override${body.len()}"
+            body.push(.Bind(local.clone(), resolved[i + 1].clone()))
+            overlay.push(resolved[i].clone())
+            overlay.push(.Name(local))
+            i += 2
         }
-        if original is .Declare(names) {
-            for name in names {
-                if name.contains(".") || name == "data" || name == "input" || kinds.contains(name) ||
-                    scope.bound.contains(name) || !declared.insert(name.clone()) {
-                    fail invalid(scope.line, "Invalid variable declaration '$name'")
-                }
-                let _ = scope.constants.remove(name)
-                let _ = scope.locals.remove(name)
-                let _ = scope.sets.remove(name)
-            }
-            continue
+        for sub in check_body(inner, mut scope, kinds)? {
+            body.push(wrap_step(sub, overlay)?)
         }
-        if original is .Modified(inner, changes) {
-            let resolved = resolve_changes(changes, mut scope, kinds)?
-            // Evaluate the replacements once in the outer environment.
-            // All index scans generated for this statement see the same overlay.
-            let overlay: Vec<Expr> = []
-            let i = 0u64
-            while i < resolved.len() {
-                let local = "#override${body.len()}"
-                body.push(.Bind(local.clone(), resolved[i + 1].clone()))
-                overlay.push(resolved[i].clone())
-                overlay.push(.Name(local))
-                i += 2
-            }
-            for sub in check_body(inner, mut scope, kinds)? {
-                body.push(wrap_step(sub, overlay)?)
-            }
-            if body.len() > 128 + markers { fail .Limit }
-            continue
-        }
-        let step = original.clone()
-        if original is .Check(negated, expr) && expr is .Apply(op, args) && op.starts_with("call:") {
-            if scope.functions.lookup(op[5..]) is .Some(arity) && args.len() == arity + 1 {
-                let call = Expr.Apply(op.clone(), args.slice(0, arity))
-                step = if negated { .Check(true, .Apply("==", [call, args[arity].clone()])) }
-                    else { .Unify(call, args[arity].clone()) }
-            }
-        }
-        // walk yields a sequence of [path, value] pairs. Reuse ordinary
-        // iteration and structural unification for its output pattern.
-        if step is .Bind(name, expr) && expr is .Apply(op, args) && op == "walk" {
-            step = .Each(name.clone(), .Apply("#walk", args.clone()))
-        } else if step is .Unify(left, right) {
-            let call = if right is .Apply(op, _) && op == "walk" { right.clone() } else { left.clone() }
-            if call is .Apply(op, args) && op == "walk" {
-                let pattern = if right is .Apply(method, _) && method == "walk" { left.clone() } else { right.clone() }
-                let local = "#walk${body.len()}"
-                scans(args[0], mut scope, kinds, mut body)?
-                let domain = resolve(.Apply("#walk", args.clone()), mut scope, kinds, .Value)?
-                body.push(.Each(local.clone(), domain))
-                let _ = scope.locals.insert(local.clone())
-                step = .Unify(pattern, .Name(local))
-            }
-        }
-        let lowered: Step = match step {
-            .Declare(_) | .At(_) | .Modified(_, _) => fail .Format,
-            .Unify(left, right) => {
-                scans(left, mut scope, kinds, mut body)?
-                scans(right, mut scope, kinds, mut body)?
-                if fresh(left, scope, kinds) is .Some(name) { .Bind(name.clone(), right.clone()) }
-                else if fresh(right, scope, kinds) is .Some(name) { .Bind(name.clone(), left.clone()) }
-                else {
-                    destructure(left, right, mut scope, kinds, mut body)?
-                    destructure(right, left, mut scope, kinds, mut body)?
-                    .Check(false, .Apply("==", [left.clone(), right.clone()]))
-                }
-            },
-            .Check(negated, expr) => {
-                if !negated { scans(expr, mut scope, kinds, mut body)? }
-                step.clone()
-            },
-            .Bind(_, expr) | .Each(_, expr) => {
-                scans(expr, mut scope, kinds, mut body)?
-                step.clone()
-            },
-        }
-        let each = lowered is .Each(_, _)
-        match lowered {
-            .Check(negated, expr) => body.push(.Check(negated, resolve(expr, mut scope, kinds, .Predicate)?)),
-            .Each(name, expr) | .Bind(name, expr) => {
-                let value = resolve(expr, mut scope, kinds, .Collection)?
-                if name == "input" || name == "data" || kinds.contains(name) || !scope.bound.insert(name.clone()) {
-                    fail invalid(scope.line, "Duplicate or reserved binding '$name'")
-                }
-                let _ = scope.constants.remove(name)
-                if !each && expr is .Literal(v) && v.as_str() is .Some(field) { scope.constants.insert(name.clone(), field.clone()) }
-                let as_set = set_expr(expr, scope, kinds)
-                let _ = scope.locals.insert(name.clone())
-                let _ = scope.sets.remove(name)
-                if each { body.push(.Each(name.clone(), value)) }
-                else {
-                    if as_set { let _ = scope.sets.insert(name.clone()) }
-                    body.push(.Bind(name.clone(), value))
-                }
-            },
-            .Declare(_) | .At(_) | .Modified(_, _) | .Unify(_, _) => fail invalid(scope.line, "Unresolved unification"),
-        }
-        if body.len() > 128 + markers { fail .Limit }
+        return
     }
-    for step in deferred {
-        if step is .Check(_, expr) { body.push(.Check(true, resolve(expr, mut scope, kinds, .Predicate)?)) }
-        else { markers += 1; body.push(step.clone()) }
+    let step = original.clone()
+    if original is .Unify(left, right) && left is .Apply(op, args) && (op == "#assign" || op == "#some") {
+        step = .Unify(args[0].clone(), right.clone())
     }
-    if body.len() > 128 + markers { fail .Limit }
-    for name in declared.items_view() {
-        if !scope.bound.contains(name) { fail invalid(scope.line, "Unbound variable '$name'") }
+    if original is .Check(negated, expr) && expr is .Apply(op, args) && op.starts_with("call:") {
+        if scope.functions.lookup(op[5..]) is .Some(arity) && args.len() == arity + 1 {
+            let call = Expr.Apply(op.clone(), args.slice(0, arity))
+            step = if negated { .Check(true, .Apply("==", [call, args[arity].clone()])) }
+                else { .Unify(call, args[arity].clone()) }
+        }
     }
-    body
+    // walk yields a sequence of [path, value] pairs. Reuse ordinary
+    // iteration and structural unification for its output pattern.
+    if step is .Bind(name, expr) && expr is .Apply(op, args) && op == "walk" {
+        step = .Each(name.clone(), .Apply("#walk", args.clone()))
+    } else if step is .Unify(left, right) {
+        let call = if right is .Apply(op, _) && op == "walk" { right.clone() } else { left.clone() }
+        if call is .Apply(op, args) && op == "walk" {
+            let pattern = if right is .Apply(method, _) && method == "walk" { left.clone() } else { right.clone() }
+            let local = "#walk${body.len()}"
+            scans(args[0], mut scope, kinds, mut body)?
+            let domain = resolve(.Apply("#walk", args.clone()), mut scope, kinds, .Value)?
+            body.push(.Each(local.clone(), domain))
+            let _ = scope.locals.insert(local.clone())
+            step = .Unify(pattern, .Name(local))
+        }
+    }
+    let lowered: Step = match step {
+        .Declare(_) | .At(_) | .Modified(_, _) => fail .Format,
+        .Unify(left, right) => {
+            scans(left, mut scope, kinds, mut body)?
+            scans(right, mut scope, kinds, mut body)?
+            if fresh(left, scope, kinds) is .Some(name) { .Bind(name.clone(), right.clone()) }
+            else if fresh(right, scope, kinds) is .Some(name) { .Bind(name.clone(), left.clone()) }
+            else {
+                destructure(left, right, mut scope, kinds, mut body)?
+                destructure(right, left, mut scope, kinds, mut body)?
+                .Check(false, .Apply("==", [left.clone(), right.clone()]))
+            }
+        },
+        .Check(negated, expr) => {
+            if !negated { scans(expr, mut scope, kinds, mut body)? }
+            step.clone()
+        },
+        .Bind(_, expr) | .Each(_, expr) => {
+            scans(expr, mut scope, kinds, mut body)?
+            step.clone()
+        },
+    }
+    let each = lowered is .Each(_, _)
+    match lowered {
+        .Check(negated, expr) => body.push(.Check(negated, resolve(expr, mut scope, kinds, .Predicate)?)),
+        .Each(name, expr) | .Bind(name, expr) => {
+            let value = resolve(expr, mut scope, kinds, .Collection)?
+            if name == "input" || name == "data" || kinds.contains(name) || !scope.bound.insert(name.clone()) {
+                fail invalid(scope.line, "Duplicate or reserved binding '$name'")
+            }
+            let _ = scope.constants.remove(name)
+            if !each && expr is .Literal(v) && v.as_str() is .Some(field) { scope.constants.insert(name.clone(), field.clone()) }
+            let as_set = set_expr(expr, scope, kinds)
+            let _ = scope.locals.insert(name.clone())
+            let _ = scope.sets.remove(name)
+            if each { body.push(.Each(name.clone(), value)) }
+            else {
+                if as_set { let _ = scope.sets.insert(name.clone()) }
+                body.push(.Bind(name.clone(), value))
+            }
+        },
+        .Declare(_) | .At(_) | .Modified(_, _) | .Unify(_, _) => fail invalid(scope.line, "Unresolved unification"),
+    }
 }
 
 /// Resolve after collecting all heads so forward references are legal. All
@@ -518,11 +499,7 @@ priv fn validate(mut policy: Policy, metadata: MetadataIndex) fails { Error } {
             }
             let _ = scope.bound.insert(name.clone())
         }
-        rule.body = check_body(rule.body, mut scope, kinds)?
-        // A free index in a head contributes one result per binding, just
-        // like a body reference. Conflicting complete results still fail.
-        let original_head = rule.head.clone()
-        scans(original_head, mut scope, kinds, mut rule.body)?
+        rule.body = check_body(rule.body, mut scope, kinds, .Some(rule.head.clone()))?
         if rule.body.len() > 128 {
             let evaluated = 0u64
             for step in rule.body.clone() { if !(step is .At(_)) { evaluated += 1 } }
@@ -533,6 +510,9 @@ priv fn validate(mut policy: Policy, metadata: MetadataIndex) fails { Error } {
             edges.push_entry(rule.name.clone(), name.clone())
         }
     }
+    let indices: Map<str, Vec<u64>> = Map.new()
+    for i in 0..policy.rules.len() { indices.push_entry(policy.rules[i].name.clone(), i) }
+    let checker = TypeChecker {}
     let ready: Set<str> = Set.new()
     while ready.len() < kinds.len() {
         let before = ready.len()
@@ -544,7 +524,11 @@ priv fn validate(mut policy: Policy, metadata: MetadataIndex) fails { Error } {
                     if !ready.contains(dep) { blocked = true; break }
                 }
             }
-            if !blocked { let _ = ready.insert(name.clone()) }
+            if !blocked {
+                let kind = infer_document(policy.rules, indices.get(name) ?? fail .Format, mut checker)?
+                checker.documents.insert(name.clone(), kind)
+                let _ = ready.insert(name.clone())
+            }
         }
         if ready.len() == before {
             for rule in policy.rules {

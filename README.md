@@ -151,7 +151,8 @@ test "only reviewers may approve" {
 ```
 
 - `rego.compile(source)` returns a validated `rego.Policy`. Syntax errors and
-  unsafe names identify a one-based source line. Rule checks use the head line.
+  unsafe names identify a one-based source line. Body diagnostics use the
+  statement line and rule head diagnostics use the head line.
 - `rego.compile_modules(sources)` accepts a `Vec<str>` of module source texts.
   A module can import another package with `import data.shared.checks as checks`
   or use a fully qualified reference. Files in the same package share rules.
@@ -202,6 +203,40 @@ message, zero-based module index and one-based line (0 when unavailable).
 Strict mode checks evaluated calls, including overrides. A missing operand
 remains undefined. The supported diagnostics cover a subset of OPA. Some
 unsupported calls still return undefined or a library-specific error.
+
+### Compile-time checks
+
+Both compilers check every rule before evaluation, including negated calls
+and unreachable statements. For example, `not startswith(1, "a")` fails
+compilation with `Error.Invalid` and a `rego_type_error` message. For
+`startswith(input.name, "a")`, the type of `input.name` is unknown until
+evaluation. Use `is_string(input.name)` to require a string before a negated
+check. Strict built-in errors apply only at runtime.
+
+```rego
+package release
+
+default allow := false
+allow if {
+    is_string(user)
+    not startswith(user, "bot-")
+    user = input.user
+}
+```
+
+Here the compiler moves the unification that binds `user` ahead of its
+uses. A negated expression cannot supply a binding. Changing the last
+line to `user := input.user` would be a `rego_compile_error` because
+assignment must precede any use in that scope. Removing it leaves an
+unsafe variable and produces `rego_unsafe_var_error`. The compiler limits
+each rule to 4,096 deferred statement attempts across its nested scopes.
+
+The checker uses [signatures](pkg/rego/signatures.blood) derived from OPA
+1.23.0, literal field and index types, local bindings and rule dependencies.
+It infers simple function parameter constraints. Mixed rule alternatives,
+dynamic keys and some nested collection types can remain unknown. As in
+the pinned OPA version, `every` checks its domain statically and evaluates
+the body with runtime values. Variable safety applies inside the body.
 
 ## Supported Rego subset
 
@@ -292,8 +327,7 @@ equality, iteration and aggregates. Sets are distinct from arrays during
 evaluation and become arrays on JSON export. Functions accept JSON values
 and sets. A set member appears as its own key in `walk` paths. Functions
 used as mocks call the original built-ins within their bodies.
-Missing references and most built-in type
-mismatches yield undefined.
+Missing input fields and most dynamic built-in type mismatches yield undefined.
 
 Use `rego.parse_module(filename, source)` to inspect a Rego v1 module
 without loading its imports or executing its rules. The filename labels
@@ -538,7 +572,9 @@ example, `time.format([0, "America/New_York", "RFC3339"])` yields
 and common Go reference-time layouts. Prefer numeric offsets when parsing
 because abbreviations alone do not identify a zone. Calendar shifts use
 local civil time across daylight-saving changes. `time.diff` uses the
-first operand's zone.
+first operand's zone. OPA 1.23.0 declares a numeric first operand for
+`time.add_date`. A literal array there fails compilation. A zoned timestamp
+supplied through dynamic input still works at runtime.
 
 The [zone generator](tools/generate_zones.py) embeds 598 names and aliases
 from public-domain IANA tzdata 2026f. Native and WebAssembly builds use the
@@ -579,7 +615,7 @@ it reports `UnmockedBuiltin`. Hosts opting into this test protocol use
 Callers exhaustively matching `rego.Error` must include this new variant.
 
 The engine does not yet support arbitrary query expressions,
-statement reordering, general two-way unification, arbitrary nested
+general two-way unification, arbitrary nested
 sets or the OPA Wasm ABI. Quantity strings can contain a decimal or
 exponent. Only `units.parse_bytes` truncates fractional results. The parser
 and built-in diagnostics can differ from OPA.
@@ -598,11 +634,15 @@ blood lint
 blood test --engine native
 blood test --release
 blood build eval.main --release -o /tmp/rego-eval
+python3 tools/generate_signatures.py --check
+python3 conformance/compiler.py /tmp/rego-eval
 python3 conformance/compare.py /tmp/rego-eval
 python3 conformance/typed_values.py /tmp/rego-eval
 ```
 
-The comparison commands need Python 3 and OPA 1.23.0 on PATH. The [comparison
+The comparison commands need Python 3 and OPA 1.23.0 on PATH. The
+[compiler suite](conformance/compiler.py) checks 64 rejections against
+`opa check` and 31 accepted decisions against `opa eval`. The [comparison
 suite](conformance/compare.py) runs the same policies and documents through
 both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. The [typed value suite](conformance/typed_values.py)

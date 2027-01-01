@@ -1,0 +1,67 @@
+namespace rego
+
+test "compile rejects statically invalid calls under negation and in dead rules" {
+    for body in [r#"not startswith(1, "a")"#, r#"false; startswith(1, "a")"#,
+                 r#"n := count("x"); not startswith(n, "a")"#,
+                 r#"xs := [1, "two"]; sum(xs)"#, r#"1 == "1""#, r#"1 + "1""#,
+                 r#"some x in [1]; lower(x)"#, r#"false; array.slice([], true, 0)"#] {
+        let source = "package gate\ndefault allow := false\nallow if {\n    $body\n}"
+        let .Err(.Invalid { line, message }) = try compile(source) else { assert false; return }
+        assert line == 4
+        assert message.starts_with("rego_type_error:")
+    }
+    let bad = try compile("package gate\nallow := true\nunused := count(1)")
+    assert bad is .Err(.Invalid { line: 3, .. })
+    let modules: Vec<str> = [r#"package gate
+        import data.helpers
+        allow if not helpers.prefix(1)
+    "#, r#"package helpers
+        prefix(x) := startswith(x, "a")
+    "#]
+    assert (try compile_modules(modules)) is .Err(.Invalid { line: 3, .. })
+}
+
+test "dynamic argument errors remain runtime decisions with optional strict diagnostics" {
+    let p = compile("package gate\nallow if not startswith(input, \"a\")")?
+    let n = std.json.Value.from_i64(1)
+    assert query(p, "data.gate.allow", n)? is .Some(.Bool { value: true })
+    assert query(p, "data.gate.allow", string("alice"))?.is_none()
+    let opts = Options { strict_builtin_errors: true }
+    assert (try evaluate_with_options(p, "data.gate.allow", .Some(n), std.json.Value.parse("{}")?, opts))
+        is .Err(.Evaluation { code: "eval_type_error", line: 2, .. })
+}
+
+test "safety orders positive bindings and keeps comprehension scopes separate" {
+    let p = compile(r#"package gate
+        default allow := false
+        allow if { n > 1; not startswith(user, "b"); user = input.name; n = m; m = input.n }
+        chain := x if { x := y; x = 1; y = 1 }
+        conflict := x if { x := y; x = 1; y = 2 }
+        scoped := [x, ys] if { x := 1; ys := [x | x := x + 1] }
+        after := [input.rows[i] | some i; i > 0]
+        joined := [v | input.rows[i] > n; n = 1; v = input.rows[i]]
+    "#)?
+    let input = std.json.Value.parse(r#"{"name":"alice","n":2,"rows":[1,2,3]}"#)?
+    assert query(p, "data.gate.allow", input)? is .Some(.Bool { value: true })
+    assert query(p, "data.gate.allow", std.json.Value.parse(r#"{"name":"bob","n":2}"#)?)? is .Some(.Bool { value: false })
+    assert (query(p, "data.gate.chain", input)? ?? .Null).encode() == "1"
+    assert query(p, "data.gate.conflict", input)?.is_none()
+    assert (query(p, "data.gate.scoped", input)? ?? .Null).encode() == "[1,[2]]"
+    for name in ["after", "joined"] {
+        assert (query(p, "data.gate.$name", input)? ?? .Null).encode() == "[2,3]"
+    }
+}
+
+test "unsafe variables and lexical redeclarations fail at compile time" {
+    for body in ["not input[i]", "x = y; y = x", "some i; not input[i]", "x > 1; not x = 2",
+                 "ys := [y | some y in input]; y > 0", "every x in input { x > 0 }; x > 0"] {
+        let .Err(.Invalid { line, message }) = try compile("package p\nok if {\n$body\n}") else { assert false; return }
+        assert line == 3
+        assert message.starts_with("rego_unsafe_var_error:")
+    }
+    for body in ["not x = 1; x := 2", "x := x", "some x; x := 1", "some i; some i, x in input",
+                 "[x, x] := [1,2]", "every x in input {true}"] {
+        let .Err(.Invalid { message, .. }) = try compile("package p\nok if { $body }") else { assert false; return }
+        assert message.starts_with("rego_compile_error:")
+    }
+}

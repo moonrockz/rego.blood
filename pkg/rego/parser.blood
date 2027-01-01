@@ -413,7 +413,7 @@ priv fn plain_statement(mut p: Parser, depth: u64) -> Step fails { Error } {
         let domain = expression(mut p, depth)?
         if !pair && value is .Name(name) && !name.contains(".") { return .Each(name.clone(), domain) }
         let key = if pair { first } else { Expr.Name("#key${p.pos}") }
-        return .Unify(value, .Apply("index", [domain, key]))
+        return .Unify(.Apply("#some", [value]), .Apply("index", [domain, key]))
     }
     if !peek(p).is_empty() && p.tokens[p.pos + 1].text == ":=" {
         let name = identifier(mut p)?
@@ -425,7 +425,7 @@ priv fn plain_statement(mut p: Parser, depth: u64) -> Step fails { Error } {
     let left = if p.keywords.is_empty() { expression(mut p, depth)? } else { logic(mut p, depth, true)? }
     if take(mut p, ",") { return .Check(negated, pair_membership(mut p, left, depth)?) }
     if !negated && (left is .Array(_) || left is .Object(_, _)) && take(mut p, ":=") {
-        return .Unify(left, expression(mut p, depth)?)
+        return .Unify(.Apply("#assign", [left]), expression(mut p, depth)?)
     }
     if take(mut p, "=") {
         let right = expression(mut p, depth)?

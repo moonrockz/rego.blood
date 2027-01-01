@@ -1,0 +1,162 @@
+namespace rego
+
+// Assignment and declaration are lexical. Check the original statement order
+// before moving any unifications or predicates to satisfy their dependencies.
+priv fn read_names(expr: Expr, mut seen: Set<str>) {
+    match expr {
+        .Name(name) => { let _ = seen.insert(name.split(".")[0].clone()) },
+        .Apply(_, args) | .Array(args) | .Object(_, args) => {
+            for arg in args { read_names(arg, mut seen) }
+        },
+        .Query(kind, args, _, _) => {
+            // Nested bodies have their own declarations and may shadow locals.
+            if kind == "every" { read_names(args[0], mut seen) }
+        },
+        _ => (),
+    }
+}
+
+priv fn declare_name(name: str, mut seen: Set<str>, line: u64) fails { Error } {
+    if !seen.insert(name.clone()) {
+        fail invalid(line, "rego_compile_error: var $name already declared or referenced above")
+    }
+}
+
+priv fn declare_pattern(pattern: Expr, mut seen: Set<str>, line: u64) fails { Error } {
+    match pattern {
+        .Name(name) => declare_name(name, mut seen, line)?,
+        .Object(_, items) | .Array(items) => {
+            for item in items { declare_pattern(item, mut seen, line)? }
+        },
+        _ => fail invalid(line, "rego_compile_error: expected variable in assignment"),
+    }
+}
+
+priv fn check_names(step: Step, mut seen: Set<str>, outer: Set<str>, line: u64) fails { Error } {
+    match step {
+        .At(_) => (),
+        .Declare(names) => {
+            for name in names { declare_name(name, mut seen, line)? }
+        },
+        .Each(name, expr) | .Bind(name, expr) => {
+            // A nested assignment may read the outer value it shadows.
+            if outer.contains(name) { declare_name(name, mut seen, line)? }
+            read_names(expr, mut seen)
+            if !outer.contains(name) { declare_name(name, mut seen, line)? }
+        },
+        .Modified(inner, changes) => {
+            for item in changes { read_names(item, mut seen) }
+            for sub in inner { check_names(sub, mut seen, outer, line)? }
+        },
+        .Check(_, expr) => read_names(expr, mut seen),
+        .Unify(left, right) => {
+            if left is .Apply(op, args) && op == "#assign" {
+                read_names(right, mut seen)
+                declare_pattern(args[0], mut seen, line)?
+            } else if left is .Apply(op, args) && op == "#some" && right is .Apply(_, source) {
+                read_names(source[0], mut seen)
+                let names: Set<str> = Set.new()
+                read_names(source[1], mut names)
+                read_names(args[0], mut names)
+                for name in names.items_view() { declare_name(name, mut seen, line)? }
+            } else {
+                read_names(left, mut seen)
+                read_names(right, mut seen)
+            }
+        },
+    }
+}
+
+priv fn unsafe_variable(name: str, line: u64) -> Error {
+    let label = if name.starts_with("#") { "_" } else { name.clone() }
+    invalid(line, "rego_unsafe_var_error: var $label is unsafe")
+}
+
+// A failed attempt may already have introduced index scans or pattern
+// bindings. Commit them together only when the whole statement is safe.
+priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>, head: Option<Expr> = .None) -> Vec<Step> fails { Error } {
+    let seen = scope.bound.clone()
+    let declared: Map<str, u64> = Map.new()
+    let start = scope.line
+    let lines: Vec<u64> = []
+    let pending: Vec<u64> = []
+    let line = 0u64
+    for i in 0..steps.len() {
+        lines.push(line)
+        if steps[i] is .At(n) { line = n; continue }
+        check_names(steps[i], mut seen, scope.locals, if line == 0 { start } else { line })?
+        if steps[i] is .Declare(names) {
+            for name in names {
+                if name.contains(".") || name == "data" || name == "input" || kinds.contains(name) || scope.bound.contains(name) {
+                    fail invalid(line, "rego_compile_error: invalid variable declaration '$name'")
+                }
+                declared.insert(name.clone(), line)
+                let _ = scope.constants.remove(name)
+                let _ = scope.locals.remove(name)
+                let _ = scope.sets.remove(name)
+            }
+        } else { pending.push(i) }
+    }
+    let body: Vec<Step> = []
+    let markers = 0u64
+    let scanned = false
+    while !pending.is_empty() {
+        let waiting: Vec<u64> = []
+        let blocked: Option<Error> = .None
+        for i in pending {
+            let attempt = scope.clone()
+            attempt.line = if lines[i] == 0 { start } else { lines[i] }
+            let before = body.len()
+            if lines[i] != 0 { body.push(.At(lines[i])) }
+            // A later unification may already have bound a deferred target.
+            // Its assignment now checks the value instead of overwriting it.
+            let step = steps[i].clone()
+            if step is .Bind(name, value) && scope.bound.contains(name) {
+                step = .Unify(.Name(name.clone()), value.clone())
+            }
+            let result = try lower_statement(step, mut attempt, kinds, mut body)
+            if result is .Err(error) {
+                if error is .Invalid { message, .. } && message.starts_with("rego_unsafe_var_error:") {
+                    // Bound speculative work across nested comprehensions, even
+                    // when a later binding fails to make the inner scope safe.
+                    scope.retries = attempt.retries + 1
+                    if scope.retries > 4096 { fail .Limit }
+                    if blocked.is_none() { blocked = .Some(error.clone()) }
+                    waiting.push(i)
+                    body = body.slice(0, before)
+                    continue
+                }
+                fail error.clone()
+            }
+            if lines[i] != 0 { markers += 1 }
+            if body.len() > 128 + markers { fail .Limit }
+            scope = attempt
+        }
+        if waiting.len() == pending.len() {
+            // A free index in the rule head can supply the missing binding.
+            if !scanned && head is .Some(expr) {
+                scanned = true
+                let before = body.len()
+                scope.line = start
+                scans(expr, mut scope, kinds, mut body)?
+                if body.len() > before { continue }
+            }
+            fail blocked ?? fail .Format
+        }
+        pending = waiting
+    }
+    scope.line = start
+    if !scanned && head is .Some(expr) { scans(expr, mut scope, kinds, mut body)? }
+    if body.len() > 128 + markers { fail .Limit }
+    for name in declared.keys_view() {
+        if !scope.bound.contains(name) {
+            if head is .Some(expr) {
+                let refs: Set<str> = Set.new()
+                read_names(expr, mut refs)
+                if refs.contains(name) { fail unsafe_variable(name, start) }
+            }
+            fail invalid(declared.get(name) ?? start, "rego_compile_error: declared var $name unused")
+        }
+    }
+    body
+}

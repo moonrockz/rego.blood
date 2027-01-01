@@ -1,0 +1,233 @@
+namespace rego
+
+// Unknown input, data and heterogeneous rule results stay dynamic. Only
+// reject a call when none of its declared operand types can match.
+priv fn outer_type(kind: str) -> str {
+    if kind.contains(":") { return kind.split(":")[0].clone() }
+    kind.clone()
+}
+
+priv fn member_constraint(kind: str) -> str {
+    if kind.contains(":") { return kind.split(":")[1].clone() }
+    "any"
+}
+
+priv fn accepts_type(expected: str, actual: str) -> bool {
+    if expected == "any" || actual == "any" { return true }
+    for allowed in expected.split("|") {
+        if outer_type(allowed) != outer_type(actual) { continue }
+        if member_constraint(allowed) == "any" || member_constraint(actual) == "any" || member_constraint(allowed) == member_constraint(actual) { return true }
+    }
+    false
+}
+
+priv fn element_type(kind: str) -> str {
+    let constraint = member_constraint(kind)
+    if constraint == "mixed" { return "any" }
+    constraint
+}
+
+priv fn collection_type(kind: str, items: Vec<str>) -> str {
+    if items.is_empty() { return kind.clone() }
+    let first = outer_type(items[0])
+    for item in items { if item == "any" { return kind.clone() } }
+    for item in items {
+        if outer_type(item) != first { return "$kind:mixed" }
+    }
+    "$kind:$first"
+}
+
+// Store each literal shape once. Aliases keep an index, so nested arrays
+// such as [previous, previous] do not expand the type tree exponentially.
+priv struct StaticValue {
+    kind: str = "any"
+    shape: Option<u64> = .None
+}
+
+priv struct LiteralShape {
+    fields: Vec<str> = []
+    items: Vec<StaticValue>
+}
+
+priv struct RuleType {
+    result: StaticValue
+    signature: Vec<str>
+}
+
+priv struct TypeChecker {
+    shapes: Vec<LiteralShape> = []
+    documents: Map<str, RuleType> = Map.new()
+}
+
+priv struct TypeScope {
+    locals: Map<str, StaticValue> = Map.new()
+    parameters: Map<str, str> = Map.new()
+}
+
+priv fn constrain(expr: Expr, expected: str, mut scope: TypeScope) {
+    if expected != "any" && expr is .Name(name) {
+        let prior = scope.parameters.get(name) ?? return
+        if prior.is_empty() { scope.parameters.insert(name.clone(), expected.clone()) }
+        else if prior != expected { scope.parameters.insert(name.clone(), "any") }
+    }
+}
+
+priv fn static_call(op: str, args: Vec<Expr>, actual: Vec<str>, mut scope: TypeScope, documents: Map<str, RuleType>, line: u64) -> str fails { Error } {
+    if op == "set" { return collection_type("set", actual) }
+    if op == "#object" { return "object" }
+    if op == "#entry" || op == "keys" || op == "#walk" { return "array" }
+    if op == "#interpolate" || op == "#format-set" { return "string" }
+    if op == "#with" { return "any" }
+    if op == "index" || op == "data-index" {
+        let base = outer_type(actual[0])
+        if base != "any" && base != "object" && base != "array" && base != "set" {
+            fail invalid(line, "rego_type_error: undefined ref on $base")
+        }
+        if base == "array" && !accepts_type("number", actual[1]) {
+            fail invalid(line, "rego_type_error: undefined ref, array index must be number")
+        }
+        return element_type(actual[0])
+    }
+    if op == "==" || op == "equal" {
+        let a = outer_type(actual[0])
+        let b = outer_type(actual[1])
+        if !accepts_type(a, b) { fail invalid(line, "rego_type_error: match error ($a and $b)") }
+        constrain(args[0], b, mut scope)
+        constrain(args[1], a, mut scope)
+        return "boolean"
+    }
+    let name = match op {
+        "+" => "plus", "-" | "set-minus" | "number-minus-set" | "set-minus-number" => "minus",
+        "*" => "mul", "/" => "div", "%" => "rem",
+        "set-subset" | "invalid-subset" => "object.subset",
+        _ => if op.starts_with("net.cidr_contains_matches#") { "net.cidr_contains_matches" } else { op.clone() },
+    }
+    let signature: Vec<str> = match name {
+        "plus" | "mul" | "div" | "rem" => ["number", "number", "number"],
+        "minus" => [outer_type(actual[0]), "number|set", "number|set"],
+        "union" | "intersection" => ["set", "array:set"],
+        "&" | "|" => ["set", "set", "set"],
+        "in" | "#member" | "not" | "and" | "or" | "!=" | "<" | ">" | "<=" | ">=" => return "boolean",
+        _ => if op.starts_with("call:") { (documents.get(op[5..]) ?? fail .Format).signature } else { static_signature(name) },
+    }
+    if signature.is_empty() { return "any" }
+    for i in 0..actual.len() {
+        constrain(args[i], signature[i + 1], mut scope)
+        if !accepts_type(signature[i + 1], actual[i]) {
+            fail invalid(line, "rego_type_error: $name: invalid argument(s), operand ${i + 1} expects ${signature[i + 1]}, got ${actual[i]}")
+        }
+    }
+    signature[0].clone()
+}
+
+priv fn document_type(name: str, checker: TypeChecker) -> StaticValue {
+    if checker.documents.lookup(name) is .Some(rule) { return rule.result.clone() }
+    StaticValue {}
+}
+
+priv fn literal_field(shape: LiteralShape, kind: str, key: std.json.Value, line: u64) -> StaticValue fails { Error } {
+    if outer_type(kind) == "array" {
+        if whole_i64(key) is .Some(i) && i >= 0 && i.to_u64() < shape.items.len() {
+            return shape.items[i.to_u64()].clone()
+        }
+    } else if key.as_str() is .Some(field) {
+        for i in 0..shape.fields.len() {
+            if shape.fields[i] == field { return shape.items[i].clone() }
+        }
+    }
+    fail invalid(line, "rego_type_error: undefined ref, no such field or index")
+}
+
+priv fn infer_expr(expr: Expr, mut scope: TypeScope, mut checker: TypeChecker, line: u64) -> StaticValue fails { Error } {
+    match expr {
+        .Literal(value) => StaticValue { kind: type_name(value) },
+        .Grounded(term) => StaticValue { kind: if term.as_set { "set" } else { type_name(term.value) } },
+        .Name(name) => scope.locals.get(name) ?? document_type(name, checker),
+        .Qualified(name) => document_type(name, checker),
+        .Array(args) | .Object(_, args) | .Apply(_, args) => {
+            let types: Vec<str> = []
+            let items: Vec<StaticValue> = []
+            for arg in args {
+                let item = infer_expr(arg, mut scope, mut checker, line)?
+                types.push(item.kind.clone())
+                items.push(item)
+            }
+            if expr is .Object(_, _) || expr is .Array(_) {
+                let fields: Vec<str> = []
+                if expr is .Object(keys, _) { fields = keys.clone() }
+                let kind = if expr is .Object(_, _) { "object" } else { "array" }
+                let index = checker.shapes.len()
+                checker.shapes.push(LiteralShape { fields, items })
+                return StaticValue { kind: collection_type(kind, types), shape: .Some(index) }
+            }
+            let .Apply(op, _) = expr else { fail .Format }
+            if op == "index" && items[0].shape is .Some(i) && args[1] is .Literal(key) {
+                return literal_field(checker.shapes[i], items[0].kind, key, line)?
+            }
+            let kind = static_call(op, args, types, mut scope, checker.documents, line)?
+            StaticValue { kind }
+        },
+        .Query(kind, args, steps, _) => {
+            // OPA 1.23 checks the domain of every statically. The body has
+            // already passed lexical safety checks and is typed at runtime.
+            if kind == "every" {
+                let _ = infer_expr(args[0], mut scope, mut checker, line)?
+                return StaticValue { kind: "boolean" }
+            }
+            let nested = TypeScope { locals: scope.locals.clone() }
+            infer_body(steps, mut nested, mut checker, line)?
+            if kind == "exists" { return StaticValue { kind: "boolean" } }
+            let result = infer_expr(args[0], mut nested, mut checker, line)?
+            if kind == "object" { return StaticValue { kind: "object" } }
+            StaticValue { kind: collection_type(kind, [result.kind]) }
+        },
+    }
+}
+
+priv fn infer_body(steps: Vec<Step>, mut scope: TypeScope, mut checker: TypeChecker, start: u64) fails { Error } {
+    let line = start
+    for step in steps {
+        match step {
+            .At(n) => line = n,
+            .Check(_, expr) => { let _ = infer_expr(expr, mut scope, mut checker, line)? },
+            .Each(name, expr) | .Bind(name, expr) => {
+                let value = infer_expr(expr, mut scope, mut checker, line)?
+                if step is .Each(_, _) { value = StaticValue { kind: element_type(value.kind) } }
+                scope.locals.insert(name.clone(), value)
+            },
+            _ => fail .Format,
+        }
+    }
+}
+
+// Called once per document in dependency order. All alternatives, defaults
+// and unreachable bodies must type check, even when the query selects a sibling.
+priv fn infer_document(rules: Vec<Rule>, indices: Vec<u64>, mut checker: TypeChecker) -> RuleType fails { Error } {
+    let result = StaticValue {}
+    let signature: Vec<str> = []
+    for i in indices {
+        let rule = rules[i]
+        let scope = TypeScope {}
+        for param in rule.params {
+            scope.locals.insert(param.clone(), StaticValue {})
+            scope.parameters.insert(param.clone(), "")
+        }
+        infer_body(rule.body, mut scope, mut checker, rule.line)?
+        let head = infer_expr(rule.head, mut scope, mut checker, rule.line)?
+        if rule.keyed { head = StaticValue { kind: "object" } }
+        else if rule.partial { head = StaticValue { kind: "set" } }
+        let branch: Vec<str> = [head.kind.clone()]
+        for param in rule.params {
+            let expected = scope.parameters.get(param) ?? fail .Format
+            branch.push(if expected.is_empty() { "any" } else { expected.clone() })
+        }
+        if signature.is_empty() { signature = branch; result = head }
+        else {
+            for j in 0..branch.len() {
+                if signature[j] != branch[j] { signature[j] = "any" }
+            }
+            result = StaticValue { kind: signature[0].clone() }
+        }
+    }
+    RuleType { result, signature }
+}

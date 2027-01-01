@@ -1,7 +1,7 @@
 # OPA Rego v1 conformance
 
 The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/workflows/ci.yml)
-runs three checks against the public example CLI. The Blood library itself needs
+runs four checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
 - [compare.py](compare.py) runs 1,440 decisions through both the Blood CLI and
@@ -79,6 +79,16 @@ neither OPA nor Python.
   whitespace trimming. Address comparisons use numeric literals and
   scoped replacements so they never require external DNS.
   The strict checks compare the full error code, source line and message.
+- [compiler.py](compiler.py) checks 64 invalid policies against `opa check`.
+  Blood must fail compilation with the expected diagnostic category on the
+  same line. Undefined results, evaluation errors and generic rejections
+  fail the test. Another 31 policies must compile and produce the same
+  decisions as `opa eval`. These cover forward bindings, nested scopes,
+  dynamic operands, negation and function calls. CI also checks all 180
+  registered OPA built-in signatures against `opa capabilities --current`.
+  The generated table captures outer types and simple element constraints.
+  To refresh it, run `python3 tools/generate_signatures.py` with the pinned
+  OPA binary. The library and playground use the checked-in Blood source.
 - [typed_values.py](typed_values.py) compares 105 decisions outside the
   pinned corpus. It checks access for a blocked user and an allowed user
   after collection transformations, including a dynamic rule tree. The
@@ -186,6 +196,8 @@ Use Blood 0.0.28, OPA 1.23.0, Python 3.10+ with venv, OpenSSL 3 or 4 with develo
 work=$(mktemp -d)
 blood build eval.main --release -o "$work/eval"
 python3 conformance/test_decisions.py
+python3 tools/generate_signatures.py --check
+python3 conformance/compiler.py "$work/eval"
 python3 conformance/compare.py "$work/eval"
 python3 conformance/typed_values.py "$work/eval"
 
@@ -201,7 +213,7 @@ python3 -m venv "$work/venv"
 ## Extend coverage
 
 For behavior outside the pinned suite, add a comparison against OPA and a
-focused Blood test. Rebuild the CLI and rerun all three suites. A new pass prompts review.
+focused Blood test. Rebuild the CLI and rerun all four suites. A new pass prompts review.
 After checking the report, repeat the last command with `--record` and commit
 the additional IDs with the implementation. Update the coverage counts here
 and in the site reference.

@@ -67,7 +67,8 @@ priv fn reference(mut v: web.View<()>) {
                 v.text(" holds the first module’s dotted package name, such as host.gate. Each evaluation starts with its own input, base data, cache and step budget.")
             }
             signature(mut v, "compile", "source: str", "Policy")
-            v.p { v => v.text("Pass the contents of one module, beginning with its package declaration. Compilation checks names, function arguments, conflicting declarations and dependency cycles. An invalid policy fails before you can query it.") }
+            v.p { v => v.text("Pass the contents of one module, beginning with its package declaration. Compilation checks variable safety, known argument types, conflicting declarations and dependency cycles. An invalid policy fails before you can query it.") }
+            v.p { v => v.text("Both compilers check negated calls and unreachable statements. A numeric literal passed to startswith fails compilation with rego_type_error. An input field can have an unknown type until evaluation. Guard it with is_string before negating a string check.") }
             snippet(mut v, "gate.rego", r#"package host.gate
 
 # Only reviewers may approve a release.
@@ -265,7 +266,7 @@ priv fn errors(mut v: web.View<()>) {
     v.h2(id: "errors") { v => v.text("rego.Error") }
     v.p { v => v.text("Use ? to propagate a failure or try to inspect the error. Keep evaluation failures separate from policy decisions. For an authorization gate, stop on failure and report the diagnostic to the caller.") }
     definitions(mut v, [
-        ("Invalid { line: u64, message: str }", "Check syntax, names and rule declarations. Source lines start at 1. A runtime diagnostic without a source location can use 0."),
+        ("Invalid { line: u64, message: str }", "Check syntax, variable bindings, argument types and rule declarations. Source lines start at 1. A runtime diagnostic without a source location can use 0."),
         ("UnknownRule(str)", "Check the query path. A misspelled or undeclared document raises this error even when a nearby rule would return undefined."),
         ("Conflict(str)", "Check for competing complete results, conflicting object entries or duplicate document keys."),
         ("Evaluation { code: str, message: str, module_index: u64, line: u64 }", "Inspect eval_type_error, eval_builtin_error or eval_conflict_error. The module index starts at 0. The line starts at 1, with 0 for an unavailable location."),

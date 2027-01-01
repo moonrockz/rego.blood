@@ -130,7 +130,7 @@ test "calendar fields follow IANA transitions and calendar shifts preserve local
     let policy = compile(r#"package p
         zone := "America/New_York"
         stamp := time.format([input, zone, "2006-01-02 15:04:05.999999999 MST -0700"])
-        next := time.add_date([1615654800000000000, zone], 0, 0, 1)
+        next := time.add_date(input, 0, 0, 1)
         diff := time.diff([1615654800000000000, zone], next)
         unknown := time.date([0, "Mars/Base"])
     "#)?
@@ -138,8 +138,10 @@ test "calendar fields follow IANA transitions and calendar shifts preserve local
     let after = std.json.Value.from_i64(1615705200000000000)
     assert (query(policy, "data.p.stamp", before)? ?? .Null).as_str() == .Some("2021-03-14 01:59:59.999999999 EST -0500")
     assert (query(policy, "data.p.stamp", after)? ?? .Null).as_str() == .Some("2021-03-14 03:00:00 EDT -0400")
-    assert (query(policy, "data.p.next", .Null)? ?? .Null).encode() == "1615737600000000000"
-    assert (query(policy, "data.p.diff", .Null)? ?? .Null).encode() == "[0,0,1,0,0,0]"
+    // OPA accepts a dynamic zoned timestamp but rejects a literal array here.
+    let zoned = std.json.Value.parse(r#"[1615654800000000000,"America/New_York"]"#)?
+    assert (query(policy, "data.p.next", zoned)? ?? .Null).encode() == "1615737600000000000"
+    assert (query(policy, "data.p.diff", zoned)? ?? .Null).encode() == "[0,0,1,0,0,0]"
     assert (try query(policy, "data.p.unknown", .Null)) is .Err(.UnsupportedTimeZone(_))
     assert (try evaluate(policy, "data.p.stamp", before, std.json.Value.parse("{}")?, 12)) is .Err(.Limit)
 }

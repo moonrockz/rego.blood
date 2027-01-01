@@ -179,6 +179,15 @@ result := [id | walk(doc, [["rows", _, "id"], id])]"#
             result: r#""lander-007""#
         },
         Topic {
+            id: "templates", title: "Text templates"
+            entries: [
+                ("strings.render_template(pattern, variables)", "Render a Go text template with an object of variables. Use dot for the current value and $$ for the root. Field paths, range, if, with, else, len, comments and whitespace trimming are supported. Missing fields render as <undefined>. Pipelines and named templates raise UnsupportedTemplate. Limits are 32 nested blocks, 4,096 instructions and 1 MiB each for input text and output.")
+            ]
+            example: r#"pattern := "{{range $i, $name := .jobs}}{{if $i}}, {{end}}{{$name}}{{else}}idle{{end}}"
+result := strings.render_template(pattern, {"jobs": ["build", "deploy"]})"#
+            result: r#""build, deploy""#
+        },
+        Topic {
             id: "patterns", title: "Patterns and versions"
             entries: [
                 ("regex.is_valid(pattern)", "Check whether the pattern parses."),
@@ -340,6 +349,32 @@ result := signed.headers["x-amz-date"]"#
             result: r#""19700101T000000Z""#
         },
         Topic {
+            id: "certificates", title: "X.509 certificates and requests"
+            entries: [
+                ("crypto.x509.parse_certificates(text)", "Decode up to 64 certificates in input order from PEM, base64 PEM or base64 DER. Inspect Subject, Issuer, NotBefore, NotAfter, DNSNames, URIStrings and public key fields. This does not verify signatures, trust, key validity or expiration."),
+                ("crypto.x509.parse_certificate_request(text)", "Decode one PKCS #10 request using the same encodings. Inspect the requested Subject, DNSNames, IPAddresses, URIs and Extensions. Treat these as unverified claims. Both parsers support RSA, uncompressed NIST EC and Ed25519 public keys. Input is limited to 1 MiB and each DER field to 65,535 bytes.")
+            ]
+            example: r#"pem := `-----BEGIN CERTIFICATE-----
+MIICdTCCAhugAwIBAgIBKjAKBggqhkjOPQQDAjBhMQswCQYDVQQGEwJHQjESMBAG
+A1UECgwJTW9vbnJvY2t6MQ8wDQYDVQQLDAZGbGlnaHQxEDAOBgNVBAsMB1Rlc3Rp
+bmcxGzAZBgNVBAMMEmxhbmRlci5leGFtcGxlLm9yZzAeFw0yNzAxMDExMDQ2NDZa
+Fw0yNzA0MDExMDQ2NDZaMGExCzAJBgNVBAYTAkdCMRIwEAYDVQQKDAlNb29ucm9j
+a3oxDzANBgNVBAsMBkZsaWdodDEQMA4GA1UECwwHVGVzdGluZzEbMBkGA1UEAwwS
+bGFuZGVyLmV4YW1wbGUub3JnMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEs01S
+wTvsF6AT8B0/WHvm/2caV0yV7JDhXCBCbQbe6pHT043nqOuF2/7f1OoI5COIHxiG
+rg3NP2XgQCLCfONq+aOBwzCBwDBiBgNVHREEWzBZghJsYW5kZXIuZXhhbXBsZS5v
+cmeHBMAAAgOHECABDbgAAAAAAAAAAAAAAAWBDnFhQGV4YW1wbGUub3JnhhtzcGlm
+ZmU6Ly9leGFtcGxlLm9yZy9sYW5kZXIwDgYDVR0PAQH/BAQDAgeAMAwGA1UdEwEB
+/wQCMAAwHQYDVR0lBBYwFAYIKwYBBQUHAwEGCCsGAQUFBwMCMB0GA1UdDgQWBBTD
+7HDphMW85rWSLbz+0ciSdsAHdTAKBggqhkjOPQQDAgNIADBFAiEA1rtMEYrO+EK4
+sEM5p73nc/+9DOz9qSDtsTkzmxq2VvcCIHMZ1OIe1MTgXNhJfcvMBnjMvVBxlziq
+3lz66K1iYV0P
+-----END CERTIFICATE-----`
+leaf := crypto.x509.parse_certificates(pem)[0]
+result := [leaf.Subject.CommonName, leaf.URIStrings]"#
+            result: r#"["lander.example.org", ["spiffe://example.org/lander"]]"#
+        },
+        Topic {
             id: "crypto", title: "Digests and HMAC"
             entries: [
                 ("crypto.sha256(text)", "Return the SHA-256 digest of the UTF-8 bytes in lowercase hexadecimal."),
@@ -381,6 +416,7 @@ result := urlquery.decode_object(url.raw_query)"#
         Topic {
             id: "networks", title: "Networks and graphs"
             entries: [
+                ("net.lookup_ip_addr(host)", "Return a set of canonical addresses for a numeric IP or both loopback addresses for localhost. No DNS requests are made. Use with net.lookup_ip_addr as a set of addresses for other names."),
                 ("net.cidr_is_valid(text)", "Check an IPv4 or IPv6 prefix."),
                 ("net.cidr_contains(prefix, address)", "Test whether the prefix contains an address or another prefix."),
                 ("net.cidr_intersects(a, b)", "Test whether the two prefixes overlap."),

@@ -28,6 +28,9 @@ class DecisionTests(unittest.TestCase):
         diagnostic = "test-0.rego:4: eval_builtin_error: div: divide by zero"
         self.assertTrue(matches_error(diagnostic, "eval_builtin_error", "divide by zero"))
         self.assertTrue(matches_error(diagnostic, None, diagnostic))
+        query = "query:2: eval_builtin_error: div: divide by zero"
+        self.assertTrue(matches_error(query, "eval_builtin_error", "divide by zero"))
+        self.assertFalse(matches_error(query, None, "test-0.rego:2: eval_builtin_error"))
         self.assertTrue(matches_error(diagnostic, "eval_builtin_error", ""))
         self.assertFalse(matches_error(diagnostic, "eval_type_error", "divide by zero"))
         self.assertFalse(matches_error(diagnostic, "eval_builtin_error", "modulo by zero"))

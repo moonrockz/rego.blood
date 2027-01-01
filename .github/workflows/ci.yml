@@ -45,6 +45,8 @@ jobs:
           python3 conformance/compiler.py "$RUNNER_TEMP/eval"
       - name: Compare unification, grammar and syntax trees with OPA
         run: python3 conformance/unification.py "$RUNNER_TEMP/eval"
+      - name: Compare query expressions and variable bindings with OPA
+        run: python3 conformance/queries.py "$RUNNER_TEMP/eval"
       - name: Compare typed collection decisions with OPA
         run: |
           python3 conformance/typed_values.py "$RUNNER_TEMP/eval"

@@ -23,7 +23,7 @@ priv fn accepts_type(expected: str, actual: str) -> bool {
 
 priv fn element_type(kind: str) -> str {
     let constraint = member_constraint(kind)
-    if constraint == "mixed" { return "any" }
+    if constraint == "mixed" || constraint == "function" { return "any" }
     constraint
 }
 
@@ -112,7 +112,7 @@ priv fn static_call(op: str, args: Vec<Expr>, actual: Vec<str>, mut scope: TypeS
     if signature.is_empty() { return "any" }
     for i in 0..actual.len() {
         constrain(args[i], signature[i + 1], mut scope)
-        if !accepts_type(signature[i + 1], actual[i]) {
+        if (actual[i] == "object:function" && signature[i + 1] != "any") || !accepts_type(signature[i + 1], actual[i]) {
             fail invalid(line, "rego_type_error: $name: invalid argument(s), operand ${i + 1} expects ${signature[i + 1]}, got ${actual[i]}")
         }
     }

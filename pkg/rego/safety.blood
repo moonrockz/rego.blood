@@ -101,7 +101,7 @@ priv fn unsafe_variable(name: str, line: u64) -> Error {
 
 // A failed attempt may already have introduced index scans or pattern
 // bindings. Commit them together only when the whole statement is safe.
-priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>, head: Option<Expr> = .None) -> Vec<Step> fails { Error } {
+priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>, head: Option<Expr> = .None, query: bool = false) -> Vec<Step> fails { Error } {
     let seen = scope.bound.clone()
     let declarations = Declarations { locals: scope.locals.clone() }
     let declared: Map<str, u64> = Map.new()
@@ -171,6 +171,9 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>, he
             }
             if lines[i] != 0 { markers += 1 }
             if body.len() > 128 + markers { fail .Limit }
+            // OPA projects the successful safety order. Skip declarations,
+            // source markers and all compiler-generated steps.
+            if query { attempt.query_order.push(i) }
             scope = attempt
         }
         if waiting.len() == pending.len() {

@@ -1,6 +1,8 @@
 namespace rego
 
 priv struct Scope {
+    query_prefix: str = ""
+    query_order: Vec<u64> = []
     annotation: std.json.Value = .Null
     chain: std.json.Value = .Null
     line: u64
@@ -100,6 +102,15 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 for i in 1..path.len() { base = .Apply(op.clone(), [base, .Literal(string(path[i].clone()))]) }
                 return resolve(base, mut scope, kinds, context)?
             }
+            if expr is .Qualified("@") { return expr.clone() }
+            if expr is .Qualified(_) && !scope.query_prefix.is_empty() && !kinds.contains(name) {
+                // A single-module policy has implicit package ancestors. Only
+                // materialize them when the query actually reads one.
+                if scope.query_prefix.starts_with("$name.") {
+                    return expr.clone()
+                }
+                if !name.starts_with(scope.query_prefix) { return base_reference(name[1..].clone()) }
+            }
             if !kinds.contains(name) && name.contains(".") {
                 let path = name.split(".")
                 let root = path[0].clone()
@@ -111,10 +122,8 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 let base = std.text.join(path.slice(0, prefix), ".")
                 // A missing sibling of a virtual document is a base path.
                 // Reading the entire parent here would add a false cycle.
-                if base.starts_with("@") && scope.branches.contains(base) {
-                    let value = Expr.Name("data")
-                    for part in name[1..].clone().split(".") { value = .Apply("data-index", [value, .Literal(string(part))]) }
-                    return value
+                if base.starts_with("@") && (scope.branches.contains(base) || (!scope.query_prefix.is_empty() && !kinds.contains(base))) {
+                    return base_reference(name[1..].clone())
                 }
                 let value = if expr is .Qualified(_) { Expr.Qualified(base) } else { Expr.Name(base) }
                 for i in prefix..path.len() {
@@ -122,13 +131,17 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 }
                 return resolve(value, mut scope, kinds, context)?
             }
+            if scope.functions.contains(name) && expr is .Qualified(_) {
+                fail invalid(scope.line, "rego_type_error: function used as reference, not called")
+            }
             if !kinds.contains(name) || scope.functions.contains(name) { fail unsafe_variable(name, scope.line) }
             let _ = scope.dependencies.insert(name.clone())
+            if !scope.query_prefix.is_empty() { return .Qualified(local_name(name, scope)) }
         },
         .Query(kind, args, steps, names) => {
             // A closed comprehension is legal in a default. Its local scope
             // can read input and base data when the fallback is evaluated.
-            let nested = Scope { imports: scope.imports.clone(), retries: scope.retries, annotation: scope.annotation.clone(), chain: scope.chain.clone(), line: scope.line, fallback: false, functions: scope.functions.clone(), branches: scope.branches.clone(), constants: scope.constants.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
+            let nested = Scope { query_prefix: scope.query_prefix.clone(), imports: scope.imports.clone(), retries: scope.retries, annotation: scope.annotation.clone(), chain: scope.chain.clone(), line: scope.line, fallback: false, functions: scope.functions.clone(), branches: scope.branches.clone(), constants: scope.constants.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
             let head = Expr.Literal(boolean(true))
             if kind == "every" {
                 head = resolve(args[0], mut scope, kinds, .Collection)?
@@ -206,6 +219,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             if logical && !(context is .Predicate) { fail invalid(scope.line, "Logical operators require a condition") }
             let compiled: Vec<Expr> = []
             let method = op.clone()
+            if op.starts_with("call:") && !scope.query_prefix.is_empty() { method = local_call(op, scope) }
             let is_set = !args.is_empty() && set_expr(args[0], scope, kinds)
             if op == "net.cidr_contains_matches" {
                 if is_set { method.push("#left") }
@@ -510,4 +524,5 @@ priv fn validate(mut policy: Policy, metadata: MetadataIndex, imports: Vec<Map<s
             }
         }
     }
+    policy.types = checker
 }

@@ -10,7 +10,7 @@ priv struct Evaluation {
     remaining: u64
     options: Options
     mocks: Map<str, Mock> = Map.new()
-    overrides: Map<str, std.json.Value> = Map.new()
+    overrides: Map<str, Option<std.json.Value>> = Map.new()
     cache: Map<str, Option<std.json.Value>> = Map.new()
 }
 
@@ -33,14 +33,14 @@ priv fn evaluate_term(policy: Policy, mut state: Evaluation, locals: Bindings, e
             .Name(n) | .Qualified(n) => {
                 if n == "input" { state.input_term.clone() }
                 else if n == "data" { state.data_term.clone() }
-                else if locals.values.contains(n) { (try locals.terms.get(n)).ok() }
+                else if expr is .Name(_) && locals.values.contains(n) { (try locals.terms.get(n)).ok() }
                 else { (try state.terms.get(n)).ok() }
             },
             _ => .None,
         }
         if output.is_none() && value.is_array() {
             let as_set = match expr {
-                .Name(n) | .Qualified(n) => !locals.values.contains(n) && !state.overrides.contains(n) && policy.sets.contains(n),
+                .Name(n) | .Qualified(n) => (expr is .Qualified(_) || !locals.values.contains(n)) && !state.overrides.contains(n) && policy.sets.contains(n),
                 .Apply(op, _) => set_operation(op),
                 .Query(kind, _, _, _) => kind == "set",
                 _ => false,
@@ -58,7 +58,18 @@ priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, 
     tick(mut state, depth)?
     match expr {
         .Literal(value) => .Some(value.clone()),
-        .Qualified(name) => document(policy, mut state, name, depth + 1)?,
+        .Qualified(name) => {
+            if name == "@" || (name.starts_with("@") && policy.roots.is_empty()) {
+                let root = query_data(policy, mut state, depth)?
+                if name != "@" {
+                    for part in name[1..].clone().split(".") {
+                        root = ground_lookup(root, Ground { value: string(part) }, mut state.remaining)? ?? return .None
+                    }
+                }
+                return emit_term(root, mut output)
+            }
+            document(policy, mut state, name, depth + 1)?
+        },
         .Name(name) => {
             if name == "input" { return state.input.clone() }
             if name == "data" { return .Some(state.data.clone()) }
@@ -237,7 +248,7 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
     if rule.tree && term.is_none() { term = .Some(json_ground(value, mut state.remaining, 0)?) }
     answers.matched = true
     if answers.sequence {
-        if term is .Some(t) { answers.members.insert(answers.values.len(), t.clone()) }
+        if rule.name != "#query" && term is .Some(t) { answers.members.insert(answers.values.len(), t.clone()) }
         answers.values.push(value.clone())
         return
     }
@@ -286,7 +297,7 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
 }
 
 priv fn document(policy: Policy, mut state: Evaluation, name: str, depth: u64) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
-    if state.overrides.lookup(name) is .Some(value) { return .Some(value.clone()) }
+    if state.overrides.lookup(name) is .Some(value) { return value.clone() }
     let result = cached_result(policy, mut state, name, depth)?
     if policy.keyed.contains(name) && !policy.trees.contains(name) && result is .Some(rows) {
         let term: Option<Ground> = .None
@@ -397,7 +408,7 @@ priv fn package_document(policy: Policy, mut state: Evaluation) -> std.json.Valu
     .Object { keys: fields.items, values: values.items }
 }
 
-/// Evaluate a declared rule with JSON input, external base data and a fresh
+/// Evaluate a decision path or Rego query with JSON input, base data and a fresh
 /// evaluation budget. None means undefined. Partial sets are returned as arrays.
 pub fn evaluate(policy: Policy, query: str, input: std.json.Value, data: std.json.Value, budget: u64) -> Option<std.json.Value> fails { Error } {
     evaluate_optional(policy, query, .Some(input.clone()), data, budget)?
@@ -426,9 +437,7 @@ priv fn run_query(policy: Policy, query: str, input: Option<std.json.Value>, dat
 }
 
 priv fn query_value(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options, move input_term: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
-    let prefix = if policy.roots.is_empty() { "data.${policy.package_name}." } else { "data." }
-    let package_query = policy.roots.is_empty() && query.starts_with("data.") && !query.ends_with(".") && prefix.starts_with("$query.")
-    if query != "data" && !package_query && !query.starts_with(prefix) { fail .UnknownRule(query.clone()) }
+    if query.len() > 65536 { fail .Limit }
     if !data.is_object() { fail .InvalidData }
     if !options.merge_base_data {
         if data.get_view(policy.package_name.split(".")[0]).is_some() { fail .InvalidData }
@@ -439,6 +448,15 @@ priv fn query_value(policy: Policy, query: str, input: Option<std.json.Value>, d
     if input_term.is_none() && input is .Some(doc) { check_document(doc, 0)? }
     check_document(data, 0)?
     let state = Evaluation { input: input.clone(), input_term, data: data.clone(), remaining: options.budget, options }
+    if options.query_results || !document_path(query) { return expression_query(policy, mut state, query)? }
+    let prefix = if policy.roots.is_empty() { "data.${policy.package_name}." } else { "data." }
+    let package_query = policy.roots.is_empty() && query != "data" && prefix.starts_with("$query.")
+    if query != "data" && !package_query {
+        let root = query.split(".")[1].clone()
+        let external = if policy.roots.is_empty() { root != policy.package_name.split(".")[0] } else { !policy.roots.contains(root) }
+        if external && data.get_view(root).is_some() { return base_at(data, query[5..]) }
+        if !query.starts_with(prefix) { fail .UnknownRule(query.clone()) }
+    }
     if query == "data" && !policy.roots.is_empty() {
         return .Some(union_objects(package_document(policy, mut state)?, data, mut state.remaining, 0)?)
     }

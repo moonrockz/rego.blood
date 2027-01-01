@@ -41,33 +41,37 @@ priv fn resolve_changes(changes: Vec<Expr>, mut scope: Scope, kinds: Map<str, bo
                     fail invalid(scope.line, "Incompatible function replacement")
                 }
                 if other.starts_with("call:") { let _ = scope.dependencies.insert(other[5..].clone()) }
-                out.push(.Literal(string("#redirect:$op")))
-                out.push(.Literal(string(other)))
+                out.push(.Literal(string("#redirect:${local_call(op, scope)}")))
+                out.push(.Literal(string(local_call(other, scope))))
             } else {
                 if as_set != set_operation(op) { fail invalid(scope.line, "Incompatible set replacement") }
-                out.push(.Literal(string("#constant:$op")))
+                out.push(.Literal(string("#constant:${local_call(op, scope)}")))
                 out.push(resolve(replacement, mut scope, kinds, .Collection)?)
             }
             i += 2
             continue
         }
         if path.starts_with("@") {
+            if name.starts_with("@") && (!kinds.contains(name) || scope.branches.contains(name)) {
+                // A package or an undeclared sibling replaces a data subtree.
+                // OPA disallows replacing a field inside a virtual leaf.
+                for other in kinds.keys_view() {
+                    if name.starts_with("$other.") && !scope.branches.contains(other) {
+                        fail invalid(scope.line, "Cannot partially replace a virtual document")
+                    }
+                }
+                out.push(.Literal(string("data.${name[1..]}")))
+                out.push(resolve(replacement, mut scope, kinds, .Collection)?)
+                i += 2
+                continue
+            }
             let prefix = "$name."
             for other in kinds.keys_view() {
                 if other.starts_with(prefix) { fail invalid(scope.line, "Override a leaf document directly") }
             }
-            if !kinds.contains(name) && name.starts_with("@") {
-                let parent = name.split(".")
-                if parent.len() > 1 && scope.branches.contains(std.text.join(parent.slice(0, parent.len() - 1), ".")) {
-                    out.push(.Literal(string("data.${name[1..]}")))
-                    out.push(resolve(replacement, mut scope, kinds, .Collection)?)
-                    i += 2
-                    continue
-                }
-            }
             if scope.functions.contains(name) || !kinds.contains(name) { fail invalid(scope.line, "Expected a document override") }
         }
-        out.push(changes[i].clone())
+        out.push(.Literal(string("@${local_name(name, scope)}")))
         out.push(resolve(replacement, mut scope, kinds, .Collection)?)
         i += 2
     }
@@ -105,6 +109,32 @@ priv fn put_path(root: std.json.Value, parts: Vec<str>, i: u64, value: std.json.
     .Object { keys: fields.items, values: values.items }
 }
 
+// A package replacement hides omitted virtual documents too. Record an
+// explicit undefined override for them, leaving functions callable.
+priv fn shadow_documents(policy: Policy, mut nested: Evaluation, parts: Vec<str>, value: std.json.Value, term: Option<Ground>, mut remaining: u64) fails { Error } {
+    let prefix = "${std.text.join(parts, ".")}."
+    let seen: Set<str> = Set.new()
+    for rule in policy.rules {
+        if !rule.params.is_empty() || policy.branches.contains(rule.name) || !seen.insert(rule.name.clone()) { continue }
+        let path = rule_path(policy, rule.name)
+        if !path.starts_with(prefix) { continue }
+        spend(mut remaining)?
+        let relative = path[prefix.len()..].clone()
+        let replacement = base_at(value, relative)
+        nested.overrides.insert(rule.name.clone(), replacement.clone())
+        let _ = nested.terms.remove(rule.name)
+        if replacement is .Some(v) {
+            let item = if term is .Some(t) { t.clone() } else { json_ground(v, mut remaining, 0)? }
+            if term.is_some() {
+                for field in relative.split(".") {
+                    item = ground_lookup(item, Ground { value: string(field) }, mut remaining)? ?? fail .Format
+                }
+            }
+            nested.terms.insert(rule.name.clone(), item)
+        }
+    }
+}
+
 priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args: Vec<Expr>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
     // Memoized documents depend on input and data. Use a fresh cache while
     // retaining outer overrides, then charge the parent for all nested work.
@@ -126,7 +156,7 @@ priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args
             nested.mocks.insert(path[10..].clone(), .Constant(value.clone()))
         } else if path.starts_with("@") {
             let name = path[1..].clone()
-            nested.overrides.insert(name.clone(), value.clone())
+            nested.overrides.insert(name.clone(), .Some(value.clone()))
             nested.terms.insert(name.clone(), term ?? json_ground(value, mut state.remaining, 0)?)
         } else {
             let parts: Vec<str> = []
@@ -143,6 +173,9 @@ priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args
                 typed = .Some(update_ground(original ?? Ground { value: .Null }, updated, parts, 1, mut state.remaining, term)?)
             }
             if base {
+                if parts.len() == 1 || path.starts_with("data.") {
+                    shadow_documents(policy, mut nested, parts, value, term, mut state.remaining)?
+                }
                 nested.data = updated
                 nested.data_term = typed
                 nested.options.merge_base_data = true

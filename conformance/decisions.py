@@ -5,7 +5,7 @@ import json
 import re
 
 UNDEFINED = object()
-EVAL_ERROR = re.compile(r"(?:test-\d+\.rego:\d+: )?(eval_\w+): ")
+EVAL_ERROR = re.compile(r"(?:(?:test-\d+\.rego|query):\d+: )?(eval_\w+): ")
 
 
 def decode(text):

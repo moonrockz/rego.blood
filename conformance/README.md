@@ -113,6 +113,11 @@ neither OPA nor Python.
   JSON output of both `{1}` and `[1]` is `[1]`. The runner reports each
   failing case with its policy. [Blood tests](../pkg/rego/typed_collections_tests.blood)
   independently pin the access decisions and type checks without OPA.
+- [queries.py](queries.py) compares 265 complete result sets with `opa eval`.
+  It checks expression values, variable bindings and duplicate solutions
+  across single and linked modules. A further 147 calls check the default
+  scalar decision interface. Eight strict errors must match by query line,
+  code and message. Both parsers or compilers must reject 42 invalid queries.
 - [upstream.py](upstream.py) checks the original modules and expected results
   from the [OPA v1.23.0 corpus](https://github.com/open-policy-agent/opa/tree/7c0ba9de299900febb624e46c8255fdf97847b12/v1/test/cases/testdata/v1).
   It verifies a digest of the paths and file contents before testing.
@@ -132,12 +137,12 @@ the optional OpenSSL layer. The core library requires an explicit signing
 service for those operations. RSA signing is unavailable in the playground.
 
 These numbers measure specific test cases. They do not imply full Rego
-support. The adapter runs all 2,538 cases. Each module is written to its own
-file and compiled with the others in the same CLI invocation. Most bind a
-single variable with `data.package.rule = x` or `data.package = x`.
-Two compare a document path against `input` or a
-numeric literal. For those, the adapter appends a rule containing the original
-query and checks for success or undefined. Missing input uses the CLI's
+support. The runner passes every original query directly to the CLI with
+`--query-results`. Each module goes into its own file unchanged. A case
+without modules gets an empty package. The runner compares all bindings
+from every row, preserving duplicate matches and ignoring row order. Ground
+success has one empty binding object. No solutions means an empty array.
+Missing input uses the CLI's
 `--no-input` option so it remains distinct from explicit JSON null.
 For base data, a missing or null map selects an empty store, matching
 [OPA’s test runner](https://github.com/open-policy-agent/opa/blob/7c0ba9de299900febb624e46c8255fdf97847b12/v1/topdown/exported_test.go#L160-L164).
@@ -156,20 +161,6 @@ positive waits totaling at most 100 ms per query. The CLI checks for actual
 elapsed time, default refusal and both bounds run separately from the
 OPA decision count.
 
-Single assignments and calls with a final output variable run in a rule
-that projects the requested binding. For a query without modules the
-adapter supplies an empty package. The evaluator executes the original
-query in both cases. Calls assigned to a variable on the right are projected
-through a rule head. A standalone expression can also be evaluated there
-when checking for errors.
-
-The adapter queries `data` directly and projects bracket lookups with JSON
-keys through rule heads. For free indexes, ground calls and supported
-multi-statement queries, it derives variable names from the query and runs
-the original body in a comprehension. It compares every binding in every
-result row, ignoring row order but preserving nested array order. A ground
-call produces one empty object on success and no rows on failure.
-
 Cases marked `strict_error` run with `--strict-builtin-errors`, including
 cases that should succeed through short-circuiting. For expected errors
 the CLI must exit with status 1 and produce a structured evaluation
@@ -183,8 +174,7 @@ spelling. For the 11 terms that contain sets or trailing commas it uses
 `--input-term`. Blood parses these as data and retains the distinction
 between arrays and sets during lookup.
 
-Each eligible case runs in its own CLI process. For single-value projections an empty result set means
-undefined. Both runners compare JSON numbers by exact decimal value, so
+Each case runs in its own CLI process. The runners compare JSON numbers by exact decimal value, so
 `3.0` equals `3` and `true` differs from `1`. No comparison rounds a number
 through a binary float. Array order matters. When a case requests
 `sort_bindings`, only the top-level binding array is compared without order.
@@ -217,6 +207,7 @@ python3 conformance/unification.py "$work/eval"
 python3 conformance/compare.py "$work/eval"
 python3 conformance/typed_values.py "$work/eval"
 python3 conformance/nested_sets.py "$work/eval"
+python3 conformance/queries.py "$work/eval"
 
 git clone --depth 1 --filter=blob:none --sparse --branch v1.23.0 \
   https://github.com/open-policy-agent/opa.git "$work/opa"

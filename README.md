@@ -19,7 +19,7 @@
 [![Blood Web site](https://github.com/moonrockz/rego.blood/actions/workflows/site.yml/badge.svg)](https://github.com/moonrockz/rego.blood/actions/workflows/site.yml)
 
 Evaluate a [subset of OPA Rego v1](#supported-rego-subset) in Blood. Compile a
-module once and query its rules with JSON or literal Rego inputs. The [library](pkg/rego)
+module once and run Rego queries with JSON or literal Rego inputs. The [library](pkg/rego)
 has no package dependencies or host capabilities. It never starts OPA or reads
 files. The [example CLI](examples/eval) reads files, samples the clock and requests a fresh random seed once per evaluation.
 
@@ -112,7 +112,7 @@ blood run eval.main -- "$dir/gate.rego" data.launch.allow "$dir/request.json" "$
 > documents its unaudited cryptography. Use test data only and keep real keys
 > and tokens out of the playground. Do not use these built-ins for production authentication.
 
-The CLI accepts `POLICY.rego data.package.rule INPUT.json [DATA.json [MORE.rego ...]]`.
+The CLI accepts `POLICY.rego QUERY INPUT.json [DATA.json [MORE.rego ...]]`.
 Query `data` for the entire document, including base data. A package path such as `data.access` returns its defined documents and omits functions.
 Supply a file containing `{}` for empty base data when passing extra modules.
 Place `--strict-builtin-errors` before the first policy path to report supported
@@ -121,6 +121,39 @@ Use `--input-term` before the policy path to read a literal Rego value from
 the input file. JSON remains the default. Pass `--no-input` in place of the input file to leave input undefined. Exit 0
 means evaluation succeeded, including a false decision or the unquoted word
 `undefined`. Exit 1 reports errors on stderr. Exit 2 indicates incorrect usage.
+
+## Query expressions
+
+Every evaluator accepts a Rego expression or body in the query argument. Use
+fully qualified names for policy documents and functions. Query variables are
+local to the query. Keep query text trusted and pass request values as input.
+
+```sh
+blood run eval.main -- examples/access.rego \
+  'data.access.trusted(input.ip)' examples/access.json
+# true
+
+blood run eval.main -- --query-results examples/gate.rego \
+  'some role in input.roles; input.command in data.permissions[role]' \
+  examples/request.json examples/permissions.json
+# [{"expressions":[true,true],"bindings":{"role":"analyst"}}]
+```
+
+A single expression returns its value, including `false` or `null`. No match
+returns `undefined`. A dotted decision path still reports `UnknownRule` for
+an undeclared rule. A query with multiple expressions, visible bindings or
+an index scan returns all solutions as an array. Use `--query-results` or
+`rego.Options { query_results: true }` to get this shape for every query,
+including `[]` when a document is missing.
+
+- `expressions` holds values in evaluation order. A successful assignment,
+  unification or negation contributes `true`. In a conjunction or scan, a
+  false expression filters out the row.
+- `bindings` contains the variables bound by that solution. Wildcards and
+  comprehension locals are private. Duplicate solutions are preserved.
+- The compact rows omit OPA's expression source text and locations. A strict
+  error in the query itself uses `query:LINE` in the CLI and module index
+  64 in the library. Module errors keep their original file and line.
 
 ## Use from another Blood package
 
@@ -665,7 +698,8 @@ it reports `UnmockedBuiltin`. Hosts opting into this test protocol use
 `Options.completed_test_sleeps` and handle `Error.TestSleep(u64)`.
 Callers exhaustively matching `rego.Error` must include this new variant.
 
-The engine does not yet support arbitrary query expressions or the OPA Wasm ABI.
+Queries use the supported Rego subset and accept up to 64 KiB of source.
+The engine does not yet support the OPA Wasm ABI.
 Quantity strings can contain a decimal or exponent. Only `units.parse_bytes` truncates fractional results. The parser
 and built-in diagnostics can differ from OPA.
 A policy can have up to 64 modules of 64 KiB each, 1 MiB of combined source
@@ -689,6 +723,7 @@ python3 conformance/unification.py /tmp/rego-eval
 python3 conformance/compare.py /tmp/rego-eval
 python3 conformance/typed_values.py /tmp/rego-eval
 python3 conformance/nested_sets.py /tmp/rego-eval
+python3 conformance/queries.py /tmp/rego-eval
 ```
 
 The comparison commands need Python 3 and OPA 1.23.0 on PATH. The
@@ -702,9 +737,11 @@ operations. The [unification and parser suite](conformance/unification.py)
 checks 73 structural matches, 38 grammar decisions, 10 complete syntax
 trees and 24 rejected policies. The [nested collection suite](conformance/nested_sets.py)
 compares 159 decisions, 10 strict diagnostics and 15 rejected policies for
-computed keys and set algebra. Passing these cases establishes compatibility for the
+computed keys and set algebra. The [query suite](conformance/queries.py)
+compares 265 result sets, 147 scalar decisions, 8 strict diagnostics and
+42 rejections. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
-and fails on lost passes or unexpected decisions. The native CLI matches
+using the original query text and fails on lost passes or unexpected decisions. The native CLI matches
 all 2,538 pinned cases in OPA 1.23.0, including 2,270 decisions and
 268 expected errors. Two cases use the optional OpenSSL signer. The runner skips none.
 

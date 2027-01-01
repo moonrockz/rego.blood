@@ -1,0 +1,155 @@
+namespace rego
+
+// Preserve the direct document API (including UnknownRule for typos).
+// Brackets, calls, operators, comments and whitespace go through the parser.
+priv fn document_path(source: str) -> bool {
+    if source == "data" { return true }
+    if !source.starts_with("data.") { return false }
+    let start = true
+    for i in 5..source.len() {
+        let c = source.byte(i)
+        if letter(c) || std.text.is_ascii_digit(c) { start = false }
+        else if !start && c == '.' { start = true }
+        else { return false }
+    }
+    !start
+}
+
+// Linked modules already use qualified names internally. Single modules
+// store just the suffix, so strip their package after checking the query.
+priv fn local_name(name: str, scope: Scope) -> str {
+    if scope.query_prefix.is_empty() || !name.starts_with(scope.query_prefix) { return name.clone() }
+    name[scope.query_prefix.len()..].clone()
+}
+
+priv fn local_call(op: str, scope: Scope) -> str {
+    if !op.starts_with("call:") { return op.clone() }
+    "call:${local_name(op[5..].clone(), scope)}"
+}
+
+priv fn base_reference(path: str) -> Expr {
+    let root = Expr.Name("data")
+    for part in path.split(".") { root = .Apply("data-index", [root, .Literal(string(part))]) }
+    root
+}
+
+// A dynamic data root includes virtual documents and base data. Retain
+// the typed children so data[k] and data.pkg agree on nested sets and keys.
+priv fn query_data(policy: Policy, mut state: Evaluation, depth: u64) -> Ground needs { RsaSigner } fails { Error } {
+    let pairs: Vec<Ground> = []
+    let seen: Set<str> = Set.new()
+    for rule in policy.rules {
+        if !rule.params.is_empty() || rule.name.contains(".") || !seen.insert(rule.name.clone()) { continue }
+        let term: Option<Ground> = .None
+        let .Some(value) = evaluate_term(policy, mut state, Bindings {}, .Qualified(rule.name.clone()), depth + 1, mut term)? else { continue }
+        let field = if rule.name.starts_with("@") { rule.name[1..].clone() } else { rule.name.clone() }
+        let child = term ?? json_ground(value, mut state.remaining, 0)?
+        pairs.push(sequence_term([Ground { value: string(field) }, child], false))
+    }
+    let result = object_term(pairs, state.options.detailed_conflicts)?
+    if policy.roots.is_empty() {
+        let path = policy.package_name.split(".")
+        let i = path.len()
+        while i > 0 {
+            i -= 1
+            let entry = sequence_term([Ground { value: string(path[i]) }, result], false)
+            result = object_term([entry], state.options.detailed_conflicts)?
+        }
+    }
+    let base = state.data_term.clone() ?? json_ground(state.data, mut state.remaining, 0)?
+    merge_terms(result, base, mut state, 0)?
+}
+
+// Most body statements contribute true on success. Capture value-producing
+// expressions exactly once, inside their own with scope and before any retry
+// can reorder the body. Output-operand calls still use ordinary unification.
+priv fn capture_query(step: Step, slot: str, scope: Scope) -> Step {
+    if step is .Modified(inner, changes) {
+        return .Modified([capture_query(inner[0], slot, scope)], changes.clone())
+    }
+    if step is .Check(false, expr) {
+        if expr is .Query("every", _, _, _) { return step.clone() }
+        if expr is .Apply(op, args) && op.starts_with("call:") {
+            if op == "call:eq" { return step.clone() }
+            let arity = scope.functions.lookup(op[5..])
+            if infix_call(op[5..]).is_some() { arity = .Some(2) }
+            if arity is .Some(n) && args.len() == n + 1 { return step.clone() }
+        }
+        return .Bind(slot.clone(), expr.clone())
+    }
+    step.clone()
+}
+
+priv fn query_rule(policy: Policy, source: str, rows: bool) -> Rule fails { Error } {
+    let p = module_parser(source)?
+    p.query = true
+    p.package_path = policy.package_name.split(".")
+    p.roots = policy.roots.clone()
+    let scope = Scope { line: line(p), fallback: false }
+    if p.roots.is_empty() {
+        let _ = p.roots.insert(p.package_path[0].clone())
+        scope.query_prefix = "@${policy.package_name}."
+    }
+    let kinds: Map<str, bool> = Map.new()
+    for rule in policy.rules {
+        let name = "${scope.query_prefix}${rule.name}"
+        if !rule.params.is_empty() { scope.functions.insert(name.clone(), rule.params.len()) }
+        if policy.branches.contains(rule.name) { let _ = scope.branches.insert(name.clone()) }
+        kinds.insert(name, rule.set_result)
+    }
+
+    let steps = body(mut p, "", 0)?
+    for i in 0..steps.len() {
+        steps[i] = capture_query(steps[i], "#expr$i", scope)
+    }
+    let compiled = check_body(steps, mut scope, kinds, .None, true)?
+    let expressions: Vec<Expr> = []
+    for i in scope.query_order {
+        let step = if steps[i] is .Modified(inner, _) { inner[0].clone() } else { steps[i].clone() }
+        if step is .Bind(name, _) && name.starts_with("#expr") { expressions.push(.Name(name.clone())) }
+        else { expressions.push(.Literal(boolean(true))) }
+    }
+    if expressions.is_empty() { fail invalid(scope.line, "Expected a query expression") }
+    let types = policy.types.clone()
+    // A package with function members can be inspected and indexed but
+    // cannot satisfy a built-in's typed object operand.
+    for name in scope.functions.keys_view() {
+        let parts = name.split(".")
+        let parent = std.text.join(parts.slice(0, parts.len() - 1), ".")
+        types.documents.insert(parent, RuleType { result: StaticValue { kind: "object:function" }, signature: [] })
+    }
+    let locals = TypeScope {}
+    infer_body(compiled, mut locals, mut types, scope.line)?
+    let names: Vec<str> = []
+    for name in scope.bound.items_view() {
+        if !name.starts_with("#") { names.push(name.clone()) }
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    let sequence = !names.is_empty() || expressions.len() != 1
+    for step in compiled { if step is .Each(_, _) { sequence = true } }
+
+    // A standalone false is a decision. Inside a conjunction or an index
+    // scan it filters that branch. Null remains a defined value in both.
+    // Test captures last, so a later strict error is still observable.
+    if sequence {
+        for expr in expressions {
+            if expr is .Name(_) { compiled.push(.Check(false, expr.clone())) }
+        }
+    }
+    let head = expressions[0].clone()
+    if rows || sequence {
+        let bindings: Vec<Expr> = []
+        for name in names { bindings.push(.Name(name.clone())) }
+        head = .Object(["expressions", "bindings"], [.Array(expressions), .Object(names, bindings)])
+    }
+    // 0..63 are module indices. A query has its own source line numbers.
+    Rule { name: "#query", module_index: 64, line: scope.line, partial: rows || sequence, fallback: false, head, body: compiled }
+}
+
+priv fn expression_query(policy: Policy, mut state: Evaluation, source: str) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+    let rule = query_rule(policy, source, state.options.query_results)?
+    let answers = Answers { name: rule.name.clone(), partial: rule.partial, sequence: true }
+    solve(policy, mut state, rule, 0, Bindings {}, mut answers, 0)?
+    if rule.partial { return .Some(array(answers.values)) }
+    answers.values.get_cloned(0)
+}

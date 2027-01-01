@@ -1,0 +1,70 @@
+namespace rego
+
+test "expression queries retain scalar false, null and undefined decisions" {
+    let policy = compile("package app.gate\nallow := input.ok\ntwice(n) := n * 2")?
+    let input = std.json.Value.parse(r#"{"ok":false, "nums":[1,2,3]}"#)?
+    assert query(policy, "data.app.gate.allow == true", input)? == .Some(boolean(false))
+    assert query(policy, "input.ok", input)? == .Some(boolean(false))
+    assert query(policy, "null", input)? is .Some(.Null)
+    assert query(policy, "input.missing", input)?.is_none()
+    assert query(policy, "not data.app.gate.missing", input)? == .Some(boolean(true))
+    assert query(policy, "not true", input)?.is_none()
+    assert query(policy, "data.app.gate.twice(count(input.nums))", input)? == .Some(std.json.Value.from_u64(6))
+    assert (query(policy, "[data.app.gate.twice(n) | some n in input.nums; n > 1]", input)? ?? .Null).encode() == "[4,6]"
+    assert query(policy, "data.app.gate.allow with input.ok as true", input)? == .Some(boolean(true))
+    assert query(policy, "data.app.gate.allow", input)? == .Some(boolean(false))
+    assert (try query(policy, "data.app.gate.missing", input)) is .Err(.UnknownRule(_))
+}
+
+test "query rows keep bindings, duplicate matches and safety order" {
+    let policy = compile("package p\nn := 42")?
+    let input = std.json.Value.parse("[1,2,2]")?
+    let matches = query(policy, "n > 1; n = input[_]; n + 1", input)? ?? .Null
+    let row = std.json.Value.parse(r#"{"expressions":[true,3,true],"bindings":{"n":2}}"#)?
+    assert matches == array([row.clone(), row])
+    let indices = query(policy, "input[i] == 1", input)? ?? .Null
+    assert indices == std.json.Value.parse(r#"[{"expressions":[true],"bindings":{"i":0}}]"#)?
+    assert query(policy, "input[_] == 5", input)? == .Some(array([]))
+    assert query(policy, "false; true", input)? == .Some(array([]))
+    assert (query(policy, "x := [v | some v in input]; count(x)", input)? ?? .Null) ==
+        std.json.Value.parse(r#"[{"expressions":[true,3],"bindings":{"x":[1,2,2]}}]"#)?
+}
+
+test "explicit results distinguish no matches from one empty collection" {
+    let policy = compile("package p\nitems := set()\ndeny := false")?
+    let data = std.json.Value.parse(r#"{"limits":{"max":3}}"#)?
+    let options = Options { query_results: true }
+    assert evaluate_with_options(policy, "data.p.absent", .None, data, options)? == .Some(array([]))
+    assert evaluate_with_options(policy, "input", .None, data, options)? == .Some(array([]))
+    let items = evaluate_with_options(policy, "data.p.items", .None, data, options)? ?? .Null
+    assert compare(items, std.json.Value.parse(r#"[{"expressions":[[]],"bindings":{}}]"#)?) == .Equal
+    let denied = evaluate_with_options(policy, "data.p.deny", .None, data, options)? ?? .Null
+    assert compare(denied, std.json.Value.parse(r#"[{"expressions":[false],"bindings":{}}]"#)?) == .Equal
+    assert evaluate_optional(policy, "data.limits.max", .None, data, 100)? == .Some(std.json.Value.from_u64(3))
+}
+
+test "dynamic query roots and overrides retain typed collections" {
+    let policy = compile("package p.tools\nroles := {1}\ncopy(x) := x")?
+    let data = std.json.object().finish()
+    let term = r#"{{1}:{"values":{2}}}"#
+    assert evaluate_with_input_term(policy, "is_set(input[{1}].values)", term, data, Options {})? == .Some(boolean(true))
+    let rows = query(policy, r#"p := "p"; roles := [1]; is_set(data[p].tools.roles); is_set(data.p.tools.roles)"#, .Null)? ?? .Null
+    assert rows.len() == 1
+    let linked = compile_modules(["package p\nitems := {1}", "package q\ncopy(x) := x"])?
+    assert query(linked, "is_set(data.q.copy(data.p.items))", .Null)? == .Some(boolean(true))
+    assert query(linked, "is_set(data.p.items) with data.p.items as [1]", .Null)? == .Some(boolean(false))
+    assert query(linked, "is_set(data.p.items)", .Null)? == .Some(boolean(true))
+}
+
+test "queries enforce syntax, safety, static types, source locations and budgets" {
+    let policy = compile("package p\nvalue := 42\ninc(n) := n + 1\nbroken := 1/0")?
+    for text in ["", "true;", "true } injected := 1", "package other", "x = y", "value", "inc(1)", "count(data.p.value)", "data.p.inc(false)"] {
+        assert (try query(policy, text, .Null)) is .Err(.Invalid { .. })
+    }
+    let data = std.json.object().finish()
+    let strict = Options { strict_builtin_errors: true }
+    assert (try evaluate_with_options(policy, "false\n1 / 0", .None, data, strict)) is .Err(.Evaluation { module_index: 64, line: 2, .. })
+    assert (try evaluate_with_options(policy, "data.p.broken + 1", .None, data, strict)) is .Err(.Evaluation { module_index: 0, line: 4, .. })
+    assert (try evaluate_optional(policy, "1 + 2", .None, data, 0)) is .Err(.Limit)
+    assert (try evaluate_optional(policy, "numbers.range(1,1000)[i]", .None, data, 30)) is .Err(.Limit)
+}

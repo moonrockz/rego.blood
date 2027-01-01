@@ -123,6 +123,7 @@ priv struct Parser {
     notes: Vec<MetadataBlock> = []
     metadata_calls: u64 = 0
     preserve_syntax: bool = false
+    query: bool = false
     wildcard: u64 = 0
     pos: u64 = 0
     package_path: Vec<str> = []

@@ -37,6 +37,8 @@ pub struct Options {
     pub strict_builtin_errors: bool = false
     pub detailed_conflicts: bool = false
     pub merge_base_data: bool = false
+    // Return every query solution, including its expression values and bindings.
+    pub query_results: bool = false
 }
 
 priv enum Expr {
@@ -77,10 +79,11 @@ priv struct Rule {
     body: Vec<Step>
 }
 
-/// An immutable, validated module. Query by fully qualified data path.
+/// An immutable, validated policy. Query by data path or Rego expression.
 pub struct Policy {
     pub package_name: str
     priv rules: Vec<Rule>
+    priv types: TypeChecker = TypeChecker {}
     priv keyed: Set<str> = Set.new()
     priv sets: Set<str> = Set.new()
     priv branches: Set<str> = Set.new()

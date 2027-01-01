@@ -19,7 +19,9 @@ priv fn body(mut p: Parser, end: str, depth: u64) -> Vec<Step> fails { Error } {
         steps.push(.At(line(p)))
         steps.push(statement(mut p, depth)?)
         if take(mut p, end) { break }
-        separator(mut p)?
+        // Top-level queries also accept whitespace between expressions.
+        if end.is_empty() { let _ = take(mut p, ";") }
+        else { separator(mut p)? }
     }
     steps
 }
@@ -189,7 +191,14 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
         "data"
     } else { path_name(mut p)? }
     // The module owns its package root. Other roots read external base data.
-    if name == "data" {
+    if name == "data" && p.query {
+        // Queries have no enclosing package. Keep all virtual names qualified
+        // until resolution so variables cannot capture rules (or vice versa).
+        let .Some(root) = static_field(mut p)? else { return .Qualified("@") }
+        if !p.roots.contains(root) { return .Apply("data-index", [.Name("data"), .Literal(string(root))]) }
+        name = static_suffix(mut p, "@$root")?
+        if peek(p) != "(" { return .Qualified(name) }
+    } else if name == "data" {
         let .Some(root) = static_field(mut p)? else {
             expect(mut p, "[")?
             // A computed root could select the current virtual package.
@@ -255,6 +264,7 @@ priv fn term(mut p: Parser, depth: u64) -> Expr fails { Error } {
         }
         expr = .Apply(if external { "data-index" } else { "index" }, [expr, key])
     }
+    if p.query && external && peek(p) == "(" { fail invalid(line(p), "Unknown function in base data") }
     expr
 }
 
@@ -411,7 +421,7 @@ priv fn override_target(mut p: Parser) -> Expr fails { Error } {
     let data = parts[0] == "data" && parts.len() > 1
     let linked = data && p.roots.contains(parts[1])
     let local = data && p.roots.is_empty() && parts[1] == p.package_path[0]
-    if parts[0] == "input" || (data && !linked && !local) {
+    if parts[0] == "input" || (p.query && parts[0] == "data" && !data) || (data && !linked && !local) {
         let keys: Vec<std.json.Value> = []
         for part in parts { keys.push(string(part)) }
         return .Literal(array(keys))
@@ -471,8 +481,7 @@ priv fn plain_statement(mut p: Parser, depth: u64) -> Step fails { Error } {
         return .Unify(.Apply("#some", [value]), .Apply("index", [domain, key]))
     }
     if !peek(p).is_empty() && p.tokens[p.pos + 1].text == ":=" {
-        let name = identifier(mut p)?
-        if p.symbols.contains(name) { fail invalid(line(p), "Binding shadows '$name'") }
+        let name = binder(mut p)?
         p.pos += 1
         return .Bind(name, expression(mut p, depth)?)
     }

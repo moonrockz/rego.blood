@@ -44,7 +44,7 @@ priv fn start(mut v: web.View<()>) {
             v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
             v.text(" and Git. Create a library package or skip the first two lines in an existing project. The revision below includes the Rego features in the reference.")
         }
-        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev 63c6fb3f9876f1998e0f8eb9e7855ca50d97c7c7 --path pkg/rego")
+        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev bbcef6401bdae9ed5b547a3d3350883a62fa39cb --path pkg/rego")
         v.p { v => v.text("Commit package.blood and package.lock together. The evaluator needs no host capabilities. Your app decides where the policy and JSON come from.") }
         v.h2 { v => v.text("2. Test a decision") }
         v.p { v => v.text("Save this test beside package.blood. Change the namespace if your package has a different name.") }
@@ -196,7 +196,7 @@ allow if {
     v.p { v => v.text("Numbers support up to 4,096 significant digits and normalized exponents from −32,768 to 32,768. Aligning operands can add up to 4,096 zeros. Regex patterns support up to 4,096 bytes and 32 captures. Named groups, Unicode properties and POSIX classes are unsupported.") }
     v.p { v => v.text("The current subset excludes arbitrary nested sets and general two-way unification. Functions accept JSON values and sets and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
     v.p { v => v.text("GraphQL parsing charges one step per source byte and allows 24 levels of nesting below a root selection, value or type. Validation costs additional steps. Pass query text when using fragments. Introspection beyond __typename, some field merging rules and diagnostic messages remain incomplete.") }
-    v.p { v => v.text("The current baseline matches 2,534 of 2,538 upstream Rego v1 cases from OPA 1.23.0. This includes 2,266 decision cases and 268 expected errors. The evaluator rejects 4 others. The runner executes every case.") }
+    v.p { v => v.text("The current baseline matches 2,536 of 2,538 upstream Rego v1 cases from OPA 1.23.0. This includes 2,268 decision cases and 268 expected errors. The evaluator rejects 2 others. The runner executes every case.") }
     v.p { v =>
         v.text("Compare your policy with OPA before adoption. See the ")
         v.link("$REPO/tree/main/conformance") { v => v.text("compatibility checks") }

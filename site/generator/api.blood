@@ -169,7 +169,7 @@ test "look up a member by value" {
             v.p { v => v.text("Use rego.Options to configure a single evaluation. The input is optional, just as it is for evaluate_optional.") }
             definitions(mut v, [
                 ("budget: u64", "Defaults to 100,000 steps. A fresh budget applies to each call."),
-                ("now_ns: Option<i64>", "Defaults to .None. Supply .Some(instant) with Unix nanoseconds for time.now_ns() and JWT time checks throughout this evaluation. An explicit JWT time constraint takes precedence."),
+                ("now_ns: Option<i64>", "Defaults to .None. Supply .Some(instant) with Unix nanoseconds for time.now_ns(), JWT claims and certificate chains. Explicit JWT time and X.509 CurrentTime values take precedence."),
                 ("random_seed: Option<[u8; 16]>", "Supply 16 fresh bytes per evaluation for rand.intn and uuid.rfc4122. A fixed seed replays the same values. Defaults to .None."),
                 ("completed_test_sleeps: Option<u64>", "Leave this at .None outside test runners. Start at .Some(0) to request waits through TestSleep. After each wait, increment the count and replay with identical inputs, time and seed."),
                 ("strict_builtin_errors: bool", "Defaults to false. Enable it to report supported built-in errors, such as dividing by zero, instead of returning undefined."),
@@ -267,7 +267,7 @@ priv fn errors(mut v: web.View<()>) {
         ("UnsupportedX509(str)", "Check the key type, signature parameters or extension OID. Private-key parsing supports unencrypted two-prime RSA and Ed25519. Parsing does not establish certificate trust."),
         ("UnsupportedJwt(str)", "Check the token algorithm and key format. Verification supports HMAC, Ed25519, RSA and ECDSA. Signing supports HMAC and Ed25519."),
         ("TestSleep(u64)", "A test runner opted into test.sleep. The value is the requested delay in nanoseconds. Enforce a host limit before waiting."),
-        ("UnmockedBuiltin(str)", "Supply Options.random_seed for random draws and Options.now_ns or an explicit JWT time constraint for time checks. Use a scoped with replacement for http.send, time.now_ns or net.lookup_ip_addr."),
+        ("UnmockedBuiltin(str)", "Supply Options.random_seed for random draws and Options.now_ns for time checks. JWT time and X.509 CurrentTime can also be supplied in the policy. Use a scoped with replacement for http.send, time.now_ns or net.lookup_ip_addr."),
         ("UnsupportedTimeZone(str)", "Supply UTC or a name in IANA tzdata 2026f. The host-specific Local zone is unavailable."),
         ("UnsupportedTimeLayout(str)", "Use a named format or a Go reference-time layout with at most nine fractional digits.")
     ])

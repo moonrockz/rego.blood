@@ -32,8 +32,13 @@ priv fn builtins(mut v: web.View<()>) {
             }
             for group in groups {
                 v.h2(id: group.id) { v => v.text(group.title) }
-                if group.id == "jwt" || group.id == "ecdsa" || group.id == "rsa" || group.id == "crypto" || group.id == "aws" {
+                if group.id == "jwt" || group.id == "ecdsa" || group.id == "rsa" || group.id == "crypto" || group.id == "chains" || group.id == "aws" {
                     v.p { v => v.text("Experimental. Blood’s cryptography is unaudited. Use test data only. Keep real keys and tokens out of the playground and do not use these functions for production authentication.") }
+                }
+                if group.id == "chains" {
+                    v.p { v => v.text("Use a trusted root first, then any intermediates, then the leaf. Keep the root under your control. The verifier uses no system roots and makes no revocation checks. Supply PEM, base64 PEM or base64 DER.") }
+                    v.p { v => v.text("The default purpose is server authentication. For client authentication use KeyUsages with KeyUsageClientAuth. DNSName checks a DNS or IP subject alternative name. CurrentTime takes Unix nanoseconds and overrides Options.now_ns. The CLI supplies the clock. Provide CurrentTime in the playground.") }
+                    v.p { v => v.text("Supports Ed25519 and SHA-2 signatures with RSA PKCS #1 v1.5 or NIST P-256, P-384 and P-521. Name constraints, policy mappings and RSA-PSS parameters are unsupported. Verification is limited to 64 certificates, 100 signature attempts and the evaluation budget.") }
                 }
                 if group.id == "modules" {
                     v.p { v => v.text("Pass the filename and source as strings. The filename appears in comment locations and diagnostics. Each string can contain up to 64 KiB. The token and comment budget and document depth limit also apply.") }
@@ -463,6 +468,43 @@ sEM5p73nc/+9DOz9qSDtsTkzmxq2VvcCIHMZ1OIe1MTgXNhJfcvMBnjMvVBxlziq
 leaf := crypto.x509.parse_certificates(pem)[0]
 result := [leaf.Subject.CommonName, leaf.URIStrings]"#
             result: r#"["lander.example.org", ["spiffe://example.org/lander"]]"#
+        },
+        Topic {
+            id: "chains", title: "Certificate chains"
+            entries: [
+                ("crypto.x509.parse_and_verify_certificates(bundle)", "Return [true, chain] from leaf to root, including URIStrings, or [false, []] if verification fails."),
+                ("crypto.x509.parse_and_verify_certificates_with_options(bundle, options)", "Check a chain with optional CurrentTime, DNSName and KeyUsages. The returned records omit URIStrings. MaxConstraintComparisons is accepted for compatibility.")
+            ]
+            example: r#"# Public test certificates. The policy supplies the trusted root.
+root := `-----BEGIN CERTIFICATE-----
+MIIBUzCB+qADAgECAgEBMAoGCCqGSM49BAMCMA8xDTALBgNVBAMMBFJvb3QwIBcN
+MjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBFJvb3Qw
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQeAIhCgEwkZ2rldMN6DxF1hh8Xs7Ap
+Jq+KQD0UhNfimMrgppRMPRePgdbSgd510Yq36jZ3D1UvVwaaj3vJlI47o0UwQzAS
+BgNVHRMBAf8ECDAGAQH/AgEBMA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUH7o2
+XwVGggMgDWqM0dq9u8C/3JgwCgYIKoZIzj0EAwIDSAAwRQIhAL6QbPIh3Xcc9i/w
+Wz4Mjo77O9Y+G/OkMDjvFonLYnEHAiBm2HQ35MY8cEzvYWTGPaeN3UK0FFK5llvv
+m+PEwrQNwA==
+-----END CERTIFICATE-----
+`
+leaf := `-----BEGIN CERTIFICATE-----
+MIIBkzCCATigAwIBAgIBCjAKBggqhkjOPQQDAzAPMQ0wCwYDVQQDDARSb290MCAX
+DTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjAeMRwwGgYDVQQDDBNzZXJ2
+aWNlLmV4YW1wbGUub3JnMCowBQYDK2VwAyEApessSB2IwkkpJvQWek4/VjBdeYHe
+EpLK96nInbtsGfOjgaIwgZ8wDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4Aw
+EwYDVR0lBAwwCgYIKwYBBQUHAwEwSwYDVR0RBEQwQoINKi5leGFtcGxlLm9yZ4cE
+wAACAYcQIAENuAAAAAAAAAAAAAAAAoYZc3BpZmZlOi8vZXhhbXBsZS5vcmcvc2hp
+cDAdBgNVHQ4EFgQUhrgTiIT0uG5ykg3WSCqEfSNuDJEwCgYIKoZIzj0EAwMDSQAw
+RgIhAIhyC/4NN2CyZ9F1QPZhDd0ee6l+5hfb9VSHxpMhqSALAiEAtpL7G0ezbyhL
+b+3/fpWPplmWpbJu4imRcsQrgoQiZMc=
+-----END CERTIFICATE-----
+`
+verified := crypto.x509.parse_and_verify_certificates_with_options(
+    concat("", [root, leaf]),
+    {"CurrentTime": 1800000000000000000, "DNSName": "api.example.org"}
+)
+result := [verified[0], verified[1][0].Subject.CommonName]"#
+            result: r#"[true, "service.example.org"]"#
         },
         Topic {
             id: "crypto", title: "Digests and HMAC"

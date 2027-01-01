@@ -1,0 +1,302 @@
+namespace rego
+
+priv fn gql_prop(node: std.json.Value, key: str) -> std.json.Value { node.get(key) ?? .Null }
+priv fn gql_text(node: std.json.Value, key: str) -> str { gql_prop(node, key).as_str() ?? "" }
+priv fn gql_items(node: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let value = gql_prop(node, key)
+    if !value.is_array() { return [] }
+    members(value)
+}
+
+priv fn gql_base(t: std.json.Value) -> str {
+    let current = t.clone()
+    while current.get_view("Elem").is_some() { current = gql_prop(current, "Elem") }
+    gql_text(current, "NamedType")
+}
+
+priv fn gql_required(node: std.json.Value) -> bool {
+    (gql_prop(gql_prop(node, "Type"), "NonNull").as_bool() ?? false) && node.get_view("DefaultValue").is_none()
+}
+
+priv fn gql_type_name(t: std.json.Value) -> str {
+    let name = gql_text(t, "NamedType")
+    if t.get_view("Elem").is_some() { name = "[${gql_type_name(gql_prop(t, "Elem"))}]" }
+    if gql_prop(t, "NonNull").as_bool() ?? false { name.push("!") }
+    name
+}
+
+// Index extensions alongside definitions without changing the syntax tree
+// returned to Rego. GraphQL permits a forward reference to a later type.
+priv struct GqlTypes {
+    kinds: Map<str, str> = Map.new()
+    fields: Map<str, std.json.Value> = Map.new()
+    names: Map<str, Vec<str>> = Map.new()
+    possible: Map<str, Vec<str>> = Map.new()
+    interfaces: Set<str> = Set.new()
+    roots: Map<str, str> = Map.new()
+    directives: Map<str, std.json.Value> = Map.new()
+}
+
+priv fn gql_invalid(message: str) -> Error { bad_call("graphql.parse", message) }
+
+priv fn gql_input_type(types: GqlTypes, t: std.json.Value) -> bool {
+    let kind = types.kinds.get(gql_base(t)) ?? ""
+    kind == "ENUM" || kind == "SCALAR" || kind == "INPUT_OBJECT"
+}
+
+priv fn gql_check_params(types: GqlTypes, field: std.json.Value, mut remaining: u64) fails { Error } {
+    let seen: Set<str> = Set.new()
+    for arg in gql_items(field, "Arguments") {
+        spend(mut remaining)?
+        let name = gql_text(arg, "Name")
+        if name.is_empty() || !seen.insert(name.clone()) || !gql_input_type(types, gql_prop(arg, "Type")) {
+            fail gql_invalid("Invalid argument definition $name")
+        }
+    }
+}
+
+priv fn gql_types(doc: std.json.Value, mut remaining: u64) -> GqlTypes fails { Error } {
+    let types = GqlTypes {}
+    for scalar in ["String", "Int", "Boolean", "ID", "Float"] { types.kinds.insert(scalar.clone(), "SCALAR") }
+    for section in ["Definitions", "Extensions"] {
+        for def in gql_items(doc, section) {
+            spend(mut remaining)?
+            let name = gql_text(def, "Name")
+            let kind = gql_text(def, "Kind")
+            if name.is_empty() || name.starts_with("__") { fail gql_invalid("Invalid type name $name") }
+            match kind {
+                "ENUM" | "SCALAR" | "UNION" | "INPUT_OBJECT" | "INTERFACE" | "OBJECT" => (),
+                _ => fail gql_invalid("Unknown type kind $kind"),
+            }
+            if (try types.kinds.get(name)).ok() is .Some(previous) && (section == "Definitions" || previous != kind) {
+                fail gql_invalid("Conflicting type definition $name")
+            }
+            types.kinds.insert(name.clone(), kind.clone())
+            if kind == "OBJECT" { types.possible.push_entry(name.clone(), name.clone()) }
+            for iface in gql_items(def, "Interfaces") {
+                spend(mut remaining)?
+                let parent = iface.as_str() ?? fail gql_invalid("Invalid interface")
+                if name == parent || !types.interfaces.insert("$name.$parent") { fail gql_invalid("Invalid interface $parent") }
+                if kind == "OBJECT" { types.possible.push_entry(parent, name.clone()) }
+            }
+            for item in gql_items(def, "Types") {
+                spend(mut remaining)?
+                types.possible.push_entry(name.clone(), item.as_str() ?? fail gql_invalid("Invalid union type"))
+            }
+            for field in gql_items(def, if kind == "ENUM" { "EnumValues" } else { "Fields" }) {
+                spend(mut remaining)?
+                let key = gql_text(field, "Name")
+                if key.is_empty() || key.starts_with("__") || types.fields.contains("$name.$key") { fail gql_invalid("Invalid field $name.$key") }
+                types.fields.insert("$name.$key", field.clone())
+                types.names.push_entry(name.clone(), key)
+            }
+        }
+    }
+    for name in types.kinds.keys_view() {
+        let kind = types.kinds.get(name) ?? ""
+        if kind == "SCALAR" { continue }
+        if kind == "UNION" {
+            let seen: Set<str> = Set.new()
+            let entries = types.possible.get(name) ?? fail gql_invalid("Empty union $name")
+            for entry in entries {
+                spend(mut remaining)?
+                if (types.kinds.get(entry) ?? "") != "OBJECT" || !seen.insert(entry.clone()) {
+                    fail gql_invalid("Invalid member $entry in union $name")
+                }
+            }
+            continue
+        }
+        let fields = types.names.get(name) ?? fail gql_invalid("Empty type $name")
+        for key in fields {
+            spend(mut remaining)?
+            if kind == "ENUM" {
+                if key == "true" || key == "false" || key == "null" { fail gql_invalid("Invalid enum value $key") }
+                continue
+            }
+            let field = types.fields.get("$name.$key") ?? fail .Format
+            let t = gql_prop(field, "Type")
+            let target = gql_base(t)
+            if kind == "INPUT_OBJECT" {
+                if !gql_input_type(types, t) { fail gql_invalid("Invalid input type $target") }
+            } else {
+                if !types.kinds.contains(target) || (types.kinds.get(target) ?? "") == "INPUT_OBJECT" {
+                    fail gql_invalid("Invalid output type $target")
+                }
+                gql_check_params(types, field, mut remaining)?
+            }
+        }
+    }
+    for pair in types.interfaces.items_view() {
+        let parts = pair.split(".")
+        if parts.len() != 2 { fail gql_invalid("Invalid interface") }
+        let name = parts[0]
+        let parent = parts[1]
+        if (types.kinds.get(parent) ?? "") != "INTERFACE" { fail gql_invalid("Unknown interface $parent") }
+        for key in types.names.get(parent) ?? fail .Format {
+            spend(mut remaining)?
+            let field = types.fields.get("$name.$key") ?? fail gql_invalid("Missing interface field $key")
+            let expected = types.fields.get("$parent.$key") ?? fail .Format
+            if !gql_subtype(types, gql_prop(field, "Type"), gql_prop(expected, "Type")) {
+                fail gql_invalid("Incompatible interface field $key")
+            }
+        }
+        for other in types.interfaces.items_view() {
+            spend(mut remaining)?
+            if other.starts_with("$parent.") && !types.interfaces.contains("$name.${other[parent.len() + 1..]}") {
+                fail gql_invalid("Missing inherited interface")
+            }
+        }
+    }
+    for directive in gql_items(doc, "Directives") {
+        spend(mut remaining)?
+        let name = gql_text(directive, "Name")
+        if name.is_empty() || types.directives.contains(name) { fail gql_invalid("Invalid directive $name") }
+        gql_check_params(types, directive, mut remaining)?
+        types.directives.insert(name, directive.clone())
+    }
+    let scope = GqlOperation {}
+    for section in ["Definitions", "Extensions"] {
+        for def in gql_items(doc, section) {
+            let kind = gql_text(def, "Kind")
+            gql_check_directives(types, mut scope, def, kind, mut remaining)?
+            let site = if kind == "INPUT_OBJECT" { "INPUT_FIELD_DEFINITION" } else if kind == "ENUM" { "ENUM_VALUE" } else { "FIELD_DEFINITION" }
+            for field in gql_items(def, if kind == "ENUM" { "EnumValues" } else { "Fields" }) {
+                gql_check_directives(types, mut scope, field, site, mut remaining)?
+                for arg in gql_items(field, "Arguments") {
+                    gql_check_directives(types, mut scope, arg, "ARGUMENT_DEFINITION", mut remaining)?
+                }
+            }
+        }
+    }
+    let checked: Set<str> = Set.new()
+    let active: Set<str> = Set.new()
+    for name in types.kinds.keys_view() {
+        if (types.kinds.get(name) ?? "") == "INPUT_OBJECT" {
+            gql_check_cycle(types, name, mut active, mut checked, 0, mut remaining)?
+        }
+    }
+    let roots = gql_items(doc, "Schema")
+    if roots.len() > 1 { fail gql_invalid("Multiple schema definitions") }
+    for section in ["Schema", "SchemaExtension"] {
+        for schema in gql_items(doc, section) {
+            spend(mut remaining)?
+            gql_check_directives(types, mut scope, schema, "SCHEMA", mut remaining)?
+            for item in gql_items(schema, "OperationTypes") {
+                spend(mut remaining)?
+                let op = gql_text(item, "Operation")
+                let name = gql_text(item, "Type")
+                if types.roots.contains(op) || (types.kinds.get(name) ?? "") != "OBJECT" { fail gql_invalid("Invalid root $name") }
+                types.roots.insert(op, name)
+            }
+        }
+    }
+    if roots.is_empty() {
+        for name in ["Query", "Mutation", "Subscription"] {
+            let op = std.text.lower(name)
+            if (types.kinds.get(name) ?? "") == "OBJECT" && !types.roots.contains(op) { types.roots.insert(op, name.clone()) }
+        }
+    }
+    types
+}
+
+priv fn gql_run(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> std.json.Value fails { Error } {
+    if op == "graphql.parse_schema" || op == "graphql.parse_query" {
+        let source = args[0].as_str() ?? fail type_error(op, "operand 1 must be string")
+        let p = gql_scan(op, source, mut remaining)?
+        if op == "graphql.parse_schema" { return gql_schema(mut p)? }
+        return gql_query(mut p)?
+    }
+    let schema = args[args.len() - 1].clone()
+    if schema.as_str() is .Some(source) {
+        let parser = gql_scan(op, source, mut remaining)?
+        schema = gql_schema(mut parser)?
+    }
+    if !schema.is_object() { fail gql_invalid("Expected a schema string or object") }
+    if args[args.len() - 1].is_object() { gql_check_ast(schema, 0, mut remaining)? }
+    let types = gql_types(schema, mut remaining)?
+    if op == "graphql.schema_is_valid" { return boolean(true) }
+    let query_doc = args[0].clone()
+    let p = gql_scan(op, query_doc.as_str() ?? "", mut remaining)?
+    if query_doc.is_str() { query_doc = gql_query(mut p)? }
+    else { p.from_ast = true }
+    if !query_doc.is_object() { fail gql_invalid("Expected a query string or object") }
+    if args[0].is_object() { gql_check_ast(query_doc, 0, mut remaining)? }
+    gql_verify(types, query_doc, p, mut remaining)?
+    if op == "graphql.is_valid" { return boolean(true) }
+    if op == "graphql.parse" { return array([query_doc, schema]) }
+    array([boolean(true), query_doc, schema])
+}
+
+priv fn graphql(op: str, args: Vec<std.json.Value>, strict: bool, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    let result = gql_run(op, args, mut remaining) catch {
+        Error.Evaluation { code, message, module_index, line } => {
+            if op == "graphql.is_valid" || op == "graphql.schema_is_valid" { return .Some(boolean(false)) }
+            if op == "graphql.parse_and_verify" {
+                return .Some(array([boolean(false), gql_finish(GqlNode {}), gql_finish(GqlNode {})]))
+            }
+            if !strict { return .None }
+            fail .Evaluation { code, message, module_index, line }
+        },
+        error => fail error,
+    }
+    .Some(result)
+}
+
+// Only an unbroken chain of required singular fields makes a recursive
+// input type impossible to construct. A nullable field or list ends it.
+priv fn gql_check_cycle(types: GqlTypes, name: str, mut active: Set<str>, mut checked: Set<str>, depth: u64, mut remaining: u64) fails { Error } {
+    if depth > 32 { fail .Limit }
+    if checked.contains(name) { return }
+    if !active.insert(name.clone()) { fail gql_invalid("Circular input type $name") }
+    for key in types.names.get(name) ?? fail .Format {
+        spend(mut remaining)?
+        let field = types.fields.get("$name.$key") ?? fail .Format
+        let t = gql_prop(field, "Type")
+        let target = gql_text(t, "NamedType")
+        if (gql_prop(t, "NonNull").as_bool() ?? false) && (types.kinds.get(target) ?? "") == "INPUT_OBJECT" {
+            gql_check_cycle(types, target, mut active, mut checked, depth + 1, mut remaining)?
+        }
+    }
+    let _ = active.remove(name)
+    let _ = checked.insert(name.clone())
+}
+
+priv fn gql_subtype(types: GqlTypes, actual: std.json.Value, expected: std.json.Value) -> bool {
+    if (gql_prop(expected, "NonNull").as_bool() ?? false) && !(gql_prop(actual, "NonNull").as_bool() ?? false) { return false }
+    if expected.get_view("Elem").is_some() && actual.get_view("Elem").is_some() {
+        return gql_subtype(types, gql_prop(actual, "Elem"), gql_prop(expected, "Elem"))
+    }
+    let name = gql_text(actual, "NamedType")
+    let parent = gql_text(expected, "NamedType")
+    if name.is_empty() || parent.is_empty() { return false }
+    name == parent || types.interfaces.contains("$name.$parent") || (types.possible.get(parent) ?? []).contains(name)
+}
+
+// Supplied ASTs do not pass through the scanner. Check their collection
+// shapes and account for the work before walking their references.
+priv fn gql_check_ast(node: std.json.Value, depth: u64, mut remaining: u64) fails { Error } {
+    if depth > 64 { fail .Limit }
+    if !node.is_object() { fail gql_invalid("Expected an AST object") }
+    for key in sorted_keys(node) {
+        spend(mut remaining)?
+        let value = gql_prop(node, key)
+        match key {
+            "Definitions" | "Extensions" | "Schema" | "SchemaExtension" | "Directives" | "OperationTypes" |
+            "Fields" | "Arguments" | "EnumValues" | "Operations" | "Fragments" | "SelectionSet" |
+            "VariableDefinitions" | "VariableDefinition" | "Children" => {
+                if !value.is_array() { fail gql_invalid("Expected an array in $key") }
+                for child in members(value) { gql_check_ast(child, depth + 1, mut remaining)? }
+            },
+            "Value" | "DefaultValue" | "Elem" => gql_check_ast(value, depth + 1, mut remaining)?,
+            "Type" => if !value.is_str() { gql_check_ast(value, depth + 1, mut remaining)? },
+            "Interfaces" | "Types" | "Locations" => {
+                if !value.is_array() { fail gql_invalid("Expected an array in $key") }
+                for child in members(value) {
+                    spend(mut remaining)?
+                    if !child.is_str() { fail gql_invalid("Expected a string in $key") }
+                }
+            },
+            _ => (),
+        }
+    }
+}

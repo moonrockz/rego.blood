@@ -2,6 +2,8 @@ namespace rego
 
 priv fn builtin_arity(name: str) -> Option<u64> {
     match name {
+        "graphql.parse_query" | "graphql.parse_schema" | "graphql.schema_is_valid" => .Some(1),
+        "graphql.parse" | "graphql.is_valid" | "graphql.parse_and_verify" => .Some(2),
         "lt" | "gt" | "lte" | "gte" | "equal" | "neq" => .Some(2),
         "glob.quote_meta" | "uuid.parse" | "uri.is_valid" | "uri.parse" => .Some(1),
         "walk" | "union" | "intersection" => .Some(1),

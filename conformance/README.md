@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 268 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 343 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -16,7 +16,11 @@ neither OPA nor Python.
   limits, URIs and label sets. The suite also compares mixed-family CIDR
   merging and 28 regex patterns applied to 11 texts each, checking captures,
   splitting and replacement. It checks UUID parsing, glob escaping, virtual
-  documents and six invalid operations in both default and strict modes.
+  documents and nine invalid operations in both default and strict modes.
+  The [GraphQL gateway](../examples/graphql.rego) checks read-only requests,
+  including documents with mixed operations. The suite compares complete
+  query and schema trees, validation from text and parsed objects, fragment
+  cycles, invalid inputs and recursive types.
   The strict checks compare the full error code, source line and message.
 - [upstream.py](upstream.py) checks the original modules and expected results
   from the [OPA v1.23.0 corpus](https://github.com/open-policy-agent/opa/tree/7c0ba9de299900febb624e46c8255fdf97847b12/v1/test/cases/testdata/v1).
@@ -26,9 +30,9 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,019 | 1,827 decisions and 192 expected errors matched. |
+| Pass | 2,163 | 1,945 decisions and 218 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 495 | 422 decision cases and 73 error cases stopped at an unsupported operation or other rejection. |
+| Rejected | 351 | 303 decision cases and 48 error cases stopped at an unsupported operation or other rejection. |
 | Outside the adapter | 24 | The CLI or test adapter cannot express this case yet. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 

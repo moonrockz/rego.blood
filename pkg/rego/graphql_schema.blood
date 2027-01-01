@@ -1,0 +1,154 @@
+namespace rego
+
+priv fn gql_names(mut p: GqlParser, separator: str) -> std.json.Value fails { Error } {
+    let _ = gql_take(mut p, separator)
+    let names: Vec<std.json.Value> = []
+    loop {
+        names.push(string(gql_name(mut p)?))
+        if !gql_take(mut p, separator) { break }
+    }
+    array(names)
+}
+
+priv fn gql_input_field(mut p: GqlParser) -> std.json.Value fails { Error } {
+    let field = GqlNode {}
+    gql_put(mut field, "Description", string(gql_description(mut p)))
+    gql_put(mut field, "Name", string(gql_name(mut p)?))
+    gql_expect(mut p, ":")?
+    gql_put(mut field, "Type", gql_type(mut p, 0)?)
+    if gql_take(mut p, "=") { gql_put(mut field, "DefaultValue", gql_value(mut p, true, 0)?) }
+    gql_directives(mut p, mut field, true)?
+    gql_finish(field)
+}
+
+priv fn gql_arg_defs(mut p: GqlParser, mut node: GqlNode) fails { Error } {
+    if !gql_take(mut p, "(") { return }
+    gql_nonempty(p, ")")?
+    let args: Vec<std.json.Value> = []
+    while !gql_take(mut p, ")") { args.push(gql_input_field(mut p)?) }
+    gql_list(mut node, "Arguments", args)
+}
+
+priv fn gql_definition(mut p: GqlParser, mut node: GqlNode, extension: bool) fails { Error } {
+    let kind = match gql_peek(p) {
+        "type" => "OBJECT", "interface" => "INTERFACE", "input" => "INPUT_OBJECT",
+        "enum" => "ENUM", "scalar" => "SCALAR", "union" => "UNION",
+        _ => fail gql_error(p, "Unexpected"),
+    }
+    p.pos += 1
+    gql_put(mut node, "Kind", string(kind))
+    gql_put(mut node, "BuiltIn", boolean(false))
+    gql_put(mut node, "Name", string(gql_name(mut p)?))
+    let start = p.pos
+    if (kind == "OBJECT" || kind == "INTERFACE") && gql_take(mut p, "implements") {
+        gql_put(mut node, "Interfaces", gql_names(mut p, "&")?)
+    }
+    gql_directives(mut p, mut node, true)?
+    if kind == "UNION" {
+        if gql_take(mut p, "=") { gql_put(mut node, "Types", gql_names(mut p, "|")?) }
+    } else if kind != "SCALAR" && gql_take(mut p, "{") {
+        gql_nonempty(p, "}")?
+        let fields: Vec<std.json.Value> = []
+        while !gql_take(mut p, "}") {
+            if kind == "INPUT_OBJECT" {
+                fields.push(gql_input_field(mut p)?)
+                continue
+            }
+            let field = GqlNode {}
+            gql_put(mut field, "Description", string(gql_description(mut p)))
+            gql_put(mut field, "Name", string(gql_name(mut p)?))
+            if kind != "ENUM" {
+                gql_arg_defs(mut p, mut field)?
+                gql_expect(mut p, ":")?
+                gql_put(mut field, "Type", gql_type(mut p, 0)?)
+            }
+            gql_directives(mut p, mut field, true)?
+            fields.push(gql_finish(field))
+        }
+        gql_list(mut node, if kind == "ENUM" { "EnumValues" } else { "Fields" }, fields)
+    }
+    if extension && p.pos == start { fail gql_error(p, "Unexpected") }
+}
+
+priv fn gql_root(mut p: GqlParser, mut node: GqlNode, extension: bool) fails { Error } {
+    let start = p.pos
+    gql_directives(mut p, mut node, true)?
+    if extension && gql_peek(p) != "{" {
+        if p.pos == start { fail gql_error(p, "Unexpected") }
+        return
+    }
+    gql_expect(mut p, "{")?
+    gql_nonempty(p, "}")?
+    let types: Vec<std.json.Value> = []
+    while !gql_take(mut p, "}") {
+        let item = GqlNode {}
+        let op = gql_peek(p)
+        if op != "query" && op != "mutation" && op != "subscription" { fail gql_error(p, "Unexpected") }
+        p.pos += 1
+        gql_put(mut item, "Operation", string(op))
+        gql_expect(mut p, ":")?
+        gql_put(mut item, "Type", string(gql_name(mut p)?))
+        types.push(gql_finish(item))
+    }
+    gql_list(mut node, "OperationTypes", types)
+}
+
+priv fn gql_directive_def(mut p: GqlParser, mut node: GqlNode) fails { Error } {
+    gql_expect(mut p, "@")?
+    gql_put(mut node, "Name", string(gql_name(mut p)?))
+    gql_arg_defs(mut p, mut node)?
+    gql_put(mut node, "IsRepeatable", boolean(gql_take(mut p, "repeatable")))
+    gql_expect(mut p, "on")?
+    let _ = gql_take(mut p, "|")
+    let locations: Vec<std.json.Value> = []
+    loop {
+        match gql_peek(p) {
+            "QUERY" | "MUTATION" | "SUBSCRIPTION" | "FIELD" | "FRAGMENT_DEFINITION" |
+            "FRAGMENT_SPREAD" | "INLINE_FRAGMENT" | "VARIABLE_DEFINITION" | "SCHEMA" |
+            "SCALAR" | "OBJECT" | "FIELD_DEFINITION" | "ARGUMENT_DEFINITION" |
+            "INTERFACE" | "UNION" | "ENUM" | "ENUM_VALUE" | "INPUT_OBJECT" |
+            "INPUT_FIELD_DEFINITION" => (),
+            _ => fail gql_error(p, "Unexpected"),
+        }
+        locations.push(string(gql_name(mut p)?))
+        if !gql_take(mut p, "|") { break }
+    }
+    gql_list(mut node, "Locations", locations)
+}
+
+priv fn gql_schema(mut p: GqlParser) -> std.json.Value fails { Error } {
+    let doc = GqlNode {}
+    let definitions: Vec<std.json.Value> = []
+    let extensions: Vec<std.json.Value> = []
+    let roots: Vec<std.json.Value> = []
+    let extra_roots: Vec<std.json.Value> = []
+    let directives: Vec<std.json.Value> = []
+    while gql_peek(p) != "<EOF>" {
+        let node = GqlNode {}
+        let start = p.pos
+        gql_put(mut node, "Description", string(gql_description(mut p)))
+        let extension = gql_take(mut p, "extend")
+        if extension && p.pos > start + 1 {
+            p.pos = start
+            fail gql_error(p, "Unexpected")
+        }
+        if gql_take(mut p, "schema") {
+            gql_root(mut p, mut node, extension)?
+            if extension { extra_roots.push(gql_finish(node)) }
+            else { roots.push(gql_finish(node)) }
+        } else if !extension && gql_take(mut p, "directive") {
+            gql_directive_def(mut p, mut node)?
+            directives.push(gql_finish(node))
+        } else {
+            gql_definition(mut p, mut node, extension)?
+            if extension { extensions.push(gql_finish(node)) }
+            else { definitions.push(gql_finish(node)) }
+        }
+    }
+    gql_list(mut doc, "Definitions", definitions)
+    gql_list(mut doc, "Extensions", extensions)
+    gql_list(mut doc, "Schema", roots)
+    gql_list(mut doc, "SchemaExtension", extra_roots)
+    gql_list(mut doc, "Directives", directives)
+    gql_finish(doc)
+}

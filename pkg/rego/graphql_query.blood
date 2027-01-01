@@ -1,0 +1,191 @@
+namespace rego
+
+// OPA drops empty lists from the AST, while keeping empty names and false
+// flags. Build the object once, without a JSON encoding round trip.
+priv struct GqlNode { keys: Vec<str> = [], values: Vec<std.json.Value> = [] }
+
+priv fn gql_put(mut node: GqlNode, key: str, move value: std.json.Value) {
+    node.keys.push(key.clone())
+    node.values.push(value)
+}
+
+priv fn gql_list(mut node: GqlNode, key: str, move items: Vec<std.json.Value>) {
+    if !items.is_empty() { gql_put(mut node, key, array(items)) }
+}
+
+priv fn gql_finish(move node: GqlNode) -> std.json.Value {
+    .Object { keys: node.keys.items, values: node.values.items }
+}
+
+priv fn gql_nonempty(p: GqlParser, close: str) fails { Error } {
+    if gql_peek(p) == close { fail gql_error(p, "expected at least one definition, found") }
+}
+
+priv fn gql_type(mut p: GqlParser, depth: u64) -> std.json.Value fails { Error } {
+    if depth > 24 { fail .Limit }
+    let node = GqlNode {}
+    let name = ""
+    if gql_take(mut p, "[") {
+        gql_put(mut node, "Elem", gql_type(mut p, depth + 1)?)
+        gql_expect(mut p, "]")?
+    } else { name = gql_name(mut p)? }
+    gql_put(mut node, "NamedType", string(name))
+    gql_put(mut node, "NonNull", boolean(gql_take(mut p, "!")))
+    gql_finish(node)
+}
+
+priv fn gql_value(mut p: GqlParser, constant: bool, depth: u64) -> std.json.Value fails { Error } {
+    if depth > 24 { fail .Limit }
+    let node = GqlNode {}
+    let token = p.tokens[p.pos]
+    let raw = token.value.clone()
+    let kind = 0u64
+    if token.text == "[" || token.text == "{" {
+        let object = token.text == "{"
+        let close = if object { "}" } else { "]" }
+        kind = if object { 9 } else { 8 }
+        p.pos += 1
+        let children: Vec<std.json.Value> = []
+        while !gql_take(mut p, close) {
+            let child = GqlNode {}
+            let name = if object { gql_name(mut p)? } else { "" }
+            if object { gql_expect(mut p, ":")? }
+            gql_put(mut child, "Name", string(name))
+            gql_put(mut child, "Value", gql_value(mut p, constant, depth + 1)?)
+            children.push(gql_finish(child))
+        }
+        gql_list(mut node, "Children", children)
+    } else if !constant && gql_take(mut p, "\u{24}") {
+        raw = gql_name(mut p)?
+    } else if gql_is_name(p) {
+        raw = gql_name(mut p)?
+        kind = match raw { "true" | "false" => 5, "null" => 6, _ => 7 }
+    } else {
+        kind = match token.text {
+            "<Int>" => 1, "<Float>" => 2, "<String>" => 3, "<BlockString>" => 4,
+            _ => fail gql_error(p, "Unexpected"),
+        }
+        p.pos += 1
+    }
+    gql_put(mut node, "Raw", string(raw))
+    gql_put(mut node, "Kind", std.json.Value.from_u64(kind))
+    gql_put(mut node, "ExpectedTypeHasDefault", boolean(false))
+    gql_finish(node)
+}
+
+priv fn gql_arguments(mut p: GqlParser, mut node: GqlNode, constant: bool) fails { Error } {
+    if !gql_take(mut p, "(") { return }
+    gql_nonempty(p, ")")?
+    let args: Vec<std.json.Value> = []
+    while !gql_take(mut p, ")") {
+        let arg = GqlNode {}
+        gql_put(mut arg, "Name", string(gql_name(mut p)?))
+        gql_expect(mut p, ":")?
+        gql_put(mut arg, "Value", gql_value(mut p, constant, 0)?)
+        args.push(gql_finish(arg))
+    }
+    gql_list(mut node, "Arguments", args)
+}
+
+priv fn gql_directives(mut p: GqlParser, mut node: GqlNode, constant: bool) fails { Error } {
+    let items: Vec<std.json.Value> = []
+    while gql_take(mut p, "@") {
+        let item = GqlNode {}
+        gql_put(mut item, "Name", string(gql_name(mut p)?))
+        gql_put(mut item, "Location", string(""))
+        gql_arguments(mut p, mut item, constant)?
+        items.push(gql_finish(item))
+    }
+    gql_list(mut node, "Directives", items)
+}
+
+priv fn gql_variables(mut p: GqlParser, mut node: GqlNode, key: str) fails { Error } {
+    if !gql_take(mut p, "(") { return }
+    gql_nonempty(p, ")")?
+    let vars: Vec<std.json.Value> = []
+    while !gql_take(mut p, ")") {
+        let v = GqlNode {}
+        gql_put(mut v, "Description", string(gql_description(mut p)))
+        gql_expect(mut p, "\u{24}")?
+        gql_put(mut v, "Variable", string(gql_name(mut p)?))
+        gql_put(mut v, "Used", boolean(false))
+        gql_expect(mut p, ":")?
+        gql_put(mut v, "Type", gql_type(mut p, 0)?)
+        if gql_take(mut p, "=") { gql_put(mut v, "DefaultValue", gql_value(mut p, true, 0)?) }
+        gql_directives(mut p, mut v, true)?
+        vars.push(gql_finish(v))
+    }
+    gql_list(mut node, key, vars)
+}
+
+priv fn gql_selection(mut p: GqlParser, depth: u64) -> std.json.Value fails { Error } {
+    if depth > 24 { fail .Limit }
+    gql_expect(mut p, "{")?
+    gql_nonempty(p, "}")?
+    let items: Vec<std.json.Value> = []
+    while !gql_take(mut p, "}") {
+        let item = GqlNode {}
+        if gql_take(mut p, "...") {
+            let typed = gql_take(mut p, "on")
+            if !typed && gql_is_name(p) {
+                gql_put(mut item, "Name", string(gql_name(mut p)?))
+                gql_directives(mut p, mut item, false)?
+            } else {
+                gql_put(mut item, "TypeCondition", string(if typed { gql_name(mut p)? } else { "" }))
+                gql_directives(mut p, mut item, false)?
+                gql_put(mut item, "SelectionSet", gql_selection(mut p, depth + 1)?)
+            }
+        } else {
+            p.fields.push(p.tokens[p.pos].offset)
+            let alias = gql_name(mut p)?
+            let name = if gql_take(mut p, ":") { gql_name(mut p)? } else { alias.clone() }
+            gql_put(mut item, "Alias", string(alias))
+            gql_put(mut item, "Name", string(name))
+            gql_arguments(mut p, mut item, false)?
+            gql_directives(mut p, mut item, false)?
+            if gql_peek(p) == "{" { gql_put(mut item, "SelectionSet", gql_selection(mut p, depth + 1)?) }
+        }
+        items.push(gql_finish(item))
+    }
+    array(items)
+}
+
+priv fn gql_query(mut p: GqlParser) -> std.json.Value fails { Error } {
+    let doc = GqlNode {}
+    let operations: Vec<std.json.Value> = []
+    let fragments: Vec<std.json.Value> = []
+    while gql_peek(p) != "<EOF>" {
+        let node = GqlNode {}
+        gql_put(mut node, "Description", string(gql_description(mut p)))
+        if gql_take(mut p, "fragment") {
+            if gql_peek(p) == "on" { fail gql_error(p, "Unexpected") }
+            p.fragment_starts.insert(gql_peek(p), p.fields.len())
+            gql_put(mut node, "Name", string(gql_name(mut p)?))
+            gql_variables(mut p, mut node, "VariableDefinition")?
+            gql_expect(mut p, "on")?
+            gql_put(mut node, "TypeCondition", string(gql_name(mut p)?))
+            gql_directives(mut p, mut node, false)?
+            gql_put(mut node, "SelectionSet", gql_selection(mut p, 0)?)
+            fragments.push(gql_finish(node))
+        } else {
+            let operation = "query"
+            p.operation_starts.push(p.fields.len())
+            let name = ""
+            if gql_peek(p) != "{" {
+                operation = gql_peek(p)
+                if operation != "query" && operation != "mutation" && operation != "subscription" { fail gql_error(p, "Unexpected") }
+                p.pos += 1
+                if gql_is_name(p) { name = gql_name(mut p)? }
+                gql_variables(mut p, mut node, "VariableDefinitions")?
+                gql_directives(mut p, mut node, false)?
+            }
+            gql_put(mut node, "Name", string(name))
+            gql_put(mut node, "Operation", string(operation))
+            gql_put(mut node, "SelectionSet", gql_selection(mut p, 0)?)
+            operations.push(gql_finish(node))
+        }
+    }
+    gql_list(mut doc, "Operations", operations)
+    gql_list(mut doc, "Fragments", fragments)
+    gql_finish(doc)
+}

@@ -191,12 +191,70 @@ def main(binary, root):
             compare(binary, policy, f"data.metadata.{rule}", path)
             count += 1
 
+    # Compare both the decision and the complete syntax trees. Invalid requests
+    # must produce the same empty documents as OPA.
+    gateway = EXAMPLES / "graphql.rego"
+    empty = root / "empty.json"
+    empty.write_text("{}")
+    policy.write_text("""package inspect
+        import data.gateway.schema
+        parsed := graphql.parse_and_verify(input.query, schema)
+        valid := graphql.is_valid(graphql.parse_query(input.query), graphql.parse_schema(schema))
+    """)
+    for request in (
+        json.loads((EXAMPLES / "graphql.json").read_text())["query"],
+        'mutation Publish { publish(name: "lander") { version } }',
+        'query Read { __typename } mutation Write { publish(name: "n") { name } }',
+        'query Read($f: Filter!) { releases(filter: $f) { ...Fields } } fragment Fields on Release { name }',
+        'query Read($flag: Boolean!) { releases(filter: {stage: STABLE}) { version @include(if: $flag) } }',
+        '{ r: releases(filter: {stage: STABLE, owners: ["a", "b"]}) { name } }',
+        '{ releases(filter: {stage: MISSING}) { name } }',
+        '{ releases(filter: {stage: CANARY, owners: [null]}) { version } }',
+        '{ releases(filter: {}) { name } }',
+        '{ releases(filter: {stage: CANARY}) { unknown } }',
+        '{ releases(filter: {stage: CANARY}) }',
+        '{ releases { name } }',
+        'query Read($unused: String) { __typename }',
+        'query Read { ...Loop } fragment Loop on Query { ...Loop }',
+        '{ first: releases(filter: {stage: CANARY}) { name } first: releases(filter: {stage: STABLE}) { name } }',
+        '{ __typename @missing }',
+        '',
+        '{',
+    ):
+        path.write_text(json.dumps(dict(query=request)))
+        compare(binary, gateway, "data.gateway.allow", path)
+        for rule in ("parsed", "valid"):
+            compare(binary, policy, f"data.inspect.{rule}", path, empty, modules=[gateway])
+        count += 3
+
+    policy.write_text("""package schema
+        valid := graphql.schema_is_valid(input)
+        ast := graphql.parse_schema(input)
+    """)
+    for schema in (
+        'input A { b: B! } input B { a: A! }',
+        'input Tree { children: [Tree!]! }',
+        'type Query { a: Int @missing }',
+        'directive @audit on FIELD_DEFINITION type Query { a: Int @audit }',
+        'interface Named { name: String } type User implements Named { name: Int }',
+        'interface Named { name: String } type User implements Named { name: String! }',
+        'type Query { a: ID a: String }',
+        'schema { query: Root } type Root { id: ID! }',
+        'type Query { a: [Int }',
+    ):
+        path.write_text(json.dumps(schema))
+        for rule in ("ast", "valid"):
+            compare(binary, policy, f"data.schema.{rule}", path)
+            count += 1
 
     # Each of these is undefined in default mode. Strict mode must identify
     # the same failure at the same source line in both evaluators.
     errors = (("count(input)", 12), ("array.reverse(input)", {}),
               ("object.keys(input)", "bad"), ("1 / input", 0),
-              ("substring(input, -1, 1)", "é"), ("numbers.range(input, 5)", 1.2))
+              ("substring(input, -1, 1)", "é"), ("numbers.range(input, 5)", 1.2),
+              ("graphql.parse_query(input)", '{ f(x: "é") alias: { } }'),
+              ("graphql.parse_schema(input)", "type Child { x: [Int }"),
+              ('graphql.parse(input, "type Query { x(arg: Int!): String }")', '{ x }'))
     for expression, value in errors:
         path.write_text(json.dumps(value))
         policy.write_text(f"package strictdemo\nanswer := {expression}\n")

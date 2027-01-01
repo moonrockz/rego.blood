@@ -1,0 +1,3 @@
+{
+  "query": "query Preview { releases(filter: {stage: CANARY}) { name version } }"
+}

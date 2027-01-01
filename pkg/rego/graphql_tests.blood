@@ -1,0 +1,87 @@
+namespace rego
+
+test "GraphQL query trees retain aliases, value kinds and nested types" {
+    let policy = compile(r#"package gql
+        doc := graphql.parse_query(input)
+        op := doc.Operations[0]
+        field := op.SelectionSet[0]
+        variable := op.VariableDefinitions[0]
+        details := [op.Operation, field.Alias, field.Name, field.Arguments[0].Value.Kind,
+            variable.Type.Elem.NamedType, variable.Type.Elem.NonNull, variable.Type.NonNull,
+            field.Arguments[1].Value.Raw]
+    "#)?
+    let source = string(r#"query Read($ids:[ID!]!) { x: releases(ids:$ids, owner:"λ\n🚀") { name } }"#)
+    let result = query(policy, "data.gql.details", source)? ?? .Null
+    assert result.encode() == r#"["query","x","releases",0,"ID",true,true,"λ\n🚀"]"#
+    assert (query(policy, "data.gql.doc", string("# empty"))? ?? .Null).encode() == "{}"
+}
+
+test "GraphQL verifies fragments and variables in the scope of each operation" {
+    let policy = compile(r#"package gql
+        schema := "interface Node { id: ID! } type User implements Node { id: ID! } type Query { user: Node }"
+        valid := graphql.is_valid(input, schema)
+        via_ast := graphql.is_valid(graphql.parse_query(input), graphql.parse_schema(schema))
+        verified := graphql.parse_and_verify(input, schema)
+    "#)?
+    let good = string(r#"query Read($show: Boolean!) { user { ...Info } }
+        fragment Info on User { id @include(if: $show) }"#)
+    assert query(policy, "data.gql.valid", good)? is .Some(.Bool { value: true })
+    assert query(policy, "data.gql.via_ast", good)? is .Some(.Bool { value: false })
+    assert query(policy, "data.gql.via_ast", string("{ user { id } }"))? is .Some(.Bool { value: true })
+    for source in [
+        "query A { user { ...Info } } fragment Info on User { ...Info }",
+        "query A { user { ...Info } } fragment Info on User { id @include(if: $$show) }",
+        "query A($$show: Boolean!) { user { id } }",
+        "{ user { missing } }", "{ user }", "{ user { id { x } } }", "{"
+    ] {
+        let value = query(policy, "data.gql.verified", string(source))? ?? .Null
+        assert value.encode() == "[false,{},{}]"
+    }
+}
+
+test "GraphQL distinguishes syntax errors from invalid schemas and checks AST input" {
+    let policy = compile(r#"package gql
+        ast := graphql.parse_schema(input)
+        valid := graphql.schema_is_valid(input)
+        checked := graphql.schema_is_valid(ast)
+    "#)?
+    for source in ["type Query { id: Missing }", "type Query { id: Int id: ID }",
+        "input A { child: B! } input B { parent: A! }", "type Query { id: ID @unknown }"] {
+        assert query(policy, "data.gql.ast", string(source))?.is_some()
+        assert query(policy, "data.gql.valid", string(source))? is .Some(.Bool { value: false })
+        assert query(policy, "data.gql.checked", string(source))? is .Some(.Bool { value: false })
+    }
+    let recursive = string("input Tree { children: [Tree!]! }")
+    assert query(policy, "data.gql.checked", recursive)? is .Some(.Bool { value: true })
+    let bad = std.json.Value.parse(r#"{"Definitions":{}}"#)?
+    assert query(policy, "data.gql.valid", bad)? is .Some(.Bool { value: false })
+}
+
+test "GraphQL strict errors preserve both Rego and GraphQL locations" {
+    let policy = compile(r#"package gql
+        result := graphql.parse(input, "type Query { x(arg: Int!): Int }")
+        checked := graphql.parse_and_verify(input, "type Query { x(arg: Int!): Int }")
+    "#)?
+    let data = std.json.Value.parse("{}")?
+    let input = string("{\r\n  x\r\n}")
+    let strict = Options { strict_builtin_errors: true }
+    assert query(policy, "data.gql.result", input)?.is_none()
+    assert (try evaluate_with_options(policy, "data.gql.result", .Some(input.clone()), data, strict)) is .Err(.Evaluation {
+        code: "eval_builtin_error", line: 2,
+        message: "graphql.parse: Field \"x\" argument \"arg\" of type \"Int!\" is required, but it was not provided in GraphQL string at location 2:3", ..
+    })
+    let checked = evaluate_with_options(policy, "data.gql.checked", .Some(input), data, strict)? ?? .Null
+    assert checked.encode() == "[false,{},{}]"
+}
+
+test "GraphQL validation never converts resource exhaustion into false" {
+    let policy = compile(r#"package gql
+        checked := graphql.is_valid(input, "type Query { x: String }")
+        parsed := graphql.parse_query(input)
+    "#)?
+    let data = std.json.Value.parse("{}")?
+    assert (try evaluate(policy, "data.gql.checked", string("{ x }"), data, 15)) is .Err(.Limit)
+    let nested = "{ x }"
+    for _ in 0..30 { nested = "{ x $nested }" }
+    assert (try query(policy, "data.gql.parsed", string(nested))) is .Err(.Limit)
+}

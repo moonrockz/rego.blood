@@ -83,6 +83,16 @@ blood run eval.main -- examples/workload.rego data.workload.allow examples/workl
 # true
 ```
 
+The [GraphQL gateway](examples/graphql.rego) validates a request against a
+release schema and allows only read operations. Add a named mutation to
+[the request](examples/graphql.json) alongside the query to see the policy
+deny the whole document.
+
+```sh
+blood run eval.main -- examples/graphql.rego data.gateway.allow examples/graphql.json
+# true
+```
+
 The CLI accepts `POLICY.rego data.package.rule INPUT.json [DATA.json [MORE.rego ...]]`.
 A package path such as `data.access` returns its defined documents and omits functions.
 Supply a file containing `{}` for empty base data when passing extra modules.
@@ -177,6 +187,7 @@ unsupported calls still return undefined or a library-specific error.
 | Objects | `object.keys`, `object.union`, `object.union_n`, `object.filter`, `object.remove`, `object.subset` |
 | Networks | `net.cidr_is_valid`, `net.cidr_contains`, `net.cidr_intersects`, `net.cidr_contains_matches`, `net.cidr_merge` and `net.cidr_expand` for IPv4 and IPv6 |
 | JSON | `json.filter`, `json.remove`, `json.is_valid`, `json.marshal`, `json.marshal_with_options`, `json.unmarshal` |
+| GraphQL | `graphql.parse_query`, `graphql.parse_schema`, `graphql.parse`, `graphql.is_valid`, `graphql.schema_is_valid` and `graphql.parse_and_verify` |
 | Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
 | Time | `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns` and RFC 3339 layouts for `time.parse_ns` |
 | Regular expressions | `regex.match`, `regex.is_valid`, `regex.find_n`, `regex.find_all_string_submatch_n`, `regex.split`, `regex.replace`, `regex.template_match` |
@@ -211,6 +222,15 @@ integers. For example, `0.1 + 0.2 == 0.3` succeeds. A value supports up to
 undefined. A repeating quotient such as `1 / 3` or a division needing more
 than 128 extra decimal places raises `UnsupportedNumber`. The `%f` formatter
 uses binary64 rounding and supports up to 18 decimal places.
+
+GraphQL parsing returns OPA-style syntax trees. Pass query text when using
+fragment spreads or inline fragments. As in OPA 1.23, supplying an already
+parsed query object treats selections as fields. Validation covers type
+references, arguments, variables, fragments and directives. Introspection
+beyond `__typename`, some field-merging rules and some diagnostics remain
+incomplete. The evaluator charges one step per source byte plus validation
+work. Parsing permits 24 levels of nesting below a root selection, type or
+value. Exhausting a limit raises `Limit` even for the validity predicates.
 
 Regex patterns support Unicode literals, ranges, anchors, alternation,
 numbered captures, greedy and lazy repetitions, and the i, m and s flags.
@@ -254,8 +274,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,019 of 2,538 cases in OPA 1.23.0, including 1,827 decision cases and
-192 expected errors. Another 495 are rejected and 24 are outside the adapter.
+2,163 of 2,538 cases in OPA 1.23.0, including 1,945 decision cases and
+218 expected errors. Another 351 are rejected and 24 are outside the adapter.
 
 ## Website
 

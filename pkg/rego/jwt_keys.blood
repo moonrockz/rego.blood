@@ -87,9 +87,10 @@ priv fn jwt_verify(op: str, parts: Vec<str>, key: str, alg: str, header: std.jso
     }
 }
 
-priv fn jwt_sign(op: str, alg: str, key: std.json.Value, message: str) -> str fails { Error } {
-    let data = std.bytes.of_str(message)
+priv fn jwt_sign(op: str, alg: str, key: std.json.Value, message: str, mut remaining: u64) -> str needs { RsaSigner } fails { Error } {
     if key.get_view("alg").is_some() && string_field(key, "alg") != alg { fail bad_call(op, "JWK algorithm mismatch") }
+    if alg.starts_with("RS") { return rsa_sign(op, alg, key, message, mut remaining)? }
+    let data = std.bytes.of_str(message)
     if alg == "EdDSA" {
         let public = jwt_ed_key(op, key)?
         let seed = jwt_key_bytes(op, key, "d")?
@@ -115,7 +116,7 @@ priv fn jwt_serialize(value: std.json.Value, mut remaining: u64) -> str fails { 
     text
 }
 
-priv fn jwt_encode(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> std.json.Value fails { Error } {
+priv fn jwt_encode(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> std.json.Value needs { RsaSigner } fails { Error } {
     let raw = op == "io.jwt.encode_sign_raw"
     for i in 0..3 { require_type(op, args, i, if raw { "string" } else { "object" })? }
     let header = if raw { args[0].as_str() ?? fail .Format } else { jwt_serialize(args[0], mut remaining)? }
@@ -138,8 +139,8 @@ priv fn jwt_encode(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> st
     check_document(doc, 0)?
     let alg = (doc.get("alg") ?? .Null).as_str() ?? fail bad_call(op, missing)
     match alg {
-        "HS256" | "HS384" | "HS512" | "EdDSA" => (),
-        "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "ES512" | "PS256" | "PS384" | "PS512" => fail .UnsupportedJwt(alg.clone()),
+        "HS256" | "HS384" | "HS512" | "EdDSA" | "RS256" | "RS384" | "RS512" => (),
+        "ES256" | "ES384" | "ES512" | "PS256" | "PS384" | "PS512" => fail .UnsupportedJwt(alg.clone()),
         _ => fail bad_call(op, "unknown JWS algorithm: $alg"),
     }
     let typ = (doc.get("typ") ?? .Null).as_str() ?? "JWT"
@@ -149,11 +150,11 @@ priv fn jwt_encode(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> st
     let body = "$left.$right"
     if alg == "EdDSA" { jwt_ed_cost(mut remaining)? }
     charge_bytes(string_field(key, "k").len(), mut remaining)?
-    let signature = jwt_sign(op, alg, key, body)?
+    let signature = jwt_sign(op, alg, key, body, mut remaining)?
     string("$body.$signature")
 }
 
-priv fn jwt_op(op: str, args: Vec<std.json.Value>, now_ns: Option<i64>, mut remaining: u64) -> std.json.Value fails { Error } {
+priv fn jwt_op(op: str, args: Vec<std.json.Value>, now_ns: Option<i64>, mut remaining: u64) -> std.json.Value needs { RsaSigner } fails { Error } {
     if op == "io.jwt.encode_sign" || op == "io.jwt.encode_sign_raw" { return jwt_encode(op, args, mut remaining)? }
     require_type(op, args, 0, "string")?
     let token = args[0].as_str() ?? fail .Format

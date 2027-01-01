@@ -45,7 +45,7 @@ priv fn crypto_digest(op: str, args: Vec<std.json.Value>, mut remaining: u64) ->
     string(hex)
 }
 
-priv fn crypto_call(op: str, args: Vec<std.json.Value>, now_ns: Option<i64>, mut remaining: u64) -> std.json.Value fails { Error } {
+priv fn crypto_call(op: str, args: Vec<std.json.Value>, now_ns: Option<i64>, mut remaining: u64) -> std.json.Value needs { RsaSigner } fails { Error } {
     if op == "crypto.parse_private_keys" || op == "crypto.x509.parse_rsa_private_key" || op == "crypto.x509.parse_keypair" {
         return private_key_call(op, args, mut remaining)?
     }

@@ -3,5 +3,8 @@ Package {
     version: "0.1.0"
     entry: "eval.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Random]
-    deps: [Dep { name: "rego", source: .Path { path: "../../pkg/rego" } }]
+    deps: [
+        Dep { name: "rego_openssl", source: .Path { path: "../../pkg/rego_openssl" }, allow_ffi: true },
+        Dep { name: "rego", source: .Path { path: "../../pkg/rego" } }
+    ]
 }

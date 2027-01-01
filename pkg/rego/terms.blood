@@ -113,6 +113,11 @@ priv fn ground_lookup(term: Ground, key: std.json.Value, set_key: bool, mut rema
 /// Evaluate with a ground Rego input, including sets and trailing commas.
 /// Input terms share the evaluation budget and never run policy code.
 pub fn evaluate_with_input_term(policy: Policy, query: str, input_term: str, data: std.json.Value, options: Options) -> Option<std.json.Value> fails { Error } {
+    provide { RsaSigner.Disabled } { evaluate_term_with_signer(policy, query, input_term, data, options)? }
+}
+
+/// Evaluate with a host implementation of RSA JWT signing.
+pub fn evaluate_term_with_signer(policy: Policy, query: str, input_term: str, data: std.json.Value, options: Options) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
     if input_term.len() > 65536 { fail .Limit }
     let parser = Parser { tokens: lex(input_term)?, package_path: ["#input"] }
     let expr = expression(mut parser, 0)?

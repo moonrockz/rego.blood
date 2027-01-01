@@ -1,0 +1,27 @@
+namespace rego
+
+/// Host-provided RSASSA-PKCS1-v1_5 signing. The message is the exact ASCII
+/// JWS signing input. Return the signature bytes, or None for an invalid key.
+/// Implementations must never include key material in errors.
+pub service RsaSigner {
+    fn sign(alg: str, jwk: std.json.Value, message: str) -> Option<Vec<u8>> fails { Error };
+}
+
+// Keep the existing entry points capability-free, including in Wasm.
+pub layer RsaSigner.Disabled: RsaSigner {
+    fn sign(alg: str, jwk: std.json.Value, message: str) -> Option<Vec<u8>> fails { Error } {
+        fail .UnsupportedJwt(alg.clone())
+    }
+}
+
+priv fn rsa_sign(op: str, alg: str, key: std.json.Value, message: str, mut remaining: u64) -> str needs { RsaSigner } fails { Error } {
+    // Bound expensive private-key validation and signing before calling the host.
+    let size = string_field(key, "n").len()
+    if size > 683 { fail .UnsupportedJwt("RSA key size") }
+    let cost = if size <= 342 { 16384u64 } else if size <= 512 { 36864u64 } else { 65536u64 }
+    if cost > remaining { fail .Limit }
+    remaining -= cost
+    let bytes = RsaSigner.sign(alg, key, message)? ?? fail bad_call(op, "invalid RSA signing key")
+    if bytes.len() < 256 || bytes.len() > 512 { fail .UnsupportedJwt("RSA signature size") }
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}

@@ -3,7 +3,7 @@ namespace rego
 // Only diagnose calls that actually ran, with all arguments defined. Missing
 // references, logical short circuits and missing user-function results never
 // reach this boundary. Internal operations can also legitimately be undefined.
-priv fn apply_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation) -> Option<std.json.Value> fails { Error } {
+priv fn apply_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
     dispatch_builtin(op, args, mut state) catch {
         Error.Evaluation { code, message, module_index, line } => {
             if !state.options.strict_builtin_errors { return .None }
@@ -13,7 +13,7 @@ priv fn apply_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation)
     }
 }
 
-priv fn dispatch_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation) -> Option<std.json.Value> fails { Error } {
+priv fn dispatch_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
     if op == "test.sleep" {
         require_type(op, args, 0, "string")?
         let completed = state.options.completed_test_sleeps ?? fail .UnmockedBuiltin(op.clone())

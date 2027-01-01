@@ -1,0 +1,54 @@
+namespace rego_openssl
+
+pub extern service Crypto {
+    fn sign(hash: u32, n: [u8], e: [u8], d: [u8], p: [u8], q: [u8],
+            dp: [u8], dq: [u8], qi: [u8], message: [u8], mut output: [u8]) -> i32 = "rego_openssl_sign"
+}
+
+// RFC 7518 Base64urlUInt values are unsigned, minimal and unpadded.
+priv fn component(key: std.json.Value, field: str) -> Option<Vec<u8>> {
+    let text = (key.get(field) ?? .Null).as_str()?
+    if text.is_empty() || text.len() > 683 { return .None }
+    let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(text).view_of(), .UrlNoPad, .Strict) ?? return .None
+    if bytes.is_empty() || bytes[0] == 0 || std.enc.base64_str(bytes.view_of(), .UrlNoPad) != text { return .None }
+    .Some(bytes)
+}
+
+pub layer Live: rego.RsaSigner needs { Crypto } {
+    fn sign(alg: str, jwk: std.json.Value, message: str) -> Option<Vec<u8>> fails { rego.Error } {
+        let hash = match alg {
+            "RS256" => 256u32, "RS384" => 384u32, "RS512" => 512u32,
+            _ => fail rego.Error.UnsupportedJwt(alg.clone()),
+        }
+        if (jwk.get("kty") ?? .Null).as_str() != .Some("RSA") || jwk.get_view("oth").is_some() { return .None }
+        if jwk.get_view("use").is_some() && (jwk.get("use") ?? .Null).as_str() != .Some("sig") { return .None }
+        if jwk.get_view("key_ops").is_some() {
+            let ops = jwk.get("key_ops") ?? return .None
+            if !ops.is_array() { return .None }
+            let can_sign = for i in 0..ops.len() {
+                if (ops.at(i) ?? .Null).as_str() == .Some("sign") { break true }
+            } else { false }
+            if !can_sign { return .None }
+        }
+        let n = component(jwk, "n")?
+        let e = component(jwk, "e")?
+        let d = component(jwk, "d")?
+        defer d.zeroize()
+        let p = component(jwk, "p")?
+        defer p.zeroize()
+        let q = component(jwk, "q")?
+        defer q.zeroize()
+        let dp = component(jwk, "dp")?
+        defer dp.zeroize()
+        let dq = component(jwk, "dq")?
+        defer dq.zeroize()
+        let qi = component(jwk, "qi")?
+        defer qi.zeroize()
+        let output = [0u8; 512]
+        let size = Crypto.sign(hash, n.view_of(), e.view_of(), d.view_of(), p.view_of(), q.view_of(),
+            dp.view_of(), dq.view_of(), qi.view_of(), std.bytes.of_str(message).view_of(), mut output)
+        if size == 0 { return .None }
+        if size < 0 || size.to_u64() != n.len() { fail rego.Error.UnsupportedJwt("RSA signing failed") }
+        .Some(std.slice.to_vec(output[..n.len()]))
+    }
+}

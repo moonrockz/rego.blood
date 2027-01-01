@@ -31,7 +31,10 @@ See the [OPA conformance report](conformance/) for measured coverage and remaini
 
 ## Try the examples
 
-Use Blood 0.0.28 and a native build toolchain. With mise, prefix each command
+The example CLI requires Blood 0.0.28, a native build toolchain and the
+OpenSSL 3 or 4 development headers and libcrypto. On Ubuntu install
+`libssl-dev`. The standalone `rego` package needs no OpenSSL installation.
+With mise, prefix each command
 with `mise x github:anomalyco/blood@0.0.28 --` if Blood is absent from your PATH.
 Run from the repository root.
 
@@ -482,8 +485,36 @@ A PEM X.509 certificate can supply an RSA or ECDSA public key for JWT
 verification. Callers must establish trust separately. The JWT built-ins
 do not validate chains, dates, extensions or certificate signatures.
 
-Signing uses octet or Ed25519 JWKs. RSA and ECDSA signing and encrypted
-tokens remain unsupported. MD5 and SHA-1 are included for legacy compatibility only.
+The core library and playground sign with octet or Ed25519 JWKs. The
+native CLI also supports RS256, RS384 and RS512 through the optional
+[OpenSSL package](pkg/rego_openssl). ECDSA signing, PSS signing and
+encrypted tokens remain unsupported. MD5 and SHA-1 are for legacy compatibility only.
+
+**RSA signing is opt-in for embedded callers.** Use disposable keys only.
+The supplied policy can read its input and key. Never expose real secrets
+to untrusted policies. The adapter clears temporary private components,
+but the original JSON and policy data can remain in memory.
+
+For a native application, add both `pkg/rego` and `pkg/rego_openssl` from
+the same revision. Grant `--allow-ffi` only to the second package. In a
+Blood entry point or test, supply the signing layer for one evaluation.
+
+```blood
+let result = provide { rego_openssl.Crypto, rego_openssl.Live } {
+    rego.evaluate_with_signer(policy, path, .Some(input), data, rego.Options {})?
+}
+```
+
+Use `evaluate_term_with_signer` for literal Rego inputs. Both functions
+accept a host-provided `rego.RsaSigner`. Other evaluation entry points
+continue to return `UnsupportedJwt` for RSA signing. The OpenSSL layer
+requires a complete two-prime RSA private JWK with a 2,048–4,096 bit
+modulus and unpadded base64url integers `n`, `e`, `d`, `p`, `q`, `dp`, `dq` and
+`qi`. If present, `alg` must match the header, `use` must be `sig` and
+`key_ops` must permit signing. The evaluator charges 16,384, 36,864 or
+65,536 steps for a key of up to 2,048, 3,072 or 4,096 bits respectively.
+`io.jwt.encode_sign` serializes sorted JSON objects. The raw variant
+preserves the supplied header and payload bytes.
 
 `providers.aws.sign_req` takes an HTTP request object, an AWS configuration
 object and a Unix timestamp in nanoseconds. Supply `method` and `url` on
@@ -568,9 +599,9 @@ suite](conformance/compare.py) runs the same policies and documents through
 both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
-and fails on lost passes or unexpected decisions. The baseline matches
-2,536 of 2,538 cases in OPA 1.23.0, including 2,268 decision cases and
-268 expected errors. The evaluator rejects the other 2 cases. The runner skips none.
+and fails on lost passes or unexpected decisions. The native CLI matches
+all 2,538 pinned cases in OPA 1.23.0, including 2,270 decisions and
+268 expected errors. Two cases use the optional OpenSSL signer. The runner skips none.
 
 ## Website
 

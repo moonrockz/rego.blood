@@ -52,6 +52,65 @@ def disposable_pair(root, algorithm):
     return cert + "\n", path.read_text()
 
 
+def rsa_signing_cases(binary, policy, path, pem):
+    # Derive a disposable JWK independently of Blood. Never put private
+    # material in process arguments, assertion messages or test reports.
+    path.write_text(json.dumps(pem))
+    jwk = json.loads(run("opa", "eval", "-f", "raw", "-i", path,
+                         "crypto.x509.parse_rsa_private_key(input)"))
+    public = path.parent / "signing.pub"
+    subprocess.run(["openssl", "pkey", "-pubout", "-out", public],
+                   input=pem, text=True, check=True, stderr=subprocess.PIPE)
+    policy.write_text("""package signing
+        token := io.jwt.encode_sign(input.header, input.claims, input.key)
+        raw := io.jwt.encode_sign_raw(input.raw_header, input.raw_claims, input.raw_key)
+    """)
+    count = 0
+    for alg in ("RS256", "RS384", "RS512"):
+        header = {"typ": "JWT", "alg": alg}
+        claims = {"sub": "lunar", "aud": ["launch", "crew"], "exp": 2000000000}
+        for key in (jwk, {"keys": [jwk]}):
+            raw_header = json.dumps(header, indent=1)
+            raw_claims = json.dumps(claims, indent=2).replace("\n", "\r\n")
+            path.write_text(json.dumps(dict(header=header, claims=claims, key=key,
+                                            raw_header=raw_header, raw_claims=raw_claims,
+                                            raw_key=json.dumps(key))))
+            for name in ("token", "raw"):
+                query = "data.signing." + name
+                compare(binary, policy, query, path, redact=f"{alg} {name}")
+                token = json.loads(run(binary, policy, query, path))
+                message, tag = token.rsplit(".", 1)
+                if name == "raw":
+                    for part, expected in zip(message.split("."), (raw_header, raw_claims), strict=True):
+                        assert base64.urlsafe_b64decode(part + "==") == expected.encode()
+                signature = path.parent / "signature.bin"
+                signature.write_bytes(base64.urlsafe_b64decode(tag + "=="))
+                subprocess.run(["openssl", "dgst", "-sha" + alg[2:], "-verify", public,
+                                "-signature", signature], input=message.encode(), capture_output=True,
+                               check=True)
+                count += 1
+
+    # These checks exercise our adapter's rejection and redaction contract.
+    # No partial or inconsistent CRT key may produce a token.
+    for invalid in [dict(jwk, kty="oct"), dict(jwk, alg="RS384"), dict(jwk, oth=[]),
+                    dict(jwk, use="enc"), dict(jwk, key_ops=["verify"]),
+                    dict(jwk, d="not+base64"), dict(jwk, e="AA"), dict(jwk, n="A" * 680),
+                    {k: v for k, v in jwk.items() if k != "p"},
+                    *[dict(jwk, **{field: "AQ"}) for field in ("d", "p", "q", "dp", "dq", "qi")]]:
+        path.write_text(json.dumps(dict(header={"alg": "RS256"}, claims={}, key=invalid)))
+        query = "data.signing.token"
+        if run(binary, policy, query, path) != "undefined":
+            raise AssertionError("invalid RSA signing key accepted")
+        failure = subprocess.run([binary, "--strict-builtin-errors", policy, query, path],
+                                 capture_output=True, text=True, timeout=5)
+        if (failure.returncode != 1 or failure.stdout or
+                failure.stderr.strip() not in {
+                    f"{policy}:2: eval_builtin_error: io.jwt.encode_sign: invalid RSA signing key",
+                    f"{policy}:2: eval_builtin_error: io.jwt.encode_sign: JWK algorithm mismatch"}):
+            raise AssertionError("unexpected RSA signing diagnostic (redacted)")
+    return count
+
+
 def key_cases(binary, policy, path):
     policy.write_text("""package keyparse
         keys := crypto.parse_private_keys(input)
@@ -98,7 +157,7 @@ def key_cases(binary, policy, path):
         path.write_text(json.dumps(dict(cert=chain, key=private)))
         compare(binary, policy, "data.keyparse.pair", path, redact=f"key pair {i}")
         count += 1
-    return count
+    return count + rsa_signing_cases(binary, policy, path, key)
 
 
 def host_cases(binary, policy, path):

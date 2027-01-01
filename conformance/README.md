@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 1,428 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 1,440 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -39,6 +39,10 @@ neither OPA nor Python.
   JWK and JWKS inputs, key selection, invalid keys, signature length and
   range, changed payloads, expiration and PSS salt length. Each comparison
   checks both signature schemes and the complete `decode_verify` result.
+  Another 12 comparisons sign with a freshly generated RSA key. They
+  compare entire RS256, RS384 and RS512 tokens for structured and raw
+  inputs, including JWK sets, and verify each signature with OpenSSL.
+  Separate negative tests check key rejection and diagnostic redaction.
   The [ECDSA fixtures](ecdsa.json) contain public keys, certificates and
   test tokens generated with disposable OpenSSL keys. The 150 comparisons
   cover ES256, ES384 and ES512, including key selection, off-curve points,
@@ -83,11 +87,15 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,536 | 2,268 decisions and 268 expected errors matched. |
+| Pass | 2,538 | 2,270 decisions and 268 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 2 | Both decision cases require RSA JWT signing. |
+| Rejected | 0 | All pinned operations completed. |
 | Outside the adapter | 0 | CI fails if any case is skipped. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
+
+These results use the native CLI. The two RS256 signing cases exercise
+the optional OpenSSL layer. The core library requires an explicit signing
+service for those operations. RSA signing is unavailable in the playground.
 
 These numbers measure specific test cases. They do not imply full Rego
 support. The adapter runs all 2,538 cases. Each module is written to its own
@@ -163,7 +171,7 @@ with this operation.
 
 ## Run locally
 
-Use Blood 0.0.28, OPA 1.23.0, Python 3 with venv, OpenSSL 3 and Git. From the repository root run
+Use Blood 0.0.28, OPA 1.23.0, Python 3.10+ with venv, OpenSSL 3 or 4 with development headers, and Git. From the repository root run
 
 ```sh
 work=$(mktemp -d)
@@ -182,8 +190,8 @@ python3 -m venv "$work/venv"
 
 ## Extend coverage
 
-Pick a rejection from the report, implement the feature and add a focused
-Blood test. Rebuild the CLI and rerun both suites. A new pass prompts review.
+For behavior outside the pinned suite, add a comparison against OPA and a
+focused Blood test. Rebuild the CLI and rerun both suites. A new pass prompts review.
 After checking the report, repeat the last command with `--record` and commit
 the additional IDs with the implementation. Update the coverage counts here
 and in the site reference.

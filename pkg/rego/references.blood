@@ -129,7 +129,7 @@ priv fn select_leaf(mut state: Evaluation, move item: std.json.Value, as_set: bo
     }
 }
 
-priv fn read_path(policy: Policy, mut state: Evaluation, locals: Bindings, root: str, indices: Vec<Expr>, op: str, args: Vec<Expr>, depth: u64) -> Option<std.json.Value> fails { Error } {
+priv fn read_path(policy: Policy, mut state: Evaluation, locals: Bindings, root: str, indices: Vec<Expr>, op: str, args: Vec<Expr>, depth: u64) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
     let path: Vec<std.json.Value> = []
     for index in indices { path.push(evaluate_expr(policy, mut state, locals, index, depth + 1)? ?? return .None) }
     let fallback: Option<std.json.Value> = .None

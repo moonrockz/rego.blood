@@ -1,0 +1,31 @@
+namespace rego
+
+// A service double checks the exact signing input before declining the key.
+// No private key or native library is needed by the core tests.
+priv layer RejectKey: RsaSigner {
+    fn sign(alg: str, jwk: std.json.Value, message: str) -> Option<Vec<u8>> fails { Error } {
+        if alg != "RS256" || string_field(jwk, "kid") != "ship" { fail .Format }
+        if message != "eyJhbGciOiJSUzI1NiJ9.eyJhIjoxLCJiIjoyfQ" { fail .Format }
+        .None
+    }
+}
+
+test "RSA signing is opt-in, budgeted and scoped to the current evaluation" {
+    let policy = compile(r#"package gate
+        signed := io.jwt.encode_sign({"alg":"RS256"}, {"b":2,"a":1}, {"keys":[input]})
+        mocked := x if { x := signed with io.jwt.encode_sign as "mock" }
+    "#)?
+    let path = "data.gate.signed"
+    let input = std.json.Value.parse(r#"{"kty":"RSA","kid":"ship"}"#)?
+    let data = std.json.object().finish()
+    let strict = Options { strict_builtin_errors: true }
+    provide { RejectKey } {
+        assert evaluate_with_signer(policy, path, .Some(input.clone()), data, Options {})?.is_none()
+        let result = try evaluate_term_with_signer(policy, path, input.encode(), data, strict)
+        assert result is .Err(.Evaluation { code: "eval_builtin_error", line: 2, .. })
+        let small = Options { budget: 1000 }
+        assert (try evaluate_with_signer(policy, path, .Some(input.clone()), data, small)) is .Err(.Limit)
+    }
+    assert (try query(policy, path, input)) is .Err(.UnsupportedJwt("RS256"))
+    assert (query(policy, "data.gate.mocked", input)? ?? .Null).as_str() == .Some("mock")
+}

@@ -11,7 +11,7 @@ priv fn query_seed() -> Option<[u8; 16]> needs { std.sys.Random } {
     .Some(seed)
 }
 
-priv fn run(args: Vec<str>, strict: bool, merge: bool, term: bool, test_sleep: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rego.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn run(args: Vec<str>, strict: bool, merge: bool, term: bool, test_sleep: bool) -> str needs { rego.RsaSigner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rego.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
     let policy = if args.len() > 4 || merge {
         let sources: Vec<str> = [read(args[0])?]
         if args.len() > 4 { for i in 4..args.len() { sources.push(read(args[i])?) } }
@@ -33,8 +33,8 @@ priv fn run(args: Vec<str>, strict: bool, merge: bool, term: bool, test_sleep: b
     loop {
         if test_sleep { options.completed_test_sleeps = .Some(completed) }
         let result = try {
-            if term { rego.evaluate_with_input_term(policy, args[1], ground, data, options)? }
-            else { rego.evaluate_with_options(policy, args[1], input, data, options)? }
+            if term { rego.evaluate_term_with_signer(policy, args[1], ground, data, options)? }
+            else { rego.evaluate_with_signer(policy, args[1], input, data, options)? }
         }
         match result {
             .Ok(.Some(value)) => return "${value.encode()}\n",
@@ -68,7 +68,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         std.sys.Stdio.eprintln("Usage: eval [--strict-builtin-errors] [--merge-base-data] [--input-term] [--test-sleep] POLICY.rego data.package.rule (INPUT_FILE|--no-input) [DATA.json [MORE.rego ...]]")
         return 2
     }
-    let output = run(args, strict, merge, term, test_sleep) catch {
+    let output = provide { rego_openssl.Crypto, rego_openssl.Live } {
+        run(args, strict, merge, term, test_sleep)?
+    } catch {
         rego.Error.Evaluation { code, message, module_index, line } => {
             let index = if module_index == 0 { 0u64 } else { module_index + 3 }
             if line > 0 && index < args.len() {

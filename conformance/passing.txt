@@ -955,6 +955,7 @@ jwtdecodeverify/test-jwtdecodeverify-invalid-nbf-type.yaml#1
 jwtdecodeverify/test-jwtdecodeverify-missing-iss-while-required.yaml#1
 jwtencodesign/test-jwtencodesign-0492.yaml#1
 jwtencodesign/test-jwtencodesign-0493.yaml#1
+jwtencodesign/test-jwtencodesign-0494.yaml#1
 jwtencodesign/test-jwtencodesign-eddsa.yaml#1
 jwtencodesign/test-jwtencodesign-integer-timestamps.yaml#1
 jwtencodesign/test-jwtencodesign-set-data.yaml#1
@@ -970,6 +971,7 @@ jwtencodesignraw/test-jwtencodesignraw-0384.yaml#1
 jwtencodesignraw/test-jwtencodesignraw-0385.yaml#1
 jwtencodesignraw/test-jwtencodesignraw-0386.yaml#1
 jwtencodesignraw/test-jwtencodesignraw-0387.yaml#1
+jwtencodesignraw/test-jwtencodesignraw-0388.yaml#1
 jwtencodesignraw/test-jwtencodesignraw-eddsa.yaml#1
 jwtverifyeddsa/test-jwtverifyeddsa.yaml#1
 jwtverifyhs256/test-jwtverifyhs256-0440.yaml#1

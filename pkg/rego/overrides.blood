@@ -99,7 +99,7 @@ priv fn put_path(root: std.json.Value, parts: Vec<str>, i: u64, value: std.json.
     .Object { keys: fields.items, values: values.items }
 }
 
-priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args: Vec<Expr>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
+priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args: Vec<Expr>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
     // Memoized documents depend on input and data. Use a fresh cache while
     // retaining outer overrides, then charge the parent for all nested work.
     let nested = Evaluation {
@@ -153,7 +153,7 @@ priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args
 
 // Replacement functions see the original functions, including other
 // mocked built-ins. Preserve document overrides and isolate their caches.
-priv fn mocked(policy: Policy, mut state: Evaluation, op: str, args: Vec<std.json.Value>, types: Map<u64, Ground>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
+priv fn mocked(policy: Policy, mut state: Evaluation, op: str, args: Vec<std.json.Value>, types: Map<u64, Ground>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
     let mock = state.mocks.get(op) ?? fail .Format
     if mock is .Constant(value) { return .Some(value.clone()) }
     let .Function(other) = mock else { fail .Format }

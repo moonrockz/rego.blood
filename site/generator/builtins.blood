@@ -35,6 +35,9 @@ priv fn builtins(mut v: web.View<()>) {
                 if group.id == "jwt" || group.id == "ecdsa" || group.id == "rsa" || group.id == "crypto" || group.id == "chains" || group.id == "aws" {
                     v.p { v => v.text("Experimental. Blood’s cryptography is unaudited. Use test data only. Keep real keys and tokens out of the playground and do not use these functions for production authentication.") }
                 }
+                if group.id == "jwt" {
+                    v.p { v => v.text("For RSA signing, the OpenSSL layer requires a complete two-prime private JWK with a 2,048–4,096 bit modulus. Supply n, e, d, p, q, dp, dq and qi as unpadded base64url integers. Use a signing key whose algorithm matches the header. The playground supports HMAC and Ed25519 signing only.") }
+                }
                 if group.id == "chains" {
                     v.p { v => v.text("Use a trusted root first, then any intermediates, then the leaf. Keep the root under your control. The verifier uses no system roots and makes no revocation checks. Supply PEM, base64 PEM or base64 DER.") }
                     v.p { v => v.text("The default purpose is server authentication. For client authentication use KeyUsages with KeyUsageClientAuth. DNSName checks a DNS or IP subject alternative name. CurrentTime takes Unix nanoseconds and overrides Options.now_ns. The CLI supplies the clock. Provide CurrentTime in the playground.") }
@@ -57,7 +60,7 @@ priv fn builtins(mut v: web.View<()>) {
                 }
                 if group.id == "rsa" {
                     v.p { v => v.text("Supply cert as text containing a PEM public key, a PEM X.509 certificate, a JWK or a JWK set. The evaluator only extracts the RSA key from a certificate. It does not validate the certificate or its chain. Supported moduli span 1,024 to 4,096 bits. Key size and the number of attempted keys affect the evaluation budget.") }
-                    v.p { v => v.text("These six functions verify signatures only. Use io.jwt.decode_verify to check claims and pin the algorithm. For PSS, the signature checks detect the salt length automatically. The combined check requires a salt the same size as the digest. RSA signing is unsupported.") }
+                    v.p { v => v.text("These six functions verify signatures only. Use io.jwt.decode_verify to check claims and pin the algorithm. For PSS, the signature checks detect the salt length automatically. The combined check requires a salt the same size as the digest. The native CLI also supports RS256, RS384 and RS512 signing.") }
                 }
                 v.el("dl", class: "definitions builtin-list") { v =>
                     for (call, meaning) in group.entries {
@@ -334,7 +337,7 @@ result := [graphql.is_valid("{ release(id: 7) }", schema),
                 ("io.jwt.verify_hs384(token, secret)", "Check the HMAC-SHA-384 signature only."),
                 ("io.jwt.verify_hs512(token, secret)", "Check the HMAC-SHA-512 signature only."),
                 ("io.jwt.verify_eddsa(token, cert)", "Check the Ed25519 signature with a PEM public key, JWK or JWK set supplied as text. Ed25519 certificates remain unsupported."),
-                ("io.jwt.encode_sign(header, payload, key)", "Serialize objects with sorted keys and sign with an octet or Ed25519 private JWK. Supported algorithms are HS256, HS384, HS512 and EdDSA."),
+                ("io.jwt.encode_sign(header, payload, key)", "Serialize objects with sorted keys and sign with an octet or Ed25519 private JWK. Supported algorithms are HS256, HS384, HS512 and EdDSA. The native CLI and applications with a signer service also accept RSA private JWKs for RS256, RS384 and RS512."),
                 ("io.jwt.encode_sign_raw(header, payload, key)", "Sign the supplied header and payload strings exactly as written, including whitespace. Supply the JWK as JSON text.")
             ]
             example: r#"# Disposable test data only

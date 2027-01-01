@@ -29,13 +29,14 @@ priv fn definitions(mut v: web.View<()>, rows: Vec<(str, str)>) {
     }
 }
 
-priv fn signature(mut v: web.View<()>, name: str, params: str, result: str) {
+priv fn signature(mut v: web.View<()>, name: str, params: str, result: str, signer: bool = false) {
     v.h3(id: name, class: "function") { v =>
         v.link("#$name") { v => v.text("rego.$name") }
     }
     v.pre(class: "signature") { v =>
         v.code(class: "language-blood") { v =>
-            highlight(mut v, "pub fn $name($params) -> $result fails { Error }", "blood")
+            let effects = if signer { " needs { RsaSigner }" } else { "" }
+            highlight(mut v, "pub fn $name($params) -> $result$effects fails { Error }", "blood")
         }
     }
 }
@@ -45,7 +46,8 @@ priv fn reference(mut v: web.View<()>) {
         contents(mut v, "API reference", [
             ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"),
             ("query", "query"), ("evaluate", "evaluate"), ("evaluate_optional", "evaluate_optional"),
-            ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
+            ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("evaluate_with_signer", "evaluate_with_signer"),
+            ("evaluate_term_with_signer", "evaluate_term_with_signer"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
             ("collections", "Collections"), ("overrides", "Overrides"), ("limits", "Limits and coverage"),
             ("cli", "Example CLI")
         ], "Rego built-ins →", "$ROOT/reference/builtins/")
@@ -227,6 +229,17 @@ test "distinguish bad operands from a missing field" {
     )?.is_none()
 }"##)
             v.p { v => v.text("Strict checks run only when the operands are defined and the call is reached. A missing field remains undefined. Diagnostic coverage is partial. Some unsupported operations still return undefined or a library-specific error.") }
+            signature(mut v, "evaluate_with_signer", "policy: Policy, query: str,\n    input: Option<std.json.Value>, data: std.json.Value, options: Options", "Option<std.json.Value>", true)
+            v.p { v => v.text("Use this entry point to supply a rego.RsaSigner for RS256, RS384 or RS512 JWTs. The native CLI supplies rego_openssl.Live. The standard evaluation functions use RsaSigner.Disabled. RSA signing is unavailable in the playground.") }
+            v.p { v => v.text("The service receives the algorithm, the selected private JWK and the exact ASCII signing input. Return the signature bytes or .None for a rejected key. Keep keys out of diagnostics. Use disposable keys only.") }
+            v.p { v => v.text("After the quickstart, install the optional package at the same revision. Native builds require the OpenSSL 3 or 4 headers and libcrypto. Grant FFI access only to the adapter.") }
+            snippet(mut v, "Shell", "blood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev $LIB_REV --path pkg/rego_openssl --allow-ffi")
+            v.p { v => v.text("Wire the service inside your application’s main function or a native test.") }
+            snippet(mut v, "Blood", r#"let result = provide { rego_openssl.Crypto, rego_openssl.Live } {
+    rego.evaluate_with_signer(policy, path, .Some(input), data, rego.Options {})?
+}"#)
+            signature(mut v, "evaluate_term_with_signer", "policy: Policy, query: str,\n    input_term: str, data: std.json.Value, options: Options", "Option<std.json.Value>", true)
+            v.p { v => v.text("Use the same signing service with a literal Rego input. The parsing limits and budget match evaluate_with_input_term.") }
             v.h2(id: "results") { v => v.text("Decision values") }
             definitions(mut v, [
                 (".Some(.Bool { value: true })", "The rule explicitly returned true. Require this result to authorize a request."),
@@ -239,7 +252,7 @@ test "distinguish bad operands from a missing field" {
             errors(mut v)
             language(mut v)
             v.h2(id: "cli") { v => v.text("Example CLI") }
-            v.p { v => v.text("Run from a checkout of rego.blood. Pass the first module, a query path and an input file, followed by optional base data and additional modules. For linked modules without external data, supply a file containing {}.") }
+            v.p { v => v.text("Run from a checkout of rego.blood with OpenSSL 3 or 4 development headers and libcrypto installed. Pass the first module, a query path and an input file, followed by optional base data and additional modules. For linked modules without external data, supply a file containing {}.") }
             snippet(mut v, "Shell", r#"blood run eval.main -- examples/gate.rego data.host.gate.allow \
   examples/request.json examples/permissions.json"#)
             v.p { v => v.text("This prints true. Place --strict-builtin-errors before the policy path for strict diagnostics. The CLI uses fresh randomness and a single timestamp per query. Pass --test-sleep only for tests. It permits up to 16 waits and 100 ms total requested delay. The CLI requests detailed conflicts by default. Pass --merge-base-data to share package roots with trusted base data. Pass --input-term to read a Rego literal from the input file. Use --no-input in place of the request file to omit input. Exit 0 covers any successful evaluation, including false and the unquoted word undefined. Exit 1 reports an error on stderr. Exit 2 indicates incorrect usage.") }
@@ -265,7 +278,7 @@ priv fn errors(mut v: web.View<()>) {
         ("UnsupportedRegex", "Simplify the pattern to the supported regex syntax. Many malformed patterns instead produce undefined."),
         ("UnsupportedTemplate(str)", "Use field paths, range, if, with, else or len. Pipelines and named templates are unavailable."),
         ("UnsupportedX509(str)", "Check the key type, signature parameters or extension OID. Private-key parsing supports unencrypted two-prime RSA and Ed25519. Parsing does not establish certificate trust."),
-        ("UnsupportedJwt(str)", "Check the token algorithm and key format. Verification supports HMAC, Ed25519, RSA and ECDSA. Signing supports HMAC and Ed25519."),
+        ("UnsupportedJwt(str)", "Check the token algorithm and key format. Verification supports HMAC, Ed25519, RSA and ECDSA. Signing supports HMAC and Ed25519. RSA signing requires a signer service."),
         ("TestSleep(u64)", "A test runner opted into test.sleep. The value is the requested delay in nanoseconds. Enforce a host limit before waiting."),
         ("UnmockedBuiltin(str)", "Supply Options.random_seed for random draws and Options.now_ns for time checks. JWT time and X.509 CurrentTime can also be supplied in the policy. Use a scoped with replacement for http.send, time.now_ns or net.lookup_ip_addr."),
         ("UnsupportedTimeZone(str)", "Supply UTC or a name in IANA tzdata 2026f. The host-specific Local zone is unavailable."),

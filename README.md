@@ -193,10 +193,11 @@ node wasm/bundle.mjs -e workload/allow -e workload/missing -o policy.wasm exampl
 The bundler compiles Rego ahead of time. Load `policy.wasm` in an OPA Wasm
 SDK. The compiler generates Wasm functions for eligible entrypoints,
 including both workload decisions above. It emits loops for iteration
-and comprehensions and builds arrays, sets and objects. Other entrypoints
-use the compiled plan in the same module. Add `--explain` to see the choice for
-each entrypoint or `--plan-only` to disable code generation.
-Reuse the loaded policy for successive decisions. The default SDK
+and comprehensions and builds arrays, sets and objects. Generated functions
+also support independent clauses, scoped `with` overrides and host callbacks.
+Other entrypoints use the compiled plan in the same module. Add
+`--explain` to see the choice for each entrypoint or `--plan-only` to disable
+code generation. Reuse the loaded policy for successive decisions. The default SDK
 heap is 2 MiB. Pass `--heap-size 16` to keep the previous capacity. No OPA
 installation is needed to build or run it.
 See the [Wasm guide](wasm/) for SDK examples, host built-ins, memory limits

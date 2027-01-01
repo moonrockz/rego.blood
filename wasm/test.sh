@@ -16,7 +16,10 @@ build_pair plan plan-opa -e plan/summary -e plan/by_id/dev -e plan/level tests/p
 build_pair direct direct-opa -e shipping/allow -e shipping/class -e shipping/charge \
     -e shipping/same -e shipping/different -e shipping/less -e shipping/ratio \
     -e shipping/selected -e shipping/name -e shipping/size -e shipping/tags \
-    -e shipping/conflict tests/direct.rego
+    -e shipping/conflict -e shipping/range tests/direct.rego
+build_pair dispatch dispatch-opa -e dispatch/winner -e dispatch/selected -e dispatch/scoped \
+    -e dispatch/nested -e dispatch/virtual -e dispatch/typed -e dispatch/missing \
+    -e dispatch/redirect -e dispatch/constant -e dispatch/mock_count tests/dispatch.rego
 build_pair collections collections-opa -e collections/approved -e collections/safe \
     -e collections/covered -e collections/even -e collections/unique -e collections/lookup \
     -e collections/by_name -e collections/active -e collections/report -e collections/owners \
@@ -36,4 +39,4 @@ while read -r hash path; do
     echo "$hash  $file" | sha256sum --check --status
 done < tests/jars.sha256
 java -Xss8m -cp 'target/jars/*' tests/PolicyTest.java target/policy.wasm target/opa.wasm target/direct.wasm target/direct-opa.wasm \
-    target/collections.wasm target/collections-opa.wasm
+    target/collections.wasm target/collections-opa.wasm target/dispatch.wasm target/dispatch-opa.wasm

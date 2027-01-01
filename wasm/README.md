@@ -47,14 +47,16 @@ before bundling with a newer checkout.
 ### Direct Wasm generation
 
 Use `--explain` to print the compilation choice for each entrypoint. For
-example, bundle three decisions from the [shipping fixture](tests/direct.rego).
+example, bundle four decisions from the [shipping fixture](tests/direct.rego).
 
 ```sh
-node wasm/bundle.mjs --explain -e shipping/charge -e shipping/tags -e shipping/conflict \
+node wasm/bundle.mjs --explain -e shipping/charge -e shipping/tags \
+  -e shipping/conflict -e shipping/range \
   -o policy.wasm wasm/tests/direct.rego
 # shipping/charge wasm
 # shipping/tags wasm
-# shipping/conflict plan
+# shipping/conflict wasm
+# shipping/range plan
 ```
 
 The [code generator](codegen.blood) emits a private Wasm function for
@@ -78,14 +80,28 @@ of present labels, checks each container and sums CPU requests. Both
 also handles the [gate](../examples/gate.rego) and [review](../examples/reviews.rego)
 examples.
 
-The compiler bounds inlining and code size. Independent complete clauses,
-nested rule trees, overrides and host calls still use the plan. Typed Rego
-input or base data that requires collection metadata also uses the plan.
-Each generated loop charges for the work in its body. When a conservative
-charge exceeds the budget or a collection has conflicting results, the
-runtime retries the decision with the plan for precise metering and error
-reporting. Only side-effect-free decisions qualify for this retry. Entry
-IDs and SDK calls are the same either way.
+Independent clauses of complete rules and functions can produce the same
+value. Different defined values raise a conflict. Each `else` chain stops
+at its first defined head, including `false` and `null`. A `default` applies
+only when every chain is undefined.
+
+A `with` expression can replace input, a data path, a virtual document or
+a callable. Replacements read the outer scope. The wrapped expression gets
+its own document cache, and the original bindings are available again
+afterward. See the [dispatch fixture](tests/dispatch.rego) for nested
+overrides, constant mocks and function redirects.
+
+Generated calls to [host functions](#host-functions) use the standard OPA
+imports. The compiler meters the executed steps of host-backed decisions
+and caches document results, including undefined, within each scope.
+A missing operand skips later arguments. Once a callback runs, errors
+propagate directly so the runtime cannot replay its side effects.
+
+The compiler bounds inlining and code size. Nested rule trees and unsupported
+operations such as `numbers.range` use the plan. Typed Rego input or base
+data that requires collection metadata also uses the plan. For pure
+decisions, conservative loop charges can trigger a plan retry for precise
+metering. Entry IDs and SDK calls are the same either way.
 
 Use `--plan-only` to build a reference artifact for debugging. Both builds
 include the execution plan, so direct generation can increase file size.
@@ -180,12 +196,15 @@ fixture compares compiled metadata, functions, comprehensions, nested
 entrypoints and overrides against OPA in fresh instances. The suite also
 checks deterministic output and rejection of malformed plans. The shipping
 fixture exercises generated and plan-backed entrypoints together. Its npm
-tests compare eleven generated functions against OPA and a plan-only build
+tests compare twelve generated functions against OPA and a plan-only build
 and verify that small integer arithmetic executes without a runtime call.
 The [collection tests](tests/collections.test.mjs) disable fallback for
 successful decisions, exercise nested loops and computed keys, and compare
 the repository examples with native OPA. They also check budget boundaries,
-conflicting values and a scan longer than the value handle range.
+conflicting values and a scan longer than the value handle range. The
+[dispatch tests](tests/dispatch.test.mjs) compare independent clauses
+and scoped overrides with OPA and check callback arguments, order and
+counts against the plan at different step budgets.
 
 ## Measure startup and repeated evaluations
 

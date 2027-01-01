@@ -28,3 +28,4 @@ size := count(input.items)
 tags contains tag if some tag in input.items
 conflict := input.a
 conflict := input.b
+range := numbers.range(1, 3)

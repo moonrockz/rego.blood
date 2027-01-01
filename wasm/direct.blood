@@ -8,7 +8,11 @@ priv struct DirectFrame {
     scans: Vec<DirectScan> = []
     builders: Vec<DirectBuilder> = []
     state: Evaluation
-    retry: bool = false
+    fault: Option<Error> = .None
+    called: bool = false
+    exact: bool = false
+    cache: Map<u64, Decision> = Map.new()
+    scopes: Vec<Map<u64, Decision>> = []
 }
 
 priv struct DirectScan {
@@ -19,17 +23,22 @@ priv struct DirectScan {
 
 priv struct DirectBuilder {
     kind: u32
+    parameter: u32
     values: Vec<std.json.Value> = []
     terms: Map<u64, Ground> = Map.new()
     missing: bool = false
 }
 
 priv fn slot(mut frame: DirectFrame, move v: std.json.Value, move term: Option<Ground> = .None) -> u32 {
-    if v.as_bool() is .Some(b) { return if b { 2 } else { 1 } }
-    if immediate(v) is .Some(n) { return n.to_u32() }
+    // Host results are Ground terms even for scalar values. Exact
+    // metering must preserve that distinction until a name is read.
+    if !frame.exact || term.is_none() {
+        if v.as_bool() is .Some(b) { return if b { 2 } else { 1 } }
+        if immediate(v) is .Some(n) { return n.to_u32() }
+    }
     let id = frame.values.len()
-    if id >= INT_TAG { frame.retry = true; return 0 }
-    if term is .Some(t) && (v.is_array() || v.is_object()) { frame.terms.insert(id, t.clone()) }
+    if id >= INT_TAG { frame.fault = .Some(.Limit); return 0 }
+    if term is .Some(t) && (frame.exact || v.is_array() || v.is_object()) { frame.terms.insert(id, t.clone()) }
     frame.values.push(v)
     id.to_u32()
 }
@@ -136,26 +145,42 @@ priv fn scan_value(mut frame: DirectFrame, op: u32, a: u32, b: u32) -> u32 fails
 // complete rules must compare distinct solutions, including their types.
 priv fn push_direct(mut frame: DirectFrame, id: u32) fails { Error } {
     let row = frame.builders.pop() ?? fail .Format
-    if id == 0 { row.missing = true }
+    if id == 0 && row.kind == D_PATCH && row.values.is_empty() { row.values.push(.Null) }
+    else if id == 0 { row.missing = true }
     else {
         let v = slot_value(frame, id)
         let term = (try frame.terms.get(id.to_u64())).ok()
         let duplicate = false
-        if row.kind == D_SET || row.kind == D_OBJECT || row.kind == D_SINGLE {
+        if row.kind == D_SET || row.kind == D_OBJECT || row.kind == D_KEYED || row.kind == D_SINGLE {
             for i in 0..row.values.len() {
                 spend(mut frame.state.remaining)?
-                if compare(row.values[i], v) != .Equal { continue }
-                if term.is_some() || row.terms.contains(i) {
-                    let current = term ?? json_ground(v, mut frame.state.remaining, 0)?
-                    let prior = row.terms.get(i) ?? json_ground(row.values[i], mut frame.state.remaining, 0)?
-                    if ground_order(prior, current) != .Equal { continue }
+                if compare(row.values[i], v) == .Equal {
+                    duplicate = true
+                    if term.is_some() || row.terms.contains(i) {
+                        let current = term ?? json_ground(v, mut frame.state.remaining, 0)?
+                        let prior = row.terms.get(i) ?? json_ground(row.values[i], mut frame.state.remaining, 0)?
+                        duplicate = ground_order(prior, current) == .Equal
+                    }
+                    if duplicate { break }
                 }
-                duplicate = true
-                break
+                // A keyed rule fails at the conflicting row, before
+                // later rows can invoke any more host built-ins.
+                if row.kind == D_KEYED {
+                    let key = v.at(0) ?? fail .Format
+                    if compare(key, row.values[i].at(0) ?? fail .Format) != .Equal { continue }
+                    if term.is_some() || row.terms.contains(i) {
+                        let current = term ?? json_ground(v, mut frame.state.remaining, 0)?
+                        let prior = row.terms.get(i) ?? json_ground(row.values[i], mut frame.state.remaining, 0)?
+                        if ground_order(prior.children[0], current.children[0]) != .Equal { continue }
+                    }
+                    fail .Conflict(key.as_str() ?? key.encode())
+                }
             }
         }
         if !duplicate {
-            if row.kind == D_SINGLE && !row.values.is_empty() { fail .Format }
+            if row.kind == D_SINGLE && !row.values.is_empty() {
+                fail .Conflict(frame.values[row.parameter.to_u64()].as_str() ?? fail .Format)
+            }
             if term is .Some(t) { row.terms.insert(row.values.len(), t.clone()) }
             row.values.push(v)
         }
@@ -163,9 +188,27 @@ priv fn push_direct(mut frame: DirectFrame, id: u32) fails { Error } {
     frame.builders.push(row)
 }
 
-priv fn finish_direct(mut frame: DirectFrame) -> u32 fails { Error } {
+priv fn finish_direct(mut frame: DirectFrame) -> u32 needs { BuiltinHost } fails { Error } {
     let row = frame.builders.pop() ?? fail .Format
     if row.missing { return 0 }
+    if row.kind == D_HOST {
+        // From this point the request may have had an external effect.
+        // Even an undefined result or a later failure must never replay it.
+        frame.called = true
+        let term = BuiltinHost.call(row.parameter.to_u64(), row.values, row.terms)? ?? return 0
+        return slot(mut frame, term.value.clone(), .Some(term))
+    }
+    if row.kind == D_PATCH {
+        let parts: Vec<str> = []
+        for field in members(frame.values[row.parameter.to_u64()]) { parts.push(field.as_str() ?? fail .Format) }
+        let updated = put_path(row.values[0], parts, 1, row.values[1])?
+        let typed: Option<Ground> = .None
+        if !row.terms.is_empty() {
+            let original = row.terms.get(0) ?? Ground { value: .Null }
+            typed = .Some(update_ground(original, updated, parts, 1, mut frame.state.remaining, (try row.terms.get(1)).ok())?)
+        }
+        return slot(mut frame, move updated, move typed)
+    }
     if row.kind >= D_ARGS {
         return direct_apply(mut frame, DIRECT_OPS[(row.kind - D_ARGS).to_u64()], row.values, row.terms)?
     }
@@ -173,7 +216,7 @@ priv fn finish_direct(mut frame: DirectFrame) -> u32 fails { Error } {
         if row.values.is_empty() { return 0 }
         return slot(mut frame, row.values[0].clone(), (try row.terms.get(0)).ok())
     }
-    if row.kind == D_OBJECT || row.kind == D_LITERAL {
+    if row.kind == D_OBJECT || row.kind == D_KEYED || row.kind == D_LITERAL {
         let typed: Option<Ground> = .None
         let v = pair_result(row.values, row.terms, mut frame.state, mut typed)?
         return slot(mut frame, move v, move typed)
@@ -186,14 +229,59 @@ priv fn finish_direct(mut frame: DirectFrame) -> u32 fails { Error } {
     slot(mut frame, term.value.clone(), .Some(term))
 }
 
-priv fn direct_op(mut frame: DirectFrame, op: u32, a: u32, b: u32) -> u32 fails { Error } {
-    if frame.retry { return 0 }
+// Cache owned decisions, not handles. A scan can discard the slots that
+// held an earlier document, and an undefined result is also a cache hit.
+priv fn cached_slot(mut frame: DirectFrame, key: u64) -> u32 {
+    let item = frame.cache.get(key) ?? return std.u32.MAX
+    let .Some(v) = item.value else { return 0 }
+    slot(mut frame, v.clone(), item.typed.clone())
+}
+
+priv fn shadow_slot(mut frame: DirectFrame, id: u32, path: u32) -> u32 fails { Error } {
+    let v = slot_value(frame, id)
+    let typed = (try frame.terms.get(id.to_u64())).ok()
+    if path != 0 {
+        spend(mut frame.state.remaining)?
+        let relative = frame.values[path.to_u64()].as_str() ?? fail .Format
+        v = base_at(v, relative) ?? return 0
+        if typed is .Some(t) {
+            let item = t.clone()
+            for field in relative.split(".") {
+                item = ground_lookup(item, Ground { value: string(field) }, mut frame.state.remaining)? ?? fail .Format
+            }
+            typed = .Some(item)
+        }
+    }
+    if typed.is_none() { typed = .Some(json_ground(v, mut frame.state.remaining, 0)?) }
+    slot(mut frame, move v, move typed)
+}
+
+priv fn direct_op(mut frame: DirectFrame, op: u32, a: u32, b: u32) -> u32 needs { BuiltinHost } fails { Error } {
+    if frame.fault.is_some() { return 0 }
     if op < D_OPEN { return operand(mut frame, op, a, b)? }
     if op <= D_CLOSE { return scan_value(mut frame, op, a, b)? }
-    if op == D_BEGIN { frame.builders.push(DirectBuilder { kind: a }) }
+    if op == D_BEGIN { frame.builders.push(DirectBuilder { kind: a, parameter: b }) }
     else if op == D_PUSH { push_direct(mut frame, a)? }
     else if op == D_FINISH { return finish_direct(mut frame)? }
-    else if op == D_CHARGE {
+    else if op == D_CACHE { return cached_slot(mut frame, a.to_u64()) }
+    else if op == D_STORE {
+        let value: Option<std.json.Value> = if a == 0 { .None } else { .Some(slot_value(frame, a)) }
+        frame.cache.insert(b.to_u64(), Decision { value, typed: (try frame.terms.get(a.to_u64())).ok() })
+    } else if op == D_ENTER {
+        frame.scopes.push(move frame.cache)
+        frame.cache = Map.new()
+    } else if op == D_LEAVE { frame.cache = frame.scopes.pop() ?? fail .Format }
+    else if op == D_DOC || op == D_SHADOW { return shadow_slot(mut frame, a, b)? }
+    else if op == D_PLAIN {
+        if frame.terms.lookup(a.to_u64()) is .Some(t) && !t.value.is_array() && !t.value.is_object() {
+            let plain = t.value.clone()
+            return slot(mut frame, move plain)
+        }
+        return a
+    } else if op == D_TICK {
+        frame.exact = true
+        spend(mut frame.state.remaining)?
+    } else if op == D_CHARGE {
         if frame.state.remaining < a.to_u64() { fail .Limit }
         frame.state.remaining -= a.to_u64()
     } else { fail .Format }
@@ -202,17 +290,18 @@ priv fn direct_op(mut frame: DirectFrame, op: u32, a: u32, b: u32) -> u32 fails 
 
 // Private to the linked engine. The final module exposes only OPA's ABI.
 @export("direct_value")
-pub fn direct_value(handle: u64, op: u32, a: u32, b: u32) -> u32 {
+pub fn direct_value(handle: u64, op: u32, a: u32, b: u32) -> u32 needs { Abi } {
     let frame = std.hot.box_take<DirectFrame>(handle)
-    let id = match try direct_op(mut frame, op, a, b) {
+    let attempt = provide { WasmHost } { try direct_op(mut frame, op, a, b) }
+    let id = match attempt {
         .Ok(value) => value,
-        .Err(_) => { frame.retry = true; 0u32 },
+        .Err(error) => { frame.fault = .Some(error.clone()); 0u32 },
     }
     std.hot.box_put(handle, move frame)
     id
 }
 
-priv fn run_direct(pool: Vec<std.json.Value>, index: u32, state: Evaluation) -> Option<Decision> needs { Abi } {
+priv fn run_direct(pool: Vec<std.json.Value>, index: u32, state: Evaluation) -> Option<Decision> needs { Abi } fails { Error } {
     let scratch = Evaluation { input: .None, data: .Null, remaining: state.remaining, options: state.options }
     let frame = DirectFrame { values: pool.clone(), state: scratch }
     frame.values[3] = state.data.clone()
@@ -220,7 +309,14 @@ priv fn run_direct(pool: Vec<std.json.Value>, index: u32, state: Evaluation) -> 
     let handle = std.hot.box_new(move frame)
     let id = Abi.execute(handle, input, index)
     let done = std.hot.box_into_inner<DirectFrame>(handle)
-    if done.retry || id == std.u32.MAX { return .None }
+    if done.fault is .Some(error) {
+        if done.exact || done.called { fail error.clone() }
+        return .None
+    }
+    if id == std.u32.MAX {
+        if done.called { fail .Format }
+        return .None
+    }
     let value: Option<std.json.Value> = if id == 0 { .None } else { .Some(slot_value(done, id)) }
     .Some(Decision { value, typed: (try done.terms.get(id.to_u64())).ok() })
 }

@@ -9,8 +9,8 @@ import { helperIndex, link } from "../link.mjs";
 const bytes = name => readFileSync("target/" + name + ".wasm");
 const engine = bytes("engine");
 const modules = [readFileSync("tests/direct.rego", "utf8")];
-const direct = ["allow", "class", "charge", "same", "different", "less", "ratio", "selected", "name", "size", "tags"];
-const entrypoints = [...direct, "conflict"].map(key => "shipping/" + key);
+const direct = ["allow", "class", "charge", "same", "different", "less", "ratio", "selected", "name", "size", "tags", "conflict"];
+const entrypoints = [...direct, "range"].map(key => "shipping/" + key);
 const args = entrypoints.flatMap(key => ["-e", key]);
 const data = { roles: ["pilot", "dev"], limits: { west: 100, east: 1 } };
 
@@ -37,6 +37,7 @@ test("both the generated body and the plan can execute within one module", () =>
   const id = direct.indexOf("charge");
   code.set(id, Buffer.from([0, 0, 0x0b])); // no locals; unreachable; end
   const policy = sdk.loadPolicySync(link(engine, plan, 2 << 20, code));
+  assert.deepEqual(policy.evaluate({}, "shipping/range"), [{ result: [1, 2, 3] }]);
   assert.deepEqual(policy.evaluate({ a: 42 }, "shipping/conflict"), [{ result: 42 }]);
   assert.deepEqual(policy.evaluate({ items: ["x", "x"] }, "shipping/tags"), [{ result: ["x"] }]);
   assert.deepEqual(policy.evaluate({ units: 50 }, "shipping/class"), [{ result: "regular" }]);
@@ -97,12 +98,12 @@ test("small integer expressions run without calling the Blood numeric helper", (
 });
 
 
-test("a host override keeps its call in the plan while a sibling compiles", () => {
+test("a host override compiles alongside a pure sibling", () => {
   const code = new Map();
   const plan = compile({ modules: ["package limits\nsize := count(input)\nval := input\n"],
     entrypoints: ["limits/size", "limits/val"], hosts: { count: 1 }, budget: 100000 },
     helperIndex(engine), code);
-  assert.deepEqual([...code.keys()], [1]);
+  assert.deepEqual([...code.keys()], [0, 1]);
   let calls = 0;
   const policy = sdk.loadPolicySync(link(engine, plan, 2 << 20, code), 5,
     { count: items => { calls++; return items.length + 10; } });

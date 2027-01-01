@@ -20,7 +20,14 @@ public class PolicyTest {
                 var builder = OpaPolicy.builder().withPolicy(Path.of(file))
                     .addBuiltins(OpaBuiltin.from("http.send", (instance, request) -> request.get("url")));
                 if (!compiler) builder = builder.disableCompiler();
-                if (file.endsWith("collections.wasm") || file.endsWith("collections-opa.wasm")) {
+                if (file.endsWith("dispatch.wasm") || file.endsWith("dispatch-opa.wasm")) {
+                    var policy = builder.build();
+                    check(policy, "dispatch/winner", "{\"active\":true,\"other\":true,\"first\":false,\"second\":false}", "[{\"result\":false}]");
+                    check(policy, "dispatch/winner", "{\"recover\":true,\"backup\":3}", "[{\"result\":3}]");
+                    check(policy, "dispatch/winner", "{}", "[{\"result\":\"default\"}]");
+                    check(policy, "dispatch/redirect", "{}", "[{\"result\":[4,5,4]}]");
+                    check(policy, "dispatch/nested", "{\"name\":\"a\"}", "[{\"result\":[[\"a\",\"inner\"],[\"outer\",\"inner\"],\"a\"]}]");
+                } else if (file.endsWith("collections.wasm") || file.endsWith("collections-opa.wasm")) {
                     var policy = builder.build().data("{\"allowed\":[\"ops\"]}");
                     String input = "{\"rows\":[{\"name\":\"a\",\"active\":true,\"roles\":[\"ops\",\"ops\"]}]}";
                     check(policy, "collections/approved", input, "[{\"result\":true}]");

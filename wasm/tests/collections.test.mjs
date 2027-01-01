@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import sdk from "@open-policy-agent/opa-wasm";
+import { generatedOnly } from "./generated.mjs";
 import { compile } from "../compile.mjs";
 import { helperIndex, link } from "../link.mjs";
 
@@ -12,22 +13,6 @@ const source = readFileSync("tests/collections.rego", "utf8");
 const reference = sdk.loadPolicySync(bytes("collections-opa"));
 const entrypoints = Object.keys(reference.entrypoints).sort((a, b) => reference.entrypoints[a] - reference.entrypoints[b]);
 const config = { modules: [source], entrypoints, hosts: {}, budget: 100000 };
-
-// Give the plan evaluator a nonexistent rule at each entrypoint. A retry
-// now throws, so a match proves the generated function finished the job.
-function generatedOnly(settings) {
-  const code = new Map();
-  const plan = compile(settings, helperIndex(engine), code);
-  for (const [id, path] of settings.entrypoints.entries()) {
-    assert.ok(code.has(id), path + " did not compile");
-    const name = "@" + path.replaceAll("/", ".");
-    const offset = plan.lastIndexOf(name);
-    assert.ok(offset > 5);
-    assert.equal(plan[offset - 5], 2); // Qualified
-    plan[offset + 1] = 0x21;
-  }
-  return sdk.loadPolicySync(link(engine, plan, 2 << 20, code));
-}
 
 const rows = [
   { name: "a", active: true, roles: ["guest", "ops", "ops"] },

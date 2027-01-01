@@ -18,6 +18,9 @@ The [collection tests](../wasm/tests/collections.test.mjs) exercise nested
 iteration, array, object and set comprehensions, multi-clause partial rules,
 conflicts and step budgets. They verify direct execution by disabling the
 fallback and check the gate, review and workload decisions against native OPA.
+The [dispatch tests](../wasm/tests/dispatch.test.mjs) compare independent
+clauses and scoped overrides with OPA. They also compare host callback
+traces against the execution plan through conflicts and budget exhaustion.
 These checks are separate from the native case totals below.
 
 - [compare.py](compare.py) runs 1,440 decisions through both the Blood CLI and

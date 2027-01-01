@@ -32,7 +32,7 @@ priv fn builtins(mut v: web.View<()>) {
             }
             for group in groups {
                 v.h2(id: group.id) { v => v.text(group.title) }
-                if group.id == "jwt" || group.id == "crypto" {
+                if group.id == "jwt" || group.id == "crypto" || group.id == "aws" {
                     v.p { v => v.text("Experimental. Blood’s cryptography is unaudited. Use test data only. Keep real keys and tokens out of the playground and do not use these functions for production authentication.") }
                 }
                 v.el("dl", class: "definitions builtin-list") { v =>
@@ -251,6 +251,22 @@ valid_at(t) := io.jwt.decode_verify(token, {
 })[0]
 result := [valid_at(59000000000), valid_at(60000000000)]"#
             result: "[true, false]"
+        },
+        Topic {
+            id: "aws", title: "AWS request signing"
+            entries: [
+                ("providers.aws.sign_req(request, config, time_ns)", "Return a copy of the request with AWS Signature Version 4 headers. Supply method, url and Unix nanoseconds. The configuration requires aws_access_key, aws_secret_access_key, aws_service and aws_region. Use aws_session_token for temporary credentials. The request’s raw_body takes precedence over body. Set disable_payload_signing to true for an unsigned payload. No request is sent.")
+            ]
+            example: r#"request := {"method": "GET", "url": "https://example.org/"}
+config := {
+    "aws_access_key": "EXAMPLE",
+    "aws_secret_access_key": "example-key",
+    "aws_service": "s3",
+    "aws_region": "us-east-1",
+}
+signed := providers.aws.sign_req(request, config, 0)
+result := signed.headers["x-amz-date"]"#
+            result: r#""19700101T000000Z""#
         },
         Topic {
             id: "crypto", title: "Digests and HMAC"

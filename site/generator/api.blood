@@ -45,7 +45,7 @@ priv fn reference(mut v: web.View<()>) {
         contents(mut v, "API reference", [
             ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"),
             ("query", "query"), ("evaluate", "evaluate"), ("evaluate_optional", "evaluate_optional"),
-            ("evaluate_with_options", "evaluate_with_options"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
+            ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
             ("collections", "Collections"), ("overrides", "Overrides"), ("limits", "Limits and coverage"),
             ("cli", "Example CLI")
         ], "Rego built-ins →", "$ROOT/reference/builtins/")
@@ -150,6 +150,21 @@ test "absent input differs from null" {
     assert (try rego.query(policy, "data.echo.typo", .Null))
         is .Err(.UnknownRule(_))
 }"##)
+            signature(mut v, "evaluate_with_input_term", "policy: Policy, query: str, input_term: str,\n    data: std.json.Value, options: Options", "Option<std.json.Value>")
+            v.p { v => v.text("Pass one literal Rego term as text to preserve sets in the input. It accepts arrays, string-keyed objects, sets, trailing commas and scalar values. Input cannot invoke functions, refer to documents or run comprehensions. The term has a 64 KiB limit and uses the evaluation budget. The playground input editor accepts JSON only.") }
+            snippet(mut v, "teams_tests.blood", r##"namespace shipping
+
+test "look up a member by value" {
+    let policy = rego.compile(r#"package teams
+        found := input.teams["qa"]
+    "#)?
+    let data = std.json.Value.parse("{}")?
+    let member = rego.evaluate_with_input_term(
+        policy, "data.teams.found",
+        r#"{"teams":{"ops","qa"}}"#, data, rego.Options {}
+    )?
+    assert (member ?? .Null).as_str() == .Some("qa")
+}"##)
             signature(mut v, "evaluate_with_options", "policy: Policy, query: str,\n    input: Option<std.json.Value>, data: std.json.Value, options: Options", "Option<std.json.Value>")
             v.p { v => v.text("Use rego.Options to configure a single evaluation. The input is optional, just as it is for evaluate_optional.") }
             definitions(mut v, [
@@ -212,7 +227,7 @@ test "distinguish bad operands from a missing field" {
             v.p { v => v.text("Run from a checkout of rego.blood. Pass the first module, a query path and an input file, followed by optional base data and additional modules. For linked modules without external data, supply a file containing {}.") }
             snippet(mut v, "Shell", r#"blood run eval.main -- examples/gate.rego data.host.gate.allow \
   examples/request.json examples/permissions.json"#)
-            v.p { v => v.text("This prints true. Place --strict-builtin-errors before the policy path for strict diagnostics. The CLI requests detailed conflicts by default. Pass --merge-base-data to share package roots with trusted base data. Use --no-input in place of the request file to omit input. Exit 0 covers any successful evaluation, including false and the unquoted word undefined. Exit 1 reports an error on stderr. Exit 2 indicates incorrect usage.") }
+            v.p { v => v.text("This prints true. Place --strict-builtin-errors before the policy path for strict diagnostics. The CLI requests detailed conflicts by default. Pass --merge-base-data to share package roots with trusted base data. Pass --input-term to read a Rego literal from the input file. Use --no-input in place of the request file to omit input. Exit 0 covers any successful evaluation, including false and the unquoted word undefined. Exit 1 reports an error on stderr. Exit 2 indicates incorrect usage.") }
             v.link("$ROOT/#playground", class: "btn primary") { v => v.text("Try the playground →") }
         }
     }

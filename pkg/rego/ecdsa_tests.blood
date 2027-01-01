@@ -1,0 +1,81 @@
+namespace rego
+
+// Independent OpenSSL signatures from conformance/ecdsa.json.
+test "ES256 verifies an OpenSSL signature and charges the evaluation budget" {
+    let policy = compile(r#"package tokens
+        es256 := io.jwt.verify_es256(
+            "eyJhbGciOiJFUzI1NiIsImtpZCI6ImxhdW5jaCJ9.eyJpc3MiOiJzYW1wbGUiLCJhdWQiOiJsYW5kZXIiLCJleHAiOjEwfQ.PWQlyod95qJUzKlvDRDh5SYPtIz8OilqK5lm05nIdl7UEoqSZusIaXfonly-Dlf0agJrgvuvQNnkAteMKZD8aA",
+            json.marshal({"kty": "EC", "crv": "P-256", "x": "9m-vWAUpZITfoiA4urBID_Tji38-EcgY33QR-R4-rB8", "y": "xVU-sPSC4RSYB0NXypbzaFln6O7zSCH8ulCdRIUVj4k", "kid": "launch"}))
+    "#)?
+    assert query(policy, "data.tokens.es256", .Null)? == .Some(boolean(true))
+    let data = std.json.object().finish()
+    assert (try evaluate(policy, "data.tokens.es256", .Null, data, 1024)) is .Err(.Limit)
+}
+
+test "ES384 verifies an OpenSSL signature and charges the evaluation budget" {
+    let policy = compile(r#"package tokens
+        es384 := io.jwt.verify_es384(
+            "eyJhbGciOiJFUzM4NCIsImtpZCI6ImxhdW5jaCJ9.eyJpc3MiOiJzYW1wbGUiLCJhdWQiOiJsYW5kZXIiLCJleHAiOjEwfQ.czPhALFaqGZrK9R-NwsOwqF6taPZ-1roVBPLQU-Q-ougFzvGvYuqyBtU9_s4HRPxhu3Nur6H5EBcuxZSoOeShgM0E26M_BxtzXxi7Jlj8MFZ1VFWT0zL3YqVsnmQLVmE",
+            json.marshal({"kty": "EC", "crv": "P-384", "x": "UwosToQzMKlImNcJT4hhxUBxE8nTgVhcpZAYfe9Duy_hzCILfX-a3UvCcdG5TGta", "y": "XLR49lhmb-ISYCAxipQMAyDpdq8-ajgWb_muP3zyCBhN7ee6ePiEHg3frFX2CJP3", "kid": "launch"}))
+    "#)?
+    assert query(policy, "data.tokens.es384", .Null)? == .Some(boolean(true))
+    let data = std.json.object().finish()
+    assert (try evaluate(policy, "data.tokens.es384", .Null, data, 1024)) is .Err(.Limit)
+}
+
+test "ES512 verifies an OpenSSL signature and charges the evaluation budget" {
+    let policy = compile(r#"package tokens
+        es512 := io.jwt.verify_es512(
+            "eyJhbGciOiJFUzUxMiIsImtpZCI6ImxhdW5jaCJ9.eyJpc3MiOiJzYW1wbGUiLCJhdWQiOiJsYW5kZXIiLCJleHAiOjEwfQ.AC6oi0IeSQUksiDjIr65jUU-ldBtK2Psdn_lcU_mHX0owsGIDJjDRD6XLKXsuUNAs7ni1R5MmPU_l3-03uRqu91uAICo1nCuSVe90V2GGCMf18zvtrXFvDoRv2J4RC0_uDD-g-datbcRvxS4hdXT8TnljdBnB1f4eeTsqoW5Ec9bmJWp",
+            json.marshal({"kty": "EC", "crv": "P-521", "x": "ALy63tUSP6MQjxRAizRW1FhC5qTgzHvjgAYBanofZ5GjQcf--6BETakbM27gKeC4nuY_Stcbqmiq_5Qnl7MAs5AT", "y": "AeGpW9i9q1C1niEIa5Ag7vt7Bc7P1XxBygCO8NG8yFa4-vJ9Ki0-eD-urREyU9p_gGdSW-SyQXe3FxwTrBPFg0rG", "kid": "launch"}))
+    "#)?
+    assert query(policy, "data.tokens.es512", .Null)? == .Some(boolean(true))
+    let data = std.json.object().finish()
+    assert (try evaluate(policy, "data.tokens.es512", .Null, data, 1024)) is .Err(.Limit)
+}
+
+test "ECDSA rejects invalid points, malformed key sets and cross-family token use" {
+    let policy = compile(r#"package tokens
+        token := "eyJhbGciOiJFUzI1NiIsImtpZCI6ImxhdW5jaCJ9.eyJpc3MiOiJzYW1wbGUiLCJhdWQiOiJsYW5kZXIiLCJleHAiOjEwfQ.PWQlyod95qJUzKlvDRDh5SYPtIz8OilqK5lm05nIdl7UEoqSZusIaXfonly-Dlf0agJrgvuvQNnkAteMKZD8aA"
+        key := {"kty": "EC", "crv": "P-256", "x": "9m-vWAUpZITfoiA4urBID_Tji38-EcgY33QR-R4-rB8", "y": "xVU-sPSC4RSYB0NXypbzaFln6O7zSCH8ulCdRIUVj4k", "kid": "launch"}
+        bad := object.union(key, {"y": key.x, "kid": "other"})
+        invalid := io.jwt.verify_es256(token, json.marshal({"keys": [key, bad]}))
+        short := io.jwt.verify_es256("eyJhbGciOiJFUzI1NiJ9.e30.AA", json.marshal(key))
+        wrong := io.jwt.verify_es384(token, json.marshal(key))
+        secret := io.jwt.decode_verify(token, {"secret": json.marshal(key), "time": 0})[0]
+        expired := io.jwt.decode_verify(token, {"cert": json.marshal(key), "time": 10000000000})[0]
+    "#)?
+    assert query(policy, "data.tokens.invalid", .Null)?.is_none()
+    let strict = Options { strict_builtin_errors: true }
+    let data = std.json.object().finish()
+    assert (try evaluate_with_options(policy, "data.tokens.invalid", .None, data, strict)) is .Err(.Evaluation { .. })
+    for field in ["short", "wrong", "secret", "expired"] {
+        assert query(policy, "data.tokens.$field", .Null)? == .Some(boolean(false))
+    }
+}
+
+test "ECDSA public key validation excludes out-of-field coordinates and infinity" {
+    for width in [32u64, 48u64, 66u64] {
+        let curve = ec_curve(width)?
+        assert ec_on_curve(curve.g, curve)?
+        let outside = EcPoint { x: curve.g.x.add(curve.p), y: curve.g.y.clone() }
+        assert !ec_on_curve(outside, curve)?
+        let negative = EcPoint { x: curve.g.x.clone(), y: curve.p.sub(curve.g.y) }
+        let start = ec_add(EcSum {}, curve.g, curve.p)?
+        assert ec_add(start, negative, curve.p)?.z.is_zero()
+        let twice = ec_double(start, curve.p)?
+        let repeated = ec_add(start, curve.g, curve.p)?
+        assert !twice.z.is_zero()
+        assert twice.x == repeated.x && twice.y == repeated.y && twice.z == repeated.z
+    }
+}
+
+test "P-521 field reduction agrees with division for signed intermediate values" {
+    let curve = ec_curve(66)?
+    let p = curve.p.clone()
+    let one = std.bigint.BigInt.one()
+    for value in [one.clone(), p.sub(one), p.clone(), p.add(one), p.mul(p), curve.g.x.mul(p).add(curve.g.y), p.mul(p).mul(p).sub(one)] {
+        assert ec_field(value, p)? == value.rem(p)?
+        assert ec_field(value.neg(), p)? == value.neg().rem(p)?
+    }
+}

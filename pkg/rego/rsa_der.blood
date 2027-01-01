@@ -62,7 +62,7 @@ priv fn certificate_spki(data: Vec<u8>, mut cert: DerRange) -> DerRange fails { 
     public
 }
 
-priv fn rsa_der(data: Vec<u8>, certificate: bool) -> Option<RsaPublic> fails { Error } {
+priv fn jwt_der(data: Vec<u8>, certificate: bool, ec: bool) -> Option<JwtPublic> fails { Error } {
     let root = DerRange { pos: 0, end: data.len() }
     let outer = der_take(data, mut root, 0x30)?
     if root.pos != root.end { fail .Format }
@@ -70,6 +70,20 @@ priv fn rsa_der(data: Vec<u8>, certificate: bool) -> Option<RsaPublic> fails { E
     let algorithm = der_take(data, mut spki, 0x30)?
     let bits = der_take(data, mut spki, 3)?
     if spki.pos != spki.end || bits.pos == bits.end || data[bits.pos] != 0 { fail .Format }
+    if ec {
+        if x509_oid(data, mut algorithm)? != "1.2.840.10045.2.1" { return .None }
+        let width = match x509_oid(data, mut algorithm)? {
+            "1.2.840.10045.3.1.7" => 32u64,
+            "1.3.132.0.34" => 48u64,
+            "1.3.132.0.35" => 66u64,
+            _ => return .None,
+        }
+        x509_end(algorithm)?
+        bits.pos += 1
+        if bits.end - bits.pos != 1 + 2 * width || data[bits.pos] != 4 { fail .Format }
+        let mid = bits.pos + 1 + width
+        return .Some(.Ec(ec_public(width, data.slice(bits.pos + 1, mid), data.slice(mid, bits.end))?))
+    }
     // rsaEncryption OID and required NULL parameters.
     let oid = der_take(data, mut algorithm, 6)?
     if std.enc.hex_str(data.slice(oid.pos, oid.end).view_of()) != "2a864886f70d010101" { return .None }
@@ -81,10 +95,10 @@ priv fn rsa_der(data: Vec<u8>, certificate: bool) -> Option<RsaPublic> fails { E
     let n = der_integer(data, mut sequence)?
     let e = der_integer(data, mut sequence)?
     if sequence.pos != sequence.end { fail .Format }
-    .Some(RsaPublic { modulus: n, exponent: e })
+    .Some(.Rsa(RsaPublic { modulus: n, exponent: e }))
 }
 
-priv fn rsa_pem(op: str, pem: str) -> Option<RsaPublic> fails { Error } {
+priv fn jwt_pem(op: str, pem: str, ec: bool) -> Option<JwtPublic> fails { Error } {
     let certificate = pem.starts_with("-----BEGIN CERTIFICATE-----")
     let label = if certificate { "CERTIFICATE" } else { "PUBLIC KEY" }
     let begin = "-----BEGIN $label-----"
@@ -97,5 +111,5 @@ priv fn rsa_pem(op: str, pem: str) -> Option<RsaPublic> fails { Error } {
     let body = pem[begin.len()..stop]
     if !body.starts_with("\n") && !body.starts_with("\r\n") { fail bad_call(op, error) }
     let bytes = decode64(body, false) ?? fail bad_call(op, error)
-    rsa_der(bytes, certificate) ?? fail bad_call(op, error)
+    jwt_der(bytes, certificate, ec) ?? fail bad_call(op, error)
 }

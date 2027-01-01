@@ -14,15 +14,6 @@ priv fn rsa_algorithm(alg: str) -> bool {
     }
 }
 
-priv fn rsa_digest(alg: str, data: Vec<u8>) -> Vec<u8> fails { Error } {
-    match alg {
-        "RS256" | "PS256" => std.slice.to_vec(std.crypto.sha256(data.view_of())),
-        "RS384" | "PS384" => std.slice.to_vec(std.crypto.sha384(data.view_of())),
-        "RS512" | "PS512" => std.slice.to_vec(std.crypto.sha512(data.view_of())),
-        _ => fail .UnsupportedJwt(alg.clone()),
-    }
-}
-
 // Compare the entire EMSA-PKCS1-v1_5 encoding, including the exact DER
 // DigestInfo, its NULL parameters and all padding octets (section 9.2).
 priv fn rsa_pkcs1(em: Vec<u8>, digest: Vec<u8>) -> bool fails { Error } {
@@ -57,7 +48,7 @@ priv fn rsa_pss(alg: str, fixed_salt: bool, em: Vec<u8>, bits: u64, digest: Vec<
     let db: Vec<u8> = []
     while db.len() < size {
         seed[h.len() + 3] = (db.len() / h.len()).to_u8()
-        let block = rsa_digest(alg, seed)?
+        let block = jwt_digest(alg, seed)?
         for b in block {
             if db.len() == size { break }
             db.push(em[db.len()] ^ b)
@@ -73,12 +64,8 @@ priv fn rsa_pss(alg: str, fixed_salt: bool, em: Vec<u8>, bits: u64, digest: Vec<
     for _ in 0..8 { message.push(0) }
     for b in digest { message.push(b) }
     for i in pos + 1..size { message.push(db[i]) }
-    let expected = rsa_digest(alg, message)?
+    let expected = jwt_digest(alg, message)?
     std.crypto.ct_eq(h.view_of(), expected.view_of())
-}
-
-priv fn rsa_number(bytes: Vec<u8>) -> std.bigint.BigInt fails { Error } {
-    std.bigint.BigInt.parse_radix(std.enc.hex_str(bytes.view_of()), 16) ?? fail .Format
 }
 
 priv fn rsa_check(op: str, key: RsaPublic, alg: str, digest: Vec<u8>, tag: Vec<u8>, mut remaining: u64) -> bool fails { Error } {
@@ -91,9 +78,9 @@ priv fn rsa_check(op: str, key: RsaPublic, alg: str, digest: Vec<u8>, tag: Vec<u
     for b in key.exponent { exponent = exponent * 256 + b.to_u64() }
     if exponent < 3 || exponent % 2 == 0 || exponent > 2147483647 { fail bad_call(op, "invalid RSA public exponent") }
     if tag.len() != size { return false }
-    let modulus = rsa_number(key.modulus)?
+    let modulus = unsigned_big(key.modulus)?
     if modulus.bit_len() < 1024 { fail .UnsupportedJwt("RSA key size") }
-    let base = rsa_number(tag)?
+    let base = unsigned_big(tag)?
     if base >= modulus { return false }
 
     // RSAVP1. Charge for each modular product, scaled by operand size.
@@ -118,64 +105,4 @@ priv fn rsa_check(op: str, key: RsaPublic, alg: str, digest: Vec<u8>, tag: Vec<u
     let em = std.enc.hex_decode_vec("${zeros(2 * width - hex.len())}$hex") ?? fail .Format
     if pss { return rsa_pss(alg, op == "io.jwt.decode_verify", em, bits, digest)? }
     rsa_pkcs1(em, digest)?
-}
-
-priv fn rsa_candidate(op: str, candidate: std.json.Value) -> Option<RsaPublic> fails { Error } {
-    let error = "failed to parse a JWK key (set)"
-    for field in ["kid", "alg"] {
-        if candidate.get_view(field).is_some() && !(candidate.get(field) ?? .Null).is_str() { fail bad_call(op, error) }
-    }
-    let alg = string_field(candidate, "alg")
-    if !rsa_algorithm(alg) {
-        match alg {
-            "" | "EdDSA" | "ES256" | "ES384" | "ES512" | "HS256" | "HS384" | "HS512" => (),
-            _ => fail bad_call(op, error),
-        }
-    }
-    match string_field(candidate, "kty") {
-        "RSA" => (),
-        "EC" | "OKP" | "oct" => return .None,
-        _ => fail bad_call(op, error),
-    }
-    let n = jwt_key_bytes(op, candidate, "n") ?? fail bad_call(op, error)
-    let e = jwt_key_bytes(op, candidate, "e") ?? fail bad_call(op, error)
-    .Some(RsaPublic { modulus: n, exponent: e })
-}
-
-priv fn rsa_verify(op: str, key: str, alg: str, header: std.json.Value, data: Vec<u8>, tag: Vec<u8>, mut remaining: u64) -> bool fails { Error } {
-    let digest = rsa_digest(alg, data)?
-    let pem = std.text.trim(key)
-    if pem.starts_with("-----") {
-        let .Some(public) = rsa_pem(op, pem)? else { return false }
-        return rsa_check(op, public, alg, digest, tag, mut remaining)?
-    }
-    let error = "failed to parse a JWK key (set)"
-    let jwk = std.json.Value.parse(key) ?? fail bad_call(op, error)
-    check_document(jwk, 0)?
-    let keys: Vec<std.json.Value> = [jwk.clone()]
-    if (try jwk.get("keys")).ok() is .Some(items) {
-        if !items.is_array() { fail bad_call(op, error) }
-        keys = members(items)
-    }
-
-    // As in OPA, a matching kid selects only the first such key.
-    // Without a match, try keys compatible with the token header.
-    let kid = string_field(header, "kid")
-    let declared = string_field(header, "alg")
-    let selected = keys.len()
-    let candidates: Vec<Option<RsaPublic>> = []
-    for i in 0..keys.len() {
-        spend(mut remaining)?
-        // Parse the entire set before accepting a signature. A valid key
-        // at the front must not hide a malformed RSA entry later on.
-        candidates.push(rsa_candidate(op, keys[i])?)
-        if selected == keys.len() && !kid.is_empty() && string_field(keys[i], "kid") == kid { selected = i }
-    }
-    for i in 0..keys.len() {
-        if selected < keys.len() && selected != i { continue }
-        let key_alg = string_field(keys[i], "alg")
-        if selected == keys.len() && !key_alg.is_empty() && declared != key_alg { continue }
-        if candidates[i] is .Some(public) && rsa_check(op, public, alg, digest, tag, mut remaining)? { return true }
-    }
-    false
 }

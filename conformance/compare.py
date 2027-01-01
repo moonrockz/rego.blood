@@ -334,6 +334,54 @@ def main(binary, root):
             compare(binary, policy, "data.signed.result", path)
             count += 1
 
+    # Independently signed OpenSSL fixtures. Check both verification paths
+    # with fixed claim time, key selection, invalid points and altered tokens.
+    curves = json.loads(Path(__file__).with_name("ecdsa.json").read_text())
+    for alg, fixture in curves.items():
+        policy.write_text(f"""package elliptic
+            signature := io.jwt.verify_{alg.lower()}(input.token, input.options.cert)
+            validated := io.jwt.decode_verify(input.token, input.options)
+        """)
+        key = fixture["jwk"]
+        wrong = fixture["wrong"]
+        other = dict(key, kid="other")
+        invalid = dict(other, y=key["x"])
+        token = fixture["token"]
+        head, payload, signature = token.split(".")
+        raw = base64.urlsafe_b64decode(signature + "==")
+        width = len(raw) // 2
+        alternate = "ES256" if alg != "ES256" else "ES384"
+        trials = [
+            (token, {}), (token, dict(cert=fixture["pem"])),
+            (token, dict(cert=fixture["certificate"])), (token, dict(time=10**10)),
+            (token, dict(alg=alternate)), (token, dict(aud="other")),
+            (token, dict(cert=json.dumps(wrong))), (token, dict(cert=rsa["pem"])),
+            (token, dict(cert=json.dumps(curves[alternate]["jwk"]))),
+            (token, dict(cert=json.dumps({"keys": [key, invalid]}))),
+            (token, dict(cert=json.dumps({"keys": [wrong, key]}))),
+            (token, dict(cert=json.dumps({"keys": [rsa["jwk"], other, key]}))),
+            (token, dict(cert=json.dumps({"keys": [other]}))),
+            (token, dict(cert=json.dumps(dict(other, alg=alternate)))),
+            (token, dict(cert=json.dumps(invalid))),
+            (token, dict(cert=json.dumps(dict(key, x="AQ")))),
+            (fixture["no_kid"], dict(cert=json.dumps({"keys": [wrong, key]}))),
+            (f"{head}.e30.{signature}", {}),
+        ]
+        for part in (bytes(width), b"\xff" * width):
+            for broken in (part + raw[width:], raw[:width] + part):
+                encoded = base64.urlsafe_b64encode(broken).decode().rstrip("=")
+                trials.append((f"{head}.{payload}.{encoded}", {}))
+        for broken in (raw[:-1], raw + b"\0", bytes([raw[0] ^ 1]) + raw[1:]):
+            encoded = base64.urlsafe_b64encode(broken).decode().rstrip("=")
+            trials.append((f"{head}.{payload}.{encoded}", {}))
+        for jwt, changes in trials:
+            options = dict(alg=alg, cert=json.dumps(key), time=10**9, iss="sample", aud="lander")
+            path.write_text(json.dumps(dict(token=jwt, options=options | changes)))
+            for name in ("signature", "validated"):
+                compare(binary, policy, f"data.elliptic.{name}", path)
+                count += 1
+
+
     policy.write_text("""package digest
         result := [crypto.md5(input.text), crypto.sha1(input.text), crypto.sha256(input.text),
             crypto.hmac.md5(input.text, input.key), crypto.hmac.sha1(input.text, input.key),
@@ -763,6 +811,10 @@ nested.item := [rego.metadata.rule() | some x in [1, 2]; x == 2]
               (sign, dict(request={"method": "GET", "url": "https://example.org"}, config={})),
               ("io.jwt.decode(input)", "bad"), ("io.jwt.decode(input)", "e30.e30"),
               ("io.jwt.decode_verify(input, {})", "e30.e30."),
+              ('io.jwt.verify_es256(input, "demo")', "one.two"),
+              ('io.jwt.verify_es384(input, "demo")', 12),
+              ('io.jwt.verify_es512("one.two", input)', 42),
+              ('io.jwt.verify_es512("eyJhbGciOiJFUzUxMiJ9.e30.AA", input)', 42),
               ('io.jwt.verify_hs256(input, "demo")', "one.two"),
               ("json.patch({}, input)", [{"op": "add", "path": "/x"}]),
               ("json.patch({}, input)", [{"op": "remove", "path": "/missing"}]),

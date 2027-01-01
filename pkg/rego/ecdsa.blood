@@ -1,0 +1,131 @@
+namespace rego
+
+// FIPS 186-5 section 6.4.2. Verification only. These variable-time
+// operations process public values and must never be used for signing.
+priv struct EcPublic {
+    width: u64
+    point: EcPoint
+}
+
+priv fn ec_mod(value: std.bigint.BigInt, modulus: std.bigint.BigInt) -> std.bigint.BigInt fails { Error } {
+    let r = value.rem(modulus) ?? fail .Format
+    if r.is_neg() { r.add(modulus) } else { r }
+}
+
+// Extended Euclid for the public signature scalar s, with 0 < s < n.
+// The order is prime, so the last nonzero remainder is one.
+priv fn ec_inverse(value: std.bigint.BigInt, order: std.bigint.BigInt) -> std.bigint.BigInt fails { Error } {
+    let a = order.clone()
+    let b = value.clone()
+    let previous = std.bigint.BigInt.zero()
+    let current = std.bigint.BigInt.one()
+    while !b.is_zero() {
+        let (quotient, remainder) = a.div_rem(b) ?? fail .Format
+        let next = previous.sub(quotient.mul(current))
+        previous = current
+        current = next
+        a = b
+        b = remainder
+    }
+    ec_mod(previous, order)?
+}
+
+// NIST SP 800-186, Appendix G.1.4. P-521's prime is 2^521 - 1,
+// so the high and low halves can be added instead of using long division.
+priv fn ec_field(value: std.bigint.BigInt, p: std.bigint.BigInt) -> std.bigint.BigInt fails { Error } {
+    if p.bit_len() != 521 { return value.rem(p) ?? fail .Format }
+    let r = value.abs()
+    while r.bit_len() > 521 { r = r.bit_and(p).add(r.shr(521)) }
+    if r == p { return std.bigint.BigInt.zero() }
+    if value.is_neg() { r.neg() } else { r }
+}
+
+// Jacobian coordinates (X/Z², Y/Z³). Z = 0 represents infinity.
+// Signed remainders suffice for the intermediate coordinates: the only
+// comparisons here test for zero. Normalize X for the final comparison.
+priv struct EcSum {
+    x: std.bigint.BigInt = std.bigint.BigInt.zero()
+    y: std.bigint.BigInt = std.bigint.BigInt.one()
+    z: std.bigint.BigInt = std.bigint.BigInt.zero()
+}
+
+priv fn ec_double(q: EcSum, p: std.bigint.BigInt) -> EcSum fails { Error } {
+    if q.z.is_zero() || q.y.is_zero() { return EcSum {} }
+    let zz = ec_field(q.z.mul(q.z), p)?
+    let yy = ec_field(q.y.mul(q.y), p)?
+    let s = ec_field(q.x.mul(yy).shl(2), p)?
+    // 3X² + aZ⁴ with a = -3.
+    let m = ec_field(q.x.sub(zz).mul(q.x.add(zz)).mul(std.bigint.BigInt.from_i64(3)), p)?
+    let x = ec_field(m.mul(m).sub(s.shl(1)), p)?
+    let y = ec_field(m.mul(s.sub(x)).sub(yy.mul(yy).shl(3)), p)?
+    let z = ec_field(q.y.mul(q.z).shl(1), p)?
+    EcSum { x, y, z }
+}
+
+priv fn ec_add(q: EcSum, point: EcPoint, p: std.bigint.BigInt) -> EcSum fails { Error } {
+    if q.z.is_zero() { return EcSum { x: point.x.clone(), y: point.y.clone(), z: std.bigint.BigInt.one() } }
+    let zz = ec_field(q.z.mul(q.z), p)?
+    let h = ec_field(point.x.mul(zz).sub(q.x), p)?
+    let r = ec_field(point.y.mul(zz).mul(q.z).sub(q.y), p)?
+    if h.is_zero() {
+        if r.is_zero() { return ec_double(q, p)? }
+        return EcSum {}
+    }
+    let hh = ec_field(h.mul(h), p)?
+    let hhh = ec_field(h.mul(hh), p)?
+    let v = ec_field(q.x.mul(hh), p)?
+    let x = ec_field(r.mul(r).sub(hhh).sub(v.shl(1)), p)?
+    let y = ec_field(r.mul(v.sub(x)).sub(q.y.mul(hhh)), p)?
+    let z = ec_field(q.z.mul(h), p)?
+    EcSum { x, y, z }
+}
+
+// Validate both coordinates before using the key. For these cofactor-one
+// curves every finite point on the curve belongs to the prime-order group.
+priv fn ec_on_curve(point: EcPoint, curve: EcCurve) -> bool fails { Error } {
+    if point.x >= curve.p || point.y >= curve.p { return false }
+    let rhs = point.x.mul(point.x).sub(std.bigint.BigInt.from_i64(3)).mul(point.x).add(curve.b)
+    ec_mod(point.y.mul(point.y).sub(rhs), curve.p)?.is_zero()
+}
+
+// Reject invalid keys while parsing the entire JWK set, even when a
+// different key would be selected by kid.
+priv fn ec_public(width: u64, x: Vec<u8>, y: Vec<u8>) -> EcPublic fails { Error } {
+    let point = EcPoint { x: unsigned_big(x)?, y: unsigned_big(y)? }
+    if !ec_on_curve(point, ec_curve(width)?)? { fail .Format }
+    EcPublic { width, point }
+}
+
+priv fn ec_check(key: EcPublic, alg: str, digest: Vec<u8>, tag: Vec<u8>, mut remaining: u64) -> bool fails { Error } {
+    let width = ec_width(alg)
+    if key.width != width || tag.len() != 2 * width { return false }
+    // Bound repeated attempts in a JWK set, including failed signatures.
+    let cost = width * width * 8
+    if remaining < cost { fail .Limit }
+    remaining -= cost
+    let curve = ec_curve(width)?
+    let r = unsigned_big(tag.slice(0, width))?
+    let s = unsigned_big(tag.slice(width, 2 * width))?
+    if r.is_zero() || s.is_zero() || r >= curve.n || s >= curve.n { return false }
+
+    // All three JWA hashes fit the order bit length (ES512 uses P-521).
+    let w = ec_inverse(s, curve.n)?
+    let u = ec_mod(unsigned_big(digest)?.mul(w), curve.n)?.to_str_radix(2)
+    let v = ec_mod(r.mul(w), curve.n)?.to_str_radix(2)
+    let sum = EcSum {}
+    let i = std.num.max(u.len(), v.len())
+    while i > 0 {
+        sum = ec_double(sum, curve.p)?
+        if i <= u.len() && u.byte(u.len() - i) == '1' { sum = ec_add(sum, curve.g, curve.p)? }
+        if i <= v.len() && v.byte(v.len() - i) == '1' { sum = ec_add(sum, key.point, curve.p)? }
+        i -= 1
+    }
+    if sum.z.is_zero() { return false }
+    // Check x mod n = r directly in Jacobian coordinates. For these
+    // curves p < 2n, so the only possible affine x values are r and r+n.
+    let x = ec_mod(sum.x, curve.p)?
+    let zz = ec_mod(sum.z.mul(sum.z), curve.p)?
+    if ec_mod(r.mul(zz), curve.p)? == x { return true }
+    let other = r.add(curve.n)
+    other < curve.p && ec_mod(other.mul(zz), curve.p)? == x
+}

@@ -48,7 +48,7 @@ priv fn x509_positive(data: Vec<u8>, r: DerRange) fails { Error } {
 priv fn x509_number(data: Vec<u8>, r: DerRange) -> std.json.Value fails { Error } {
     if r.pos >= r.end { fail .Format }
     if r.end - r.pos > 1025 { fail .Limit }
-    let n = rsa_number(data.slice(r.pos, r.end))?
+    let n = unsigned_big(data.slice(r.pos, r.end))?
     std.json.Value.parse(n.to_str()) ?? fail .Format
 }
 

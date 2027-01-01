@@ -1,0 +1,102 @@
+namespace rego
+
+priv fn unsigned_big(bytes: Vec<u8>) -> std.bigint.BigInt fails { Error } {
+    std.bigint.BigInt.parse_radix(std.enc.hex_str(bytes.view_of()), 16) ?? fail .Format
+}
+
+priv fn jwt_digest(alg: str, data: Vec<u8>) -> Vec<u8> fails { Error } {
+    match alg {
+        "RS256" | "PS256" | "ES256" => std.slice.to_vec(std.crypto.sha256(data.view_of())),
+        "RS384" | "PS384" | "ES384" => std.slice.to_vec(std.crypto.sha384(data.view_of())),
+        "RS512" | "PS512" | "ES512" => std.slice.to_vec(std.crypto.sha512(data.view_of())),
+        _ => fail .UnsupportedJwt(alg.clone()),
+    }
+}
+
+priv enum JwtPublic {
+    Rsa(RsaPublic)
+    Ec(EcPublic)
+}
+
+priv fn jwt_public_check(op: str, key: JwtPublic, alg: str, digest: Vec<u8>, tag: Vec<u8>, mut remaining: u64) -> bool fails { Error } {
+    match key {
+        .Rsa(rsa) => rsa_check(op, rsa, alg, digest, tag, mut remaining)?,
+        .Ec(ec) => ec_check(ec, alg, digest, tag, mut remaining)?,
+    }
+}
+
+priv fn jwt_candidate(op: str, candidate: std.json.Value, ec: bool, mut remaining: u64) -> Option<JwtPublic> fails { Error } {
+    let error = "failed to parse a JWK key (set)"
+    for field in ["kid", "alg"] {
+        if candidate.get_view(field).is_some() && !(candidate.get(field) ?? .Null).is_str() { fail bad_call(op, error) }
+    }
+    let alg = string_field(candidate, "alg")
+    if !rsa_algorithm(alg) {
+        match alg {
+            "" | "EdDSA" | "ES256" | "ES384" | "ES512" | "HS256" | "HS384" | "HS512" => (),
+            _ => fail bad_call(op, error),
+        }
+    }
+    match string_field(candidate, "kty") {
+        "RSA" => { if ec { return .None } },
+        "EC" => {
+            if !ec { return .None }
+            let width = match string_field(candidate, "crv") {
+                "P-256" => 32u64, "P-384" => 48u64, "P-521" => 66u64,
+                _ => fail bad_call(op, error),
+            }
+            let x = jwt_key_bytes(op, candidate, "x") ?? fail bad_call(op, error)
+            let y = jwt_key_bytes(op, candidate, "y") ?? fail bad_call(op, error)
+            if x.len() != width || y.len() != width { fail bad_call(op, error) }
+            let cost = width * 2
+            if remaining < cost { fail .Limit }
+            remaining -= cost
+            let key = ec_public(width, x, y) ?? fail bad_call(op, error)
+            return .Some(.Ec(key))
+        },
+        "OKP" | "oct" => return .None,
+        _ => fail bad_call(op, error),
+    }
+    let n = jwt_key_bytes(op, candidate, "n") ?? fail bad_call(op, error)
+    let e = jwt_key_bytes(op, candidate, "e") ?? fail bad_call(op, error)
+    .Some(.Rsa(RsaPublic { modulus: n, exponent: e }))
+}
+
+priv fn jwt_public_verify(op: str, key: str, alg: str, header: std.json.Value, data: Vec<u8>, tag: Vec<u8>, mut remaining: u64) -> bool fails { Error } {
+    let ec = ec_width(alg) > 0
+    let digest = jwt_digest(alg, data)?
+    let pem = std.text.trim(key)
+    if pem.starts_with("-----") {
+        let .Some(public) = jwt_pem(op, pem, ec)? else { return false }
+        return jwt_public_check(op, public, alg, digest, tag, mut remaining)?
+    }
+    let error = "failed to parse a JWK key (set)"
+    let jwk = std.json.Value.parse(key) ?? fail bad_call(op, error)
+    check_document(jwk, 0)?
+    let keys: Vec<std.json.Value> = [jwk.clone()]
+    if (try jwk.get("keys")).ok() is .Some(items) {
+        if !items.is_array() { fail bad_call(op, error) }
+        keys = members(items)
+    }
+
+    // As in OPA, a matching kid selects only the first such key.
+    // Without a match, try keys compatible with the token header.
+    let kid = string_field(header, "kid")
+    let declared = string_field(header, "alg")
+    let selected = keys.len()
+    let candidates: Vec<Option<JwtPublic>> = []
+    for i in 0..keys.len() {
+        spend(mut remaining)?
+        // Parse the entire set before accepting a signature. A valid key
+        // at the front must not hide a malformed entry later on.
+        candidates.push(jwt_candidate(op, keys[i], ec, mut remaining)?)
+        if selected == keys.len() && !kid.is_empty() && string_field(keys[i], "kid") == kid { selected = i }
+    }
+    for i in 0..keys.len() {
+        if selected < keys.len() && selected != i { continue }
+        let key_alg = string_field(keys[i], "alg")
+        if selected == keys.len() && !key_alg.is_empty() && declared != key_alg { continue }
+        if candidates[i] is .Some(public) && jwt_public_check(op, public, alg, digest, tag, mut remaining)? { return true }
+    }
+    false
+}

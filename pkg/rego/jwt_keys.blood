@@ -76,7 +76,7 @@ priv fn jwt_verify(op: str, parts: Vec<str>, key: str, alg: str, header: std.jso
     charge_bytes(key.len(), mut remaining)?
     let data = std.bytes.of_str("${parts[0]}.${parts[1]}")
     let tag = jwt_part(op, parts[2], "signature")?
-    if rsa_algorithm(alg) { return rsa_verify(op, key, alg, header, data, tag, mut remaining)? }
+    if rsa_algorithm(alg) || ec_width(alg) > 0 { return jwt_public_verify(op, key, alg, header, data, tag, mut remaining)? }
     if alg == "EdDSA" { return jwt_verify_ed(op, key, string_field(header, "kid"), data, tag, mut remaining)? }
     let secret = std.bytes.of_str(key)
     match alg {
@@ -162,19 +162,20 @@ priv fn jwt_op(op: str, args: Vec<std.json.Value>, now_ns: Option<i64>, mut rema
         require_type(op, args, 1, "object")?
         return jwt_validate(op, token, args[1], now_ns, mut remaining)?
     }
+    let parts = jwt_parts(op, token, mut remaining)?
     require_type(op, args, 1, "string")?
     let key = args[1].as_str() ?? fail .Format
-    let parts = jwt_parts(op, token, mut remaining)?
     let alg = match op {
         "io.jwt.verify_hs256" => "HS256", "io.jwt.verify_hs384" => "HS384", "io.jwt.verify_hs512" => "HS512",
         "io.jwt.verify_eddsa" => "EdDSA",
+        "io.jwt.verify_es256" => "ES256", "io.jwt.verify_es384" => "ES384", "io.jwt.verify_es512" => "ES512",
         "io.jwt.verify_rs256" => "RS256", "io.jwt.verify_rs384" => "RS384", "io.jwt.verify_rs512" => "RS512",
         "io.jwt.verify_ps256" => "PS256", "io.jwt.verify_ps384" => "PS384", "io.jwt.verify_ps512" => "PS512",
         _ => fail .Format,
     }
-    let header = if alg == "EdDSA" || rsa_algorithm(alg) {
+    let header = if alg == "EdDSA" || rsa_algorithm(alg) || ec_width(alg) > 0 {
         jwt_object(op, jwt_text(op, parts[0], "header")?, true, mut remaining)?
     } else { std.json.Value.Null }
-    if rsa_algorithm(alg) && !jwt_header_ok(op, header)? { return boolean(false) }
+    if (rsa_algorithm(alg) || ec_width(alg) > 0) && !jwt_header_ok(op, header)? { return boolean(false) }
     boolean(jwt_verify(op, parts, key, alg, header, mut remaining)?)
 }

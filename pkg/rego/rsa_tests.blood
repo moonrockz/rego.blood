@@ -23,13 +23,13 @@ test "RSA verifies external signatures and charges the evaluation budget" {
 
 test "RSA public key DER requires canonical lengths and positive integers" {
     let bytes = decode64("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4wJH0w+5214Ml6bMoXOPpFvUo9jBe+uhSA3qeKkSUXmnAzxspsKe9zAncL+fOnJ6GNKRWAuxmKNIOJUFoelzw/ClOLdDdeCi63K4crWZoxt4SKzjDqBbIrrJB1uP4kcvbxwxM9/iMX9MC+6aGQLi/b6RJYWFAOm2KC8V9eMwqNoABIFk/96dLTBWvAdjcAnxIHXBiSrPIMObjTpn/5W+fAHbGRnstBF/DQuky+Uaj39vK6Rr3r5CM/sF8YQ/ipDrqkg50DRdI9JvrCDHTY0Sw1J2/GLu8wLXeK3fhdrJZadWRfSR8j4gxxam45km280jmgFFb9qenBhS99w/w3VbnwIDAQAB", false) ?? fail Error.Format
-    assert rsa_der(bytes, false)? is .Some(key) && key.modulus.len() == 256
+    assert jwt_der(bytes, false, false)? is .Some(.Rsa(key)) && key.modulus.len() == 256
     for i in 0..bytes.len() {
-        assert (try rsa_der(bytes.slice(0, i), false)).is_err()
+        assert (try jwt_der(bytes.slice(0, i), false, false)).is_err()
     }
     let extra = bytes.clone()
     extra.push(0)
-    assert (try rsa_der(extra, false)).is_err()
+    assert (try jwt_der(extra, false, false)).is_err()
     for raw in ["3080", "308100", "30820001ff", "308201", "30820100", "30ff"] {
         let data = std.enc.hex_decode_vec(raw)?
         let cursor = DerRange { pos: 0, end: data.len() }

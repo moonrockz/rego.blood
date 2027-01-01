@@ -915,6 +915,7 @@ jwtdecodeverify/test-jwtdecodeverify-0463.yaml#1
 jwtdecodeverify/test-jwtdecodeverify-0464.yaml#1
 jwtdecodeverify/test-jwtdecodeverify-0465.yaml#1
 jwtdecodeverify/test-jwtdecodeverify-0466.yaml#1
+jwtdecodeverify/test-jwtdecodeverify-0467.yaml#1
 jwtdecodeverify/test-jwtdecodeverify-0468.yaml#1
 jwtdecodeverify/test-jwtdecodeverify-0469.yaml#1
 jwtdecodeverify/test-jwtdecodeverify-0470.yaml#1
@@ -976,6 +977,8 @@ jwtverifyrsa/test-jwtverifyrsa-0402.yaml#1
 jwtverifyrsa/test-jwtverifyrsa-0403.yaml#1
 jwtverifyrsa/test-jwtverifyrsa-0404.yaml#1
 jwtverifyrsa/test-jwtverifyrsa-0405.yaml#1
+jwtverifyrsa/test-jwtverifyrsa-0406.yaml#1
+jwtverifyrsa/test-jwtverifyrsa-0407.yaml#1
 jwtverifyrsa/test-jwtverifyrsa-0408.yaml#1
 jwtverifyrsa/test-jwtverifyrsa-0409.yaml#1
 jwtverifyrsa/test-jwtverifyrsa-0410.yaml#1
@@ -1000,6 +1003,14 @@ jwtverifyrsa/test-jwtverifyrsa-0428.yaml#1
 jwtverifyrsa/test-jwtverifyrsa-0429.yaml#1
 jwtverifyrsa/test-jwtverifyrsa-0430.yaml#1
 jwtverifyrsa/test-jwtverifyrsa-0431.yaml#1
+jwtverifyrsa/test-jwtverifyrsa-0432.yaml#1
+jwtverifyrsa/test-jwtverifyrsa-0433.yaml#1
+jwtverifyrsa/test-jwtverifyrsa-0434.yaml#1
+jwtverifyrsa/test-jwtverifyrsa-0435.yaml#1
+jwtverifyrsa/test-jwtverifyrsa-0436.yaml#1
+jwtverifyrsa/test-jwtverifyrsa-0437.yaml#1
+jwtverifyrsa/test-jwtverifyrsa-0438.yaml#1
+jwtverifyrsa/test-jwtverifyrsa-0439.yaml#1
 keywordrefs/test-keyword-as.yaml#1
 keywordrefs/test-keyword-as.yaml#2
 keywordrefs/test-keyword-as.yaml#3

@@ -2,6 +2,7 @@ namespace rego
 
 priv fn builtin_arity(name: str) -> Option<u64> {
     match name {
+        "io.jwt.verify_es256" | "io.jwt.verify_es384" | "io.jwt.verify_es512" |
         "io.jwt.verify_rs256" | "io.jwt.verify_rs384" | "io.jwt.verify_rs512" |
         "io.jwt.verify_ps256" | "io.jwt.verify_ps384" | "io.jwt.verify_ps512" => .Some(2),
         "io.jwt.decode" => .Some(1),

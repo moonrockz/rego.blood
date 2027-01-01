@@ -225,6 +225,7 @@ unsupported calls still return undefined or a library-specific error.
 | GraphQL | `graphql.parse_query`, `graphql.parse_schema`, `graphql.parse`, `graphql.is_valid`, `graphql.schema_is_valid` and `graphql.parse_and_verify` |
 | Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
 | AWS | `providers.aws.sign_req(request, config, time_ns)` for offline Signature Version 4 request signing |
+| ECDSA verification | `io.jwt.verify_es256`, `io.jwt.verify_es384`, `io.jwt.verify_es512` |
 | RSA verification | `io.jwt.verify_rs256`, `io.jwt.verify_rs384`, `io.jwt.verify_rs512`, `io.jwt.verify_ps256`, `io.jwt.verify_ps384`, `io.jwt.verify_ps512` |
 | Tokens | `io.jwt.decode`, `io.jwt.decode_verify`, `io.jwt.verify_hs256`, `io.jwt.verify_hs384`, `io.jwt.verify_hs512`, `io.jwt.verify_eddsa`, `io.jwt.encode_sign`, `io.jwt.encode_sign_raw` |
 | X.509 | `crypto.x509.parse_certificates` and `crypto.x509.parse_certificate_request` |
@@ -389,7 +390,7 @@ must handle both `UnsupportedTemplate` and `UnsupportedX509`.
 `io.jwt.decode` reads unverified data. The `verify_*` functions check signatures
 only. For claim checks use `io.jwt.decode_verify` and require a true first
 element. Pin `alg`, `iss` and `aud` using trusted policy data. Use `secret` for
-HS256, HS384 or HS512. For Ed25519 and RSA, supply `cert` as a string
+HS256, HS384 or HS512. For Ed25519, ECDSA and RSA, supply `cert` as a string
 containing a PEM public key, JWK or JWK set. A rejected signature or claim returns
 `[false, {}, {}]`. Require `exp` in the policy if the token must expire.
 The evaluator checks up to eight token layers.
@@ -398,12 +399,20 @@ RS256, RS384 and RS512 use PKCS#1 v1.5. PS256, PS384 and PS512 use PSS.
 The standalone PSS checks detect the salt length automatically, while
 `decode_verify` requires a salt the same length as the digest. The evaluator
 accepts 1,024–4,096 bit RSA moduli and odd public exponents from 3 through
-2,147,483,647. Each modular product consumes evaluation budget. A PEM
-X.509 certificate can also supply the RSA key. The parser extracts the
+2,147,483,647. Each modular product consumes evaluation budget.
+
+ES256, ES384 and ES512 use P-256, P-384 and P-521 respectively. The verifier
+checks fixed-width JWS signatures and validates both coordinates of each
+EC public key. Use uncompressed points in PEM public keys or certificates.
+For JWKs, supply `kty: "EC"`, `crv` and base64url-encoded `x` and `y`.
+A verification attempt costs 8,192, 18,432 or 34,848 evaluation steps
+respectively, plus parsing costs. Large key sets may exhaust the budget.
+
+A PEM X.509 certificate can supply an RSA or ECDSA key. The parser extracts the
 public key only. Callers must establish trust separately since the evaluator
 does not validate chains, dates, extensions or certificate signatures.
 
-Signing uses octet or Ed25519 JWKs. RSA signing, ECDSA and encrypted
+Signing uses octet or Ed25519 JWKs. RSA and ECDSA signing and encrypted
 tokens remain unsupported. MD5 and SHA-1 are included for legacy compatibility only.
 
 `providers.aws.sign_req` takes an HTTP request object, an AWS configuration
@@ -471,8 +480,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,511 of 2,538 cases in OPA 1.23.0, including 2,245 decision cases and
-266 expected errors. The evaluator rejects the other 27 cases. The runner skips none.
+2,522 of 2,538 cases in OPA 1.23.0, including 2,256 decision cases and
+266 expected errors. The evaluator rejects the other 16 cases. The runner skips none.
 
 ## Website
 

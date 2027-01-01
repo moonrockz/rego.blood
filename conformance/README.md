@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 1,044 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 1,198 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -16,7 +16,7 @@ neither OPA nor Python.
   limits, URIs and label sets. The suite also compares mixed-family CIDR
   merging and 28 regex patterns applied to 11 texts each, checking captures,
   splitting and replacement. It checks UUID parsing, glob escaping, virtual
-  documents, nested reference heads, merged package data and 49 invalid operations
+  documents, nested reference heads, merged package data and 53 invalid operations
   in both default and strict modes. The suite compares 1,800 quotients
   in 45 batches, including signed fractions and scaled operands. YAML
   checks cover document streams, ambiguous scalars and round trips.
@@ -36,6 +36,11 @@ neither OPA nor Python.
   JWK and JWKS inputs, key selection, invalid keys, signature length and
   range, changed payloads, expiration and PSS salt length. Each comparison
   checks both signature schemes and the complete `decode_verify` result.
+  The [ECDSA fixtures](ecdsa.json) contain public keys, certificates and
+  test tokens generated with disposable OpenSSL keys. The 150 comparisons
+  cover ES256, ES384 and ES512, including key selection, off-curve points,
+  malformed signatures, changed payloads and claim checks. Each case runs
+  the standalone verifier and `decode_verify` in separate evaluations.
   The signing checks compare complete requests for S3, Glacier and API Gateway
   with example credentials, escaped URLs, signed and unsigned payloads,
   raw bodies and session tokens. They run offline. Collection cases exercise
@@ -64,9 +69,9 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,511 | 2,245 decisions and 266 expected errors matched. |
+| Pass | 2,522 | 2,256 decisions and 266 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 27 | 25 decision cases and 2 error cases stopped at an unsupported operation or other rejection. |
+| Rejected | 16 | 14 decision cases and 2 error cases stopped at an unsupported operation or other rejection. |
 | Outside the adapter | 0 | CI fails if any case is skipped. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 

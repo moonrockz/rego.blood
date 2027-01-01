@@ -141,6 +141,7 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
             if key is .Literal(value) && value.is_number() {
                 return .Apply("data-index", [.Name("data"), key])
             }
+            if !p.roots.is_empty() { return .Apply("#root", [key]) }
             fail invalid(line(p), "Expected a numeric base data key or a dotted reference")
         }
         expect(mut p, ".")?
@@ -373,6 +374,16 @@ priv fn plain_statement(mut p: Parser, depth: u64) -> Step fails { Error } {
         let first = term(mut p, depth)?
         let pair = take(mut p, ",")
         let value = if pair { term(mut p, depth)? } else { first.clone() }
+        if peek(p) != "in" {
+            let .Name(name) = first else { fail invalid(line(p), "Expected a variable") }
+            let names: Vec<str> = [name.clone()]
+            if pair {
+                let .Name(other) = value else { fail invalid(line(p), "Expected a variable") }
+                names.push(other.clone())
+                while take(mut p, ",") { names.push(identifier(mut p)?) }
+            }
+            return .Declare(names)
+        }
         expect(mut p, "in")?
         let domain = expression(mut p, depth)?
         if !pair && value is .Name(name) && !name.contains(".") { return .Each(name.clone(), domain) }
@@ -394,6 +405,11 @@ priv fn plain_statement(mut p: Parser, depth: u64) -> Step fails { Error } {
     if take(mut p, "=") {
         let right = expression(mut p, depth)?
         if negated { return .Check(true, .Apply("==", [left, right])) }
+        // With future.keywords.not the expression parser consumed the
+        // prefix. It negates the entire unification, including the RHS.
+        if left is .Apply(op, args) && op == "not" {
+            return .Check(true, .Apply("==", [args[0].clone(), right]))
+        }
         return .Unify(left, right)
     }
     if left is .Apply(op, args) && op == "output" {
@@ -438,21 +454,28 @@ priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
         }
     }
     if name == "input" || name.starts_with("input.") || name.starts_with("data.") || name == "data" { fail invalid(line(p), "Reserved name '$name'") }
-    let keyed = take(mut p, "[")
-    let key = if keyed { expression(mut p, 0)? } else { Expr.Literal(.Null) }
-    if keyed {
-        expect(mut p, "]")?
+    let path: Vec<Expr> = []
+    while peek(p) == "[" || peek(p) == "." {
         if fallback || !params.is_empty() { fail invalid(line(p), "Invalid object rule") }
+        if path.len() >= 48 { fail .Limit }
+        if take(mut p, ".") { path.push(.Literal(string(field_name(mut p)?))) }
+        else {
+            expect(mut p, "[")?
+            path.push(expression(mut p, 0)?)
+            expect(mut p, "]")?
+        }
     }
+    let keyed = !path.is_empty()
     let partial = keyword(mut p, "contains")
-    if partial && keyed { fail invalid(line(p), "Nested set rules are unsupported") }
+    let tree = keyed && (path.len() > 1 || partial)
     if partial && !params.is_empty() { fail invalid(line(p), "Partial function") }
     let alternative = false
     loop {
         let line = line(p)
         let explicit = partial || take(mut p, ":=") || take(mut p, "=")
         let head = if explicit { expression(mut p, 0)? } else { Expr.Literal(boolean(true)) }
-        if keyed { head = .Array([key.clone(), head]) }
+        if tree { head = .Array([.Array(path.clone()), head]) }
+        else if keyed { head = .Array([path[0].clone(), head]) }
         let steps: Vec<Step> = []
         if !fallback && keyword(mut p, "if") {
             if take(mut p, "{") { steps = body(mut p, "}", 0)? }
@@ -464,7 +487,7 @@ priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
         for pattern in patterns { if pattern is .Unify(_, _) { guarded.push(pattern.clone()) } }
         for step in steps { guarded.push(step.clone()) }
         for pattern in patterns { if pattern is .Check(_, _) { guarded.push(pattern.clone()) } }
-        rules.push(Rule { name: name.clone(), line, fallback, partial, keyed, alternative, head, body: guarded, params: params.clone() })
+        rules.push(Rule { name: name.clone(), line, fallback, partial, keyed, tree, alternative, head, body: guarded, params: params.clone() })
         if fallback || partial || keyed || !keyword(mut p, "else") { break }
         alternative = true
     }
@@ -521,6 +544,7 @@ pub fn compile(source: str) -> Policy fails { Error } {
     if !p.imports.is_empty() { return compile_modules([source.clone()])? }
     let rules: Vec<Rule> = []
     while !peek(p).is_empty() { rule(mut p, mut rules)? }
+    lower_paths(mut rules)?
     add_parents(mut rules)
     let policy = Policy { package_name, rules }
     validate(mut policy)?
@@ -578,6 +602,7 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
             rules.push(linked)
         }
     }
+    lower_paths(mut rules)?
     add_parents(mut rules)
     let policy = Policy { package_name: packages[0].clone(), rules, roots }
     validate(mut policy)?
@@ -587,7 +612,7 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
 // A keyed rule with no matches evaluates to an empty object. It can
 // coexist with fields contributed by other clauses or sibling modules.
 priv fn empty_object(move name: str, line: u64) -> Rule {
-    Rule { name, line, keyed: true, partial: false, fallback: false,
+    Rule { name, line, branch: true, keyed: true, partial: false, fallback: false,
         head: .Literal(.Null), body: [.Check(false, .Literal(boolean(false)))] }
 }
 
@@ -609,7 +634,7 @@ priv fn add_parents(mut rules: Vec<Rule>) {
             }
             if seen.insert(name.clone()) {
                 let head = Expr.Apply("#entry", [.Literal(string(field)), .Qualified(name.clone())])
-                parents.push(Rule { name: parent.clone(), head, line: rule.line, keyed: true, partial: false, fallback: false, body: [] })
+                parents.push(Rule { name: parent.clone(), head, line: rule.line, branch: true, keyed: true, partial: false, fallback: false, body: [] })
             }
             parent = name
         }

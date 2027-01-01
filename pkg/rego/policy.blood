@@ -27,6 +27,7 @@ pub struct Options {
     pub now_ns: Option<i64> = .None
     pub strict_builtin_errors: bool = false
     pub detailed_conflicts: bool = false
+    pub merge_base_data: bool = false
 }
 
 priv enum Expr {
@@ -42,6 +43,7 @@ priv enum Expr {
 
 priv enum Step {
     At(u64)
+    Declare(Vec<str>)
     Modified(Vec<Step>, Vec<Expr>)
     Unify(Expr, Expr)
     Bind(str, Expr)
@@ -57,6 +59,8 @@ priv struct Rule {
     partial: bool
     set_result: bool = false
     keyed: bool = false
+    tree: bool = false
+    branch: bool = false
     alternative: bool = false
     params: Vec<str> = []
     head: Expr
@@ -68,6 +72,10 @@ pub struct Policy {
     pub package_name: str
     priv rules: Vec<Rule>
     priv keyed: Set<str> = Set.new()
+    priv set_parents: Set<str> = Set.new()
+    priv sets: Set<str> = Set.new()
+    priv branches: Set<str> = Set.new()
+    priv trees: Set<str> = Set.new()
     priv roots: Set<str> = Set.new()
 }
 

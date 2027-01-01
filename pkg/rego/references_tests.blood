@@ -1,0 +1,97 @@
+namespace rego
+
+test "dynamic rule paths join static siblings and keep typed intermediate keys" {
+    let policy = compile(r#"package access
+        by_team[t].roles[r] := true if { some t, roles in input; some r in roles }
+        by_team.ops.roles.read := true
+        keys[t][n] := v if { some t, roles in input; some n, v in roles }
+        answer := [keys.ops[0], object.get(keys, ["ops", 1], "missing"), sort(object.keys(keys.ops))]
+        missing := keys.ops["0"]
+    "#)?
+    let input = std.json.Value.parse(r#"{"ops":["read","write"],"qa":["read"]}"#)?
+    assert (query(policy, "data.access.by_team.ops.roles", input)? ?? .Null).encode() == r#"{"read":true,"write":true}"#
+    assert (query(policy, "data.access.keys.qa", input)? ?? .Null).encode() == r#"{"0":"read"}"#
+    assert (query(policy, "data.access.answer", input)? ?? .Null).encode() == r#"["read","write",[0,1]]"#
+    assert query(policy, "data.access.missing", input)?.is_none()
+    assert (try evaluate(policy, "data.access.keys", input, std.json.Value.parse("{}")?, 5)) is .Err(.Limit)
+}
+
+test "set leaves support membership, enumeration and dynamic type checks" {
+    let policy = compile(r#"package test
+        roles[k].members contains u if { some k, users in input; some u in users }
+        roles.ops.members contains "Ada"
+        names := [user | roles.ops.members[user]]
+        check := [is_set(roles.ops.members), is_array(roles.ops.members), type_name(roles.ops.members)]
+        a.b contains 1
+        p := is_array(a[input])
+        s := [is_set(a[input]), type_name(a[input]), a[input][1]]
+    "#)?
+    let input = std.json.Value.parse(r#"{"ops":["Sue","Ada","Sue"]}"#)?
+    assert (query(policy, "data.test.roles.ops.members.Ada", input)? ?? .Null).as_str() == .Some("Ada")
+    assert query(policy, "data.test.roles.ops.members.X", input)?.is_none()
+    assert (query(policy, "data.test.names", input)? ?? .Null).encode() == r#"["Ada","Sue"]"#
+    assert (query(policy, "data.test.check", input)? ?? .Null).encode() == r#"[true,false,"set"]"#
+    assert (query(policy, "data.test.p", string("b"))? ?? .Null).as_bool() == .Some(false)
+    assert (query(policy, "data.test.s", string("b"))? ?? .Null).encode() == r#"[true,"set",1]"#
+}
+
+test "overlapping paths conflict independently of module order and object contents" {
+    let data = std.json.Value.parse("{}")?
+    let a = "package project\nmembers[input].write := {\"qa\": true}"
+    for source in ["members.ops.write.qa := true", "members.ops.write := false", "members.ops.write contains 1"] {
+        let b = "package project\n$source"
+        for policy in [compile_modules([a.clone(), b.clone()])?, compile_modules([b, a.clone()])?] {
+            assert (try query(policy, "data.project.members", string("ops"))) is .Err(.Conflict(_))
+            let options = Options { detailed_conflicts: true }
+            assert (try evaluate_with_options(policy, "data.project.members", .Some(string("ops")), data, options))
+                is .Err(.Evaluation { code: "eval_conflict_error", line: 2, module_index: 1, .. })
+        }
+    }
+    assert (try compile("package a\np[k].x := p[k] if k := 1")).is_err()
+}
+
+test "merged base data contributes sibling fields once and keeps direct rule values" {
+    let policy = compile_modules([
+        "package catalog.services\nports contains port if port := data.catalog.services.config[_]\nstatus := true",
+        "package test\nnames := sort([key | data.catalog[key].config])\nroles := [x | data.catalog.services[input][x]]",
+        "package catalog.empty",
+    ])?
+    let data = std.json.Value.parse(r#"{"catalog":{"services":{"config":[80,443],"status":false},"other":{"config":[]}}}"#)?
+    let options = Options { merge_base_data: true }
+    assert (try evaluate(policy, "data.test.names", .Null, data, 1000)) is .Err(.InvalidData)
+    assert (evaluate_with_options(policy, "data.test.names", .None, data, options)? ?? .Null).encode() == r#"["other","services"]"#
+    assert (evaluate_with_options(policy, "data.test.roles", .Some(string("ports")), data, options)? ?? .Null).encode() == "[80,443]"
+    let doc = evaluate_with_options(policy, "data.catalog", .None, data, options)? ?? .Null
+    assert doc.get("empty")?.encode() == "{}"
+    assert doc.get("services")?.get("status")?.as_bool() == .Some(false)
+    assert (evaluate_with_options(policy, "data.catalog.services.status", .None, data, options)? ?? .Null).as_bool() == .Some(true)
+    assert (evaluate_with_options(policy, "data", .None, data, options)? ?? .Null).get("catalog")?.encode() == doc.encode()
+}
+
+test "declared variables join indices and computed object patterns bind values" {
+    let policy = compile(r#"package t
+        labels contains label if {
+            some i, k
+            k = input[i]
+            {k: [i]} = {k: [v]}
+            label := [k, v]
+        }
+        foo["bar"](x) := x + 1
+        x := foo.bar(2)
+    "#)?
+    let input = std.json.Value.parse(r#"["a","b"]"#)?
+    assert (query(policy, "data.t.labels", input)? ?? .Null).encode() == r#"[["a",0],["b",1]]"#
+    assert (query(policy, "data.t.x", input)? ?? .Null).encode() == "3"
+    for body in ["some x; true", "some i; some i; input[i]", "some input; input[0]", "some i; not input[i]"] {
+        assert (try compile("package t\np if { $body }")).is_err()
+    }
+}
+
+test "negated equality checks a later binding without introducing one" {
+    for prefix in ["", "import future.keywords.not\n"] {
+        let policy = compile("package t\n${prefix}value := x if { not x = input; x = 2 }")?
+        assert query(policy, "data.t.value", std.json.Value.from_i64(2))?.is_none()
+        assert (query(policy, "data.t.value", .Null)? ?? .Null).encode() == "2"
+        assert (try compile("package t\n${prefix}bad if not x = input")).is_err()
+    }
+}

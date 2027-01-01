@@ -16,7 +16,10 @@ from decisions import EVAL_ERROR, UNDEFINED, canonical, decode, matches_error
 
 REVISION = "7c0ba9de299900febb624e46c8255fdf97847b12"
 BASELINE = Path(__file__).with_name("passing.txt")
-QUERY = re.compile(r"(data(?:\.\w+)+)\s*=\s*(\w+)")
+QUERY = re.compile(r"(data(?:\.\w+)*)\s*=\s*(\w+)")
+# Capture variables from the query itself, independently of expected rows.
+INDEX_QUERY = re.compile(r"data(?:\.\w+)+\[(\w+)\](?:\.\w+)*\s*=\s*(\w+)")
+GROUND_CALL = re.compile(r"data(?:\.\w+)+\(([^()]*)\)")
 ASSIGNMENT = re.compile(r"([a-zA-Z_]\w*)\s*=\s*[^=;][^;]*")
 FUNCTION_QUERY = re.compile(r"(data(?:\.\w+)+\([^;]*\))\s*=\s*(\w+)")
 OUTPUT_CALL = re.compile(r"[\w.]+\(.*?,\s*([a-zA-Z_]\w*)\)")
@@ -49,6 +52,35 @@ def inventory(checkout):
     return cases
 
 
+def bindings(query):
+    """Return all outputs for the additional query forms we can project."""
+    index = INDEX_QUERY.fullmatch(query)
+    if index and index[1] not in {"true", "false", "null"} and index[1].isidentifier():
+        return [index[1], index[2]]
+    call = GROUND_CALL.fullmatch(query)
+    if call:
+        try:
+            json.loads(f"[{call[1]}]")
+        except ValueError:
+            return None
+        return []
+    interpolation = re.fullmatch(r'(\w+)\s*=\s*\$".*"', query)
+    if interpolation:
+        return [interpolation[1]]
+    names = []
+    for clause in query.split(";"):
+        if match := QUERY.fullmatch(clause.strip()):
+            name = match[2]
+        elif match := ASSIGNMENT.fullmatch(clause.strip()):
+            name = match[1]
+        else:
+            return None
+        if not name.isidentifier() or name in {"data", "input", "_", "true", "false", "null"}:
+            return None
+        names.append(name)
+    return sorted(set(names)) if len(names) > 1 else None
+
+
 def evaluate(binary, root, case):
     error = "want_error" in case or "want_error_code" in case
     if not error and "want_result" not in case:
@@ -60,6 +92,7 @@ def evaluate(binary, root, case):
             json.loads(case["input_term"])
         except json.JSONDecodeError:
             return "outside: Rego input", ""
+    result_set = False
     match = QUERY.fullmatch(case["query"])
     rows = case.get("want_result", [])
     modules = case.get("modules") or ["package conformance\n"]
@@ -75,19 +108,34 @@ def evaluate(binary, root, case):
         call = FUNCTION_QUERY.fullmatch(query)
         if not package or "__conformance_result" in module:
             return "outside: query", ""
-        if call:
+        indexed = re.fullmatch(r"(data(?:\.\w+)+\[(.+)\])\s*=\s*(\w+)", query)
+        if indexed:
+            try:
+                json.loads(indexed[2])
+            except ValueError:
+                indexed = None
+        if indexed:
+            binding = indexed[3]
+            module += f"\n__conformance_result := {indexed[1]}\n"
+        elif call:
             binding = call[2]
             module += f"\n__conformance_result := {call[1]}\n"
         elif projection and projection[1] not in {"input", "data"}:
             binding = projection[1]
             module += f"\n__conformance_result := {binding} if {{ {query} }}\n"
+        elif (names := bindings(query.strip())) is not None:
+            fields = ", ".join(f'"{name}": {name}' for name in names)
+            module += f"\n__conformance_result := [{{{fields}}} | {query.strip()}]\n"
+            result_set = True
         elif error and not case.get("modules") and ";" not in query:
             binding = "__result"
             module += f"\n__conformance_result := {query}\n"
         else:
             return "outside: query", ""
         path = f"data.{package[1]}.__conformance_result"
-    if binding == "input" or binding.isdecimal():
+    if result_set:
+        expected = rows
+    elif binding == "input" or binding.isdecimal():
         # A ground equality produces a success row with no variable bindings.
         # Run the equality in Blood, including any nested path dereferences.
         package = re.search(r"(?m)^package\s+([\w.]+)", module)
@@ -103,6 +151,8 @@ def evaluate(binary, root, case):
     policy = root / "test-0.rego"
     policy.write_text(module)
     args = [binary]
+    if case.get("data"):
+        args.append("--merge-base-data")
     if case.get("strict_error"):
         args.append("--strict-builtin-errors")
     args.extend([policy, path])
@@ -144,7 +194,7 @@ def evaluate(binary, root, case):
     if error:
         return "mismatch", f"expected an error, got {result.stdout.strip()}"
     actual = UNDEFINED if result.stdout.strip() == "undefined" else decode(result.stdout)
-    sort = case.get("sort_bindings", False)
+    sort = result_set or case.get("sort_bindings", False)
     if canonical(actual, sort) != canonical(expected, sort):
         return "mismatch", f"expected {canonical(expected, sort)}, got {canonical(actual, sort)}"
     return "pass", ""

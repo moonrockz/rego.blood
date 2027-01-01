@@ -16,8 +16,11 @@ def run(*command):
     return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
 
 
-def compare(binary, policy, query, path, data=None, *, partial=False, modules=()):
-    blood = [binary, policy, query, path]
+def compare(binary, policy, query, path, data=None, *, partial=False, modules=(), merge=False):
+    blood = [binary]
+    if merge:
+        blood.append("--merge-base-data")
+    blood.extend([policy, query, path])
     opa = ["opa", "eval", "--format=json", "-d", policy, "-i", path]
     if data:
         blood.append(data)
@@ -297,6 +300,37 @@ def main(binary, root):
     for text, key in (("", ""), ("abc", "ABC"), ("å月", "🌙"), ("a" * 127, "z" * 200)):
         path.write_text(json.dumps(dict(text=text, key=key)))
         compare(binary, policy, "data.digest.result", path)
+        count += 1
+
+    policy.write_text("""package teams
+        roles[team].members contains name if {
+            some team, names in input
+            some name in names
+        }
+        roles.ops.members contains "Ada"
+        grants[team][i] := name if {
+            some team, names in input
+            some i
+            name := names[i]
+        }
+        flags := [is_set(roles.ops.members), is_array(roles.ops.members), type_name(roles.ops.members)]
+        first := grants.ops[0]
+    """)
+    for teams in ({}, {"ops": ["Sue", "Ada", "Ada"]}, {"ops": ["Bob"], "qa": ["Eva"]}):
+        path.write_text(json.dumps(teams))
+        for rule in ("roles", "roles.ops.members.Ada", "grants", "flags", "first"):
+            compare(binary, policy, f"data.teams.{rule}", path)
+            count += 1
+
+    policy.write_text("""package inventory
+        names := sort([key | data.catalog[key].metadata])
+    """)
+    catalog = root / "catalog.rego"
+    catalog.write_text("package catalog.api\nactive := true\n")
+    data = root / "catalog.json"
+    data.write_text('{"catalog":{"api":{"metadata":1},"cli":{"metadata":2}}}')
+    for query in ("data.inventory.names", "data.catalog", "data"):
+        compare(binary, policy, query, path, data, modules=(catalog,), merge=True)
         count += 1
 
     # Each of these is undefined in default mode. Strict mode must identify

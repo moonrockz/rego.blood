@@ -110,10 +110,11 @@ blood run eval.main -- "$dir/gate.rego" data.launch.allow "$dir/request.json" "$
 > and tokens out of the playground. Do not use these built-ins for production authentication.
 
 The CLI accepts `POLICY.rego data.package.rule INPUT.json [DATA.json [MORE.rego ...]]`.
-A package path such as `data.access` returns its defined documents and omits functions.
+Query `data` for the entire document, including base data. A package path such as `data.access` returns its defined documents and omits functions.
 Supply a file containing `{}` for empty base data when passing extra modules.
 Place `--strict-builtin-errors` before the first policy path to report supported
-built-in failures. Pass `--no-input` in place of the input file to leave input undefined. Exit 0
+built-in failures. Use `--merge-base-data` to combine trusted base data and linked packages.
+Pass `--no-input` in place of the input file to leave input undefined. Exit 0
 means evaluation succeeded, including a false decision or the unquoted word
 `undefined`. Exit 1 reports errors on stderr. Exit 2 indicates incorrect usage.
 
@@ -168,6 +169,14 @@ test "only reviewers may approve" {
   failures as `rego.Error.Evaluation` instead of treating them as undefined.
   Set `detailed_conflicts: true` for OPA-style conflict diagnostics. Both flags
   default to false. Existing entry points retain `Conflict(name)`.
+- To share a root between trusted base data and policy documents, link the
+  sources with `compile_modules` and set `merge_base_data: true`. This defaults
+  to false. Package reads recursively combine objects and enumerate shared keys
+  once. Avoid defining a rule and a base value at the same path. In this mode,
+  package reads favor the base value on a collision, while a direct reference
+  to a declared rule reads the rule. The upstream evaluator fixture covers
+  this package behavior. The standalone OPA CLI can reject such a collision
+  during compilation.
 - All four evaluators return `Option<std.json.Value>` and can fail with `rego.Error`. A
   declared complete rule with no matching definition or default returns
   `.None`. JSON null returns `.Some(.Null)`. A partial set yields an array of
@@ -188,8 +197,8 @@ unsupported calls still return undefined or a library-specific error.
 | Area | Supported forms |
 | --- | --- |
 | Modules | Dotted packages, `import data` paths and aliases, optional `import rego.v1`, ASCII identifiers, `#` comments |
-| Rules | Complete values, dotted heads, defaults, multiple clauses, `if`, ordered `else`, `contains` partial sets, keyed object rules, functions with named, wildcard, literal or structural parameters |
-| Bodies | Ordered `:=` bindings, `=` with name, array and object patterns, function output operands, `some` and `every` over values or key/value pairs, `not`, comparisons and `in` |
+| Rules | Complete values, dotted and nested reference heads, defaults, multiple clauses, `if`, ordered `else`, `contains` partial sets, keyed object rules, functions with named, wildcard, literal or structural parameters |
+| Bodies | Ordered `:=` bindings, `=` with name, array and object patterns, function output operands, `some i` declarations, `some` and `every` over values or key/value pairs, `not`, comparisons and `in` |
 | Logic | Import `future.keywords.and` or `future.keywords.or` for logical conditions. Blocks have local bindings. `and` binds more tightly than `or` |
 | Comprehensions | Arrays, sets and objects with string keys, including nested queries over outer variables |
 | Values | JSON null, booleans, strings, integers and decimals with optional exponents, arrays, objects with quoted or computed string keys, set literals and `set()` |
@@ -218,6 +227,26 @@ unsupported calls still return undefined or a library-specific error.
 | Formatting | Quoted and raw multiline strings, interpolation such as `$"Hello {input.name}"`, `format_int`, `sprintf` with %s, %d, %x, %X, %v, %f, %%, width and selected precision formats |
 | Types | `type_name`, `is_string`, `is_number`, `is_boolean`, `is_array`, `is_object`, `is_null`, `is_set` on JSON values |
 
+### Nested reference heads
+
+```rego
+package teams
+
+roles[team].members contains user if {
+    some team, users in input
+    some user in users
+}
+
+roles.ops.members contains "Ada"
+```
+
+For `{"ops":["Ada","Sue"],"qa":["Ali"]}`, `data.teams.roles.ops.members`
+returns `["Ada","Sue"]`. Query `data.teams.roles.ops.members.Sue` for
+membership by value. Static and dynamic heads can contribute to the same
+document. Unequal values at one path and attempts to extend a complete
+leaf raise conflicts. Direct references preserve typed keys and set
+membership. Aliasing a whole parent can lose the types of its nested fields.
+
 Free indexes in a rule head enumerate results. For example, `answer := input[_]`
 returns undefined for an empty array and raises a conflict for different answers.
 Direct indexing and key enumeration of keyed rules preserve numeric and boolean
@@ -231,7 +260,7 @@ Two bound operands are compared. Reusing an index name joins on the same key.
 Each `[_]` scans independently. Use sets for membership, indexing by value,
 equality, iteration and aggregates. Sets are distinct from arrays during
 evaluation and become arrays on JSON export. Functions accept JSON values.
-Use dotted references to read set fields directly. Missing references and most built-in type
+Missing references and most built-in type
 mismatches yield undefined. Metadata comments are ignored.
 
 Numeric comparisons and arithmetic use exact decimal digits and Blood big
@@ -306,8 +335,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,249 of 2,538 cases in OPA 1.23.0, including 2,012 decision cases and
-237 expected errors. Another 265 are rejected and 24 are outside the adapter.
+2,301 of 2,538 cases in OPA 1.23.0, including 2,059 decision cases and
+242 expected errors. Another 226 are rejected. The remaining 11 use non-JSON Rego input terms.
 
 ## Website
 

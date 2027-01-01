@@ -5,6 +5,8 @@ priv struct Scope {
     fallback: bool
     locals: Set<str> = Set.new()
     functions: Map<str, u64> = Map.new()
+    branches: Set<str> = Set.new()
+    constants: Map<str, str> = Map.new()
     sets: Set<str> = Set.new()
     bound: Set<str> = Set.new()
     dependencies: Set<str> = Set.new()
@@ -38,13 +40,14 @@ priv fn infer_sets(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) {
 priv fn returns_set(rule: Rule, kinds: Map<str, bool>) -> bool {
     if rule.partial { return true }
     let scope = Scope { line: rule.line, fallback: false }
+    for param in rule.params { let _ = scope.locals.insert(param.clone()) }
     if rule.head is .Name(_) || rule.head is .Apply(_, _) { infer_sets(rule.body, mut scope, kinds) }
     set_expr(rule.head, scope, kinds)
 }
 
 priv fn set_expr(expr: Expr, scope: Scope, kinds: Map<str, bool>) -> bool {
     match expr {
-        .Name(name) => scope.sets.contains(name) || (kinds.get(name) ?? false),
+        .Name(name) => scope.sets.contains(name) || (!scope.locals.contains(name) && (kinds.get(name) ?? false)),
         .Qualified(name) => kinds.get(name) ?? false,
         .Apply(op, args) => set_operation(op) || (op == "-" && set_expr(args[0], scope, kinds)),
         .Query(op, _, _, _) => set_operation(op),
@@ -76,6 +79,13 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                     if kinds.contains(root) { prefix = i + 1 }
                 }
                 let base = std.text.join(path.slice(0, prefix), ".")
+                // A missing sibling of a virtual document is a base path.
+                // Reading the entire parent here would add a false cycle.
+                if base.starts_with("@") && scope.branches.contains(base) {
+                    let value = Expr.Name("data")
+                    for part in name[1..].clone().split(".") { value = .Apply("data-index", [value, .Literal(string(part))]) }
+                    return value
+                }
                 let value = if expr is .Qualified(_) { Expr.Qualified(base) } else { Expr.Name(base) }
                 for i in prefix..path.len() {
                     value = .Apply("index", [value, .Literal(string(path[i].clone()))])
@@ -88,7 +98,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
         .Query(kind, args, steps, names) => {
             // A closed comprehension is legal in a default. Its local scope
             // can read input and base data when the fallback is evaluated.
-            let nested = Scope { line: scope.line, fallback: false, functions: scope.functions.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
+            let nested = Scope { line: scope.line, fallback: false, functions: scope.functions.clone(), branches: scope.branches.clone(), constants: scope.constants.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
             let mode = kind.clone()
             let head = Expr.Literal(boolean(true))
             if kind == "every" {
@@ -98,6 +108,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                     if name == "input" || name == "data" || kinds.contains(name) || !nested.bound.insert(name.clone()) {
                         fail invalid(scope.line, "Invalid every binding")
                     }
+                    let _ = nested.constants.remove(name)
                     let _ = nested.locals.insert(name.clone())
                     let _ = nested.sets.remove(name)
                 }
@@ -109,6 +120,19 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
         },
         .Apply(op, args) => {
             if scope.fallback { fail invalid(scope.line, "Expected a constant default") }
+            if op == "#root" {
+                // Resolve known roots before dependency checking. An arbitrary
+                // computed root could refer back to the current document.
+                let root = match args[0] {
+                    .Literal(v) => v.as_str() ?? fail invalid(scope.line, "Expected a string root"),
+                    .Name(n) => scope.constants.get(n) ?? fail invalid(scope.line, "Expected a constant root"),
+                    _ => fail invalid(scope.line, "Expected a constant root"),
+                }
+                if !root.contains(".") && kinds.contains("@$root") {
+                    return resolve(.Qualified("@$root"), mut scope, kinds, context)?
+                }
+                return .Apply("data-index", [.Name("data"), .Literal(string(root))])
+            }
             if op == "#with" {
                 let changes = resolve_changes(args.slice(0, args.len() - 1), mut scope, kinds)?
                 changes.push(resolve(args[args.len() - 1], mut scope, kinds, context)?)
@@ -256,6 +280,14 @@ priv fn destructure(pattern: Expr, source: Expr, mut scope: Scope, kinds: Map<st
                 destructure(items[i], child, mut scope, kinds, mut body)?
             }
         }
+    } else if pattern is .Apply(op, entries) && op == "#object" {
+        // A computed key must already be bound. Use it to select the
+        // corresponding source value, then unify the value pattern.
+        for entry in entries {
+            let .Array(pair) = entry else { fail .Format }
+            let child = Expr.Apply("index", [source.clone(), pair[0].clone()])
+            destructure(pair[1], child, mut scope, kinds, mut body)?
+        }
     } else if pattern is .Object(fields, items) {
         for i in 0..items.len() {
             if source is .Object(names, values) {
@@ -273,8 +305,31 @@ priv fn destructure(pattern: Expr, source: Expr, mut scope: Scope, kinds: Map<st
 priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) -> Vec<Step> fails { Error } {
     let body: Vec<Step> = []
     let markers = 0u64
+    let declared: Set<str> = Set.new()
+    let deferred: Vec<Step> = []
+    let source_line = scope.line
     for original in steps {
-        if original is .At(_) { markers += 1; body.push(original.clone()); continue }
+        if original is .At(n) { source_line = n; markers += 1; body.push(original.clone()); continue }
+        // Negative equality cannot introduce bindings. If a bare operand
+        // is still free, check it after the positive clauses have run.
+        if original is .Check(negated, expr) && negated && expr is .Apply(op, args) && op == "==" &&
+            (fresh(args[0], scope, kinds).is_some() || fresh(args[1], scope, kinds).is_some()) {
+            deferred.push(.At(source_line))
+            deferred.push(original.clone())
+            continue
+        }
+        if original is .Declare(names) {
+            for name in names {
+                if name.contains(".") || name == "data" || name == "input" || kinds.contains(name) ||
+                    scope.bound.contains(name) || !declared.insert(name.clone()) {
+                    fail invalid(scope.line, "Invalid variable declaration '$name'")
+                }
+                let _ = scope.constants.remove(name)
+                let _ = scope.locals.remove(name)
+                let _ = scope.sets.remove(name)
+            }
+            continue
+        }
         if original is .Modified(inner, changes) {
             let resolved = resolve_changes(changes, mut scope, kinds)?
             // Evaluate the replacements once in the outer environment.
@@ -319,7 +374,7 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) ->
             }
         }
         let lowered: Step = match step {
-            .At(_) | .Modified(_, _) => fail .Format,
+            .Declare(_) | .At(_) | .Modified(_, _) => fail .Format,
             .Unify(left, right) => {
                 scans(left, mut scope, kinds, mut body)?
                 scans(right, mut scope, kinds, mut body)?
@@ -348,6 +403,8 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) ->
                 if name == "input" || name == "data" || kinds.contains(name) || !scope.bound.insert(name.clone()) {
                     fail invalid(scope.line, "Duplicate or reserved binding '$name'")
                 }
+                let _ = scope.constants.remove(name)
+                if !each && expr is .Literal(v) && v.as_str() is .Some(field) { scope.constants.insert(name.clone(), field.clone()) }
                 let as_set = set_expr(expr, scope, kinds)
                 let _ = scope.locals.insert(name.clone())
                 let _ = scope.sets.remove(name)
@@ -357,9 +414,17 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) ->
                     body.push(.Bind(name.clone(), value))
                 }
             },
-            .At(_) | .Modified(_, _) | .Unify(_, _) => fail invalid(scope.line, "Unresolved unification"),
+            .Declare(_) | .At(_) | .Modified(_, _) | .Unify(_, _) => fail invalid(scope.line, "Unresolved unification"),
         }
         if body.len() > 128 + markers { fail .Limit }
+    }
+    for step in deferred {
+        if step is .Check(_, expr) { body.push(.Check(true, resolve(expr, mut scope, kinds, .Predicate)?)) }
+        else { markers += 1; body.push(step.clone()) }
+    }
+    if body.len() > 128 + markers { fail .Limit }
+    for name in declared.items_view() {
+        if !scope.bound.contains(name) { fail invalid(scope.line, "Unbound variable '$name'") }
     }
     body
 }
@@ -368,7 +433,7 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) ->
 /// clauses for one document must be acyclic, even unreachable clauses.
 priv fn validate(mut policy: Policy) fails { Error } {
     let kinds: Map<str, bool> = Map.new()
-    let set_parents: Set<str> = Set.new()
+    let declared: Set<str> = Set.new()
     let defaults: Set<str> = Set.new()
     let functions: Map<str, u64> = Map.new()
     let partials: Set<str> = Set.new()
@@ -378,6 +443,9 @@ priv fn validate(mut policy: Policy) fails { Error } {
             fail invalid(rule.line, "Inconsistent rule definitions")
         }
         if rule.keyed { let _ = policy.keyed.insert(rule.name.clone()) }
+        if rule.tree { let _ = policy.trees.insert(rule.name.clone()) }
+        if rule.branch { let _ = policy.branches.insert(rule.name.clone()) }
+        else { let _ = declared.insert(rule.name.clone()) }
         if rule.partial { let _ = partials.insert(rule.name.clone()) }
         if !rule.params.is_empty() {
             if builtin_arity(rule.name).is_some() { fail invalid(rule.line, "Cannot redefine built-in") }
@@ -388,6 +456,9 @@ priv fn validate(mut policy: Policy) fails { Error } {
             fail invalid(rule.line, "Duplicate default for '${rule.name}'")
         }
     }
+    // A dynamic keyed rule may also have static siblings. Its missing
+    // fields must still be looked up in the rule before consulting data.
+    for name in declared.items_view() { let _ = policy.branches.remove(name) }
     loop {
         let changed = false
         for rule in policy.rules {
@@ -401,16 +472,17 @@ priv fn validate(mut policy: Policy) fails { Error } {
     for rule in mut policy.rules {
         rule.set_result = kinds.get(rule.name) ?? false
         if rule.set_result && !rule.params.is_empty() { fail invalid(rule.line, "Unsupported set-valued function") }
-        if rule.set_result && rule.name.contains(".") {
+        if rule.set_result { let _ = policy.sets.insert(rule.name.clone()) }
+        if (rule.set_result || rule.tree) && rule.name.contains(".") {
             let parts = rule.name.split(".")
-            for i in 1..parts.len() { let _ = set_parents.insert(std.text.join(parts.slice(0, i), ".")) }
+            for i in 1..parts.len() { let _ = policy.set_parents.insert(std.text.join(parts.slice(0, i), ".")) }
         }
     }
     let edges: Map<str, Vec<str>> = Map.new()
     for rule in mut policy.rules {
-        let scope = Scope { line: rule.line, fallback: rule.fallback, functions: functions.clone() }
+        let scope = Scope { line: rule.line, fallback: rule.fallback, functions: functions.clone(), branches: policy.branches.clone() }
         for name in rule.params.clone() {
-            if name == "input" || name == "data" || kinds.contains(name) || !scope.locals.insert(name.clone()) {
+            if name == "input" || name == "data" || !scope.locals.insert(name.clone()) {
                 fail invalid(rule.line, "Duplicate or reserved function parameter")
             }
             let _ = scope.bound.insert(name.clone())
@@ -429,13 +501,7 @@ priv fn validate(mut policy: Policy) fails { Error } {
         if !rule.partial && set_expr(rule.head, scope, kinds) != rule.set_result {
             fail invalid(rule.line, "Mixed set and value results")
         }
-        // Nested set fields are converted to arrays only for JSON export.
-        // A dynamic read of the parent would lose the field's Rego type.
-        let exporting = rule.head is .Apply(op, _) && op == "#entry"
         for name in scope.dependencies.items_view() {
-            if !exporting && set_parents.contains(name) {
-                fail invalid(rule.line, "Reference the set field of '$name' directly")
-            }
             edges.push_entry(rule.name.clone(), name.clone())
         }
     }

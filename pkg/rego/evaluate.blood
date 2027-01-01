@@ -61,11 +61,22 @@ priv fn evaluate_expr(policy: Policy, mut state: Evaluation, locals: Map<str, st
             .Some(.Object { keys: keys.clone().items, values: values.items })
         },
         .Array(args) | .Apply(_, args) => {
-            // Read the original key terms before converting to a JSON object.
+            // Resolve direct paths before converting set leaves and typed
+            // object keys to the JSON representation of their parent.
+            if expr is .Apply(op, _) && !state.mocks.contains(op) &&
+                (op == "index" || op == "keys" || op == "object.keys" || op == "object.get" ||
+                    op == "is_array" || op == "is_set" || op == "type_name") &&
+                (!policy.trees.is_empty() || !policy.set_parents.is_empty()) {
+                let indices: Vec<Expr> = []
+                let root = reference_root(args[0], mut indices)
+                if (policy.trees.contains(root) || policy.set_parents.contains(root)) && !state.overrides.contains(root) && !locals.contains(root) {
+                    return read_path(policy, mut state, locals, root, indices, op, args, depth + 1)?
+                }
+            }
             if expr is .Apply(op, _) && (op == "index" || op == "keys" || op == "object.keys" || op == "object.get") && !state.mocks.contains(op) {
                 let source = args[0]
                 let name = match source { .Name(n) | .Qualified(n) => n.clone(), _ => "" }
-                if policy.keyed.contains(name) && !state.overrides.contains(name) {
+                if policy.keyed.contains(name) && !state.overrides.contains(name) && !locals.contains(name) {
                     let rows = cached_result(policy, mut state, name, depth + 1)? ?? return .None
                     return read_entries(policy, mut state, locals, op, members(rows), args, depth + 1)?
                 }
@@ -165,7 +176,7 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
     for i in start..rule.body.len() {
         match rule.body[i] {
             .At(n) => source_line = n,
-            .Modified(_, _) | .Unify(_, _) => fail invalid(rule.line, "Unresolved unification"),
+            .Declare(_) | .Modified(_, _) | .Unify(_, _) => fail invalid(rule.line, "Unresolved unification"),
             .Check(negated, expr) => {
                 let result = evaluate_at(policy, mut state, locals, expr, depth + 1, rule, source_line)?
                 if holds(result) == negated { return }
@@ -196,7 +207,12 @@ priv fn solve(policy: Policy, mut state: Evaluation, rule: Rule, start: u64, mov
     for previous in answers.values {
         tick(mut state, depth)?
         if compare(previous, value) == .Equal { return }
-        if rule.keyed {
+        if rule.tree {
+            if path_conflict(previous, value)? {
+                if !state.options.detailed_conflicts { fail .Conflict(rule.name.clone()) }
+                fail .Evaluation { code: "eval_conflict_error", message: "object keys must be unique", module_index: rule.module_index, line: rule.line }
+            }
+        } else if rule.keyed {
             let key = value.at(0) ?? fail .Format
             if compare(key, previous.at(0) ?? fail .Format) == .Equal {
                 let field = key.as_str() ?? key.encode()
@@ -252,6 +268,7 @@ priv fn document(policy: Policy, mut state: Evaluation, name: str, depth: u64, e
     if state.overrides.lookup(name) is .Some(value) { return .Some(value.clone()) }
     let result = cached_result(policy, mut state, name, depth)?
     if policy.keyed.contains(name) && result is .Some(rows) {
+        if policy.trees.contains(name) { return project_tree(mut state, members(rows), [], "index", export_keys, depth)? }
         return .Some(object_pairs(members(rows), state.options.detailed_conflicts, export_keys)?)
     }
     result
@@ -260,6 +277,16 @@ priv fn document(policy: Policy, mut state: Evaluation, name: str, depth: u64, e
 priv fn cached_result(policy: Policy, mut state: Evaluation, name: str, depth: u64) -> Option<std.json.Value> fails { Error } {
     if state.cache.lookup(name) is .Some(cached) { return cached.clone() }
     let result = invoke(policy, mut state, name, [], depth)?
+    if state.options.merge_base_data && policy.branches.contains(name) && result is .Some(rows) {
+        let path = if name.starts_with("@") { name[1..].clone() } else { "${policy.package_name}.$name" }
+        if base_at(state.data, path) is .Some(base) && base.is_object() {
+            let doc = object_pairs(members(rows), state.options.detailed_conflicts)?
+            let merged = union_objects(doc, base, mut state.remaining, 0)?
+            let entries: Vec<std.json.Value> = []
+            for key in sorted_keys(merged) { entries.push(array([string(key), merged.get(key) ?? fail .Format])) }
+            result = .Some(array(entries))
+        }
+    }
     state.cache.insert(name.clone(), result.clone())
     result
 }
@@ -287,13 +314,14 @@ priv fn invoke(policy: Policy, mut state: Evaluation, name: str, args: Vec<std.j
     if answers.values.is_empty() && fallback is .Some(i) {
         solve(policy, mut state, policy.rules[i], 0, Map.new(), mut answers, depth + 1)?
     }
+    if policy.trees.contains(name) { answers.values.sort_by { a, b => compare(a, b) } }
     if keyed { return .Some(array(answers.values)) }
     if !answers.partial { return answers.values.get_cloned(0) }
     answers.values.sort_by { a, b => compare(a, b) }
     .Some(array(answers.values))
 }
 
-// The single-module fast path keeps unqualified rule names. Export its
+// Strip the internal prefix from linked roots and export the policy’s
 // top-level documents once, omitting functions and undefined values.
 priv fn package_document(policy: Policy, mut state: Evaluation) -> std.json.Value fails { Error } {
     let fields: Vec<str> = []
@@ -302,7 +330,7 @@ priv fn package_document(policy: Policy, mut state: Evaluation) -> std.json.Valu
     for rule in policy.rules {
         if !rule.params.is_empty() || rule.name.contains(".") || !seen.insert(rule.name.clone()) { continue }
         if document(policy, mut state, rule.name, 1, true)? is .Some(value) {
-            fields.push(rule.name.clone())
+            fields.push(if rule.name.starts_with("@") { rule.name[1..].clone() } else { rule.name.clone() })
             values.push(value.clone())
         }
     }
@@ -320,17 +348,23 @@ pub fn evaluate_optional(policy: Policy, query: str, input: Option<std.json.Valu
     evaluate_with_options(policy, query, input, data, Options { budget })?
 }
 
-/// Select OPA-style diagnostics independently of the step budget and input.
+/// Choose base data merging, diagnostics, a clock instant and the step budget.
 pub fn evaluate_with_options(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options) -> Option<std.json.Value> fails { Error } {
     let prefix = if policy.roots.is_empty() { "data.${policy.package_name}." } else { "data." }
     let package_query = policy.roots.is_empty() && query.starts_with("data.") && !query.ends_with(".") && prefix.starts_with("$query.")
-    if !package_query && !query.starts_with(prefix) { fail .UnknownRule(query.clone()) }
-    if !data.is_object() || data.get_view(policy.package_name.split(".")[0]).is_some() { fail .InvalidData }
-    for root in policy.roots.items_view() { if data.get_view(root).is_some() { fail .InvalidData } }
+    if query != "data" && !package_query && !query.starts_with(prefix) { fail .UnknownRule(query.clone()) }
+    if !data.is_object() { fail .InvalidData }
+    if !options.merge_base_data {
+        if data.get_view(policy.package_name.split(".")[0]).is_some() { fail .InvalidData }
+        for root in policy.roots.items_view() { if data.get_view(root).is_some() { fail .InvalidData } }
+    }
     if input is .Some(doc) { check_document(doc, 0)? }
     check_document(data, 0)?
     let state = Evaluation { input: input.clone(), data: data.clone(), remaining: options.budget, options }
-    if package_query {
+    if query == "data" && !policy.roots.is_empty() {
+        return .Some(union_objects(package_document(policy, mut state)?, data, mut state.remaining, 0)?)
+    }
+    if package_query || query == "data" {
         let value = package_document(policy, mut state)?
         let parts = policy.package_name.split(".")
         let i = parts.len()
@@ -338,6 +372,10 @@ pub fn evaluate_with_options(policy: Policy, query: str, input: Option<std.json.
         while i > count {
             i -= 1
             value = object_pairs([array([string(parts[i]), value])])?
+        }
+        if query == "data" { return .Some(union_objects(value, data, mut state.remaining, 0)?) }
+        if options.merge_base_data && base_at(data, query[5..]) is .Some(base) {
+            value = union_objects(value, base, mut state.remaining, 0)?
         }
         return .Some(value)
     }
@@ -355,12 +393,20 @@ pub fn evaluate_with_options(policy: Policy, query: str, input: Option<std.json.
             as_set = rule.set_result
         }
     }
-    if parent.is_empty() { fail .UnknownRule(target) }
+    if parent.is_empty() {
+        if options.merge_base_data && base_at(data, query[5..]) is .Some(value) { return .Some(value.clone()) }
+        fail .UnknownRule(target)
+    }
     let fields = target[parent.len() + 1..].clone().split(".")
     if fields.contains("") { fail .UnknownRule(target.clone()) }
     let first = 0u64
     let current = if policy.keyed.contains(parent) {
         let rows = cached_result(policy, mut state, parent, 0)? ?? return .None
+        if policy.trees.contains(parent) {
+            let path: Vec<std.json.Value> = []
+            for field in fields { path.push(string(field)) }
+            return project_tree(mut state, members(rows), path, "index", true, 1)?
+        }
         first = 1
         read_entries(policy, mut state, Map.new(), "index", members(rows), [.Name(parent.clone()), .Literal(string(fields[0]))], 1)? ?? return .None
     } else { document(policy, mut state, parent, 0)? ?? return .None }

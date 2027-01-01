@@ -8,6 +8,7 @@ pub struct State {
     path: str
     output: str = ""
     status: str = ""
+    locations: bool = false
 }
 
 pub enum Msg {
@@ -16,6 +17,7 @@ pub enum Msg {
     Input(str)
     Path(str)
     Run
+    ToggleLocations
 }
 
 priv fn sample(index: u64) -> State {
@@ -102,8 +104,10 @@ priv fn evaluate(mut s: State) {
         error => { s.output = "$error"; return },
     }
     let data = std.json.object().finish()
-    let options = rego.Options { random_seed: .Some([0u8; 16]) }
-    let result = rego.evaluate_with_options(policy, s.path.trim(), .Some(input), data, options) catch {
+    let options = rego.Options { random_seed: .Some([0u8; 16]), query_metadata: s.locations }
+    // Preserve leading whitespace so locations match the editor.
+    let source = if s.locations { s.path.clone() } else { s.path.trim().clone() }
+    let result = rego.evaluate_with_options(policy, source, .Some(input), data, options) catch {
         rego.Error.Invalid { line, message } => { s.output = "Query line $line — $message"; return },
         rego.Error.UnknownRule(_) => { s.output = "Unknown rule. Use data.${policy.package_name}.<rule>."; return },
         error => { s.output = "$error"; return },
@@ -127,6 +131,7 @@ priv fn on(mut s: State, move msg: Msg, mut _cmds: web.Cmds<Msg>) {
         .Input(value) => s.input = move value,
         .Path(value) => s.path = move value,
         .Run => { evaluate(mut s); return },
+        .ToggleLocations => { s.locations = !s.locations; evaluate(mut s); return },
     }
     s.status = "pending"
     s.output = "Run to update"
@@ -186,9 +191,15 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
                     attrs: [("rows", "2"), ("spellcheck", "false"), ("autocapitalize", "off"), ("maxlength", "8192")]
                 ) { move text => .Path(move text) }
             }
-            v.div(class: "answer", role: "status") { v =>
-                v.text("Result")
-                v.el("output", class: s.status) { v => v.text(s.output) }
+            v.div(class: "answer") { v =>
+                v.span { v => v.text("Result") }
+                v.el("button", key: "locations", class: "locations") { v =>
+                    v.attr("type", "button")
+                    v.attr("aria-pressed", if s.locations { "true" } else { "false" })
+                    v.on_click(.ToggleLocations)
+                    v.text("Source locations")
+                }
+                v.el("output", class: s.status, role: "status") { v => v.text(s.output) }
             }
         }
     }

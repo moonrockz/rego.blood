@@ -88,3 +88,15 @@ test "multiline queries show matching variables and report query diagnostics" {
     assert t.click("run")
     assert t.state().output == "undefined"
 }
+
+test "source locations use the untrimmed query and toggle back to decisions" {
+    let t = web.TestApp.new(app(), ())?
+    assert t.input("path", "\n  data.access.allow  # check")
+    assert t.click("locations")
+    assert t.state().output == r#"[{"expressions":[{"value":true,"text":"data.access.allow","location":{"row":2,"col":3}}]}]"#
+    assert t.input("path", "input.missing")
+    assert t.click("run")
+    assert t.state().output == "[]"
+    assert t.click("locations")
+    assert t.state().output == "undefined"
+}

@@ -45,7 +45,7 @@ priv fn reference(mut v: web.View<()>) {
     v.div(class: "manual") { v =>
         contents(mut v, "API reference", [
             ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"),
-            ("query", "query"), ("query-expressions", "Expressions and bindings"), ("evaluate", "evaluate"), ("evaluate_optional", "evaluate_optional"),
+            ("query", "query"), ("query-expressions", "Expressions and bindings"), ("query-metadata", "Source locations"), ("evaluate", "evaluate"), ("evaluate_optional", "evaluate_optional"),
             ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("evaluate_with_signer", "evaluate_with_signer"),
             ("evaluate_term_with_signer", "evaluate_term_with_signer"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
             ("collections", "Collections"), ("overrides", "Overrides"), ("limits", "Limits and coverage"),
@@ -136,7 +136,34 @@ test "query a function and collect matching roles" {
 }"##)
             v.p { v => v.text("A query with multiple expressions, visible bindings or a scan returns an array of solutions. Each row lists expression values in evaluation order and the variables bound by that solution. Assignments, successful unifications and negations contribute true. An expression that returns false filters out its row. Wildcards and variables local to comprehensions stay hidden.") }
             snippet(mut v, "result.json", r#"[{"expressions":[true,true],"bindings":{"role":"admin"}}]"#)
-            v.p { v => v.text("Use query_results for a consistent array shape, including [] for no solutions. One match with an empty set has a row whose expressions field is [[]]. Rows retain duplicates. The result omits OPA source text and locations. Use trusted query text and pass request values through input.") }
+            v.p { v => v.text("Use query_results for a consistent array shape, including [] for no solutions. One match with an empty set has a row whose expressions field is [[]]. Rows retain duplicates. Use trusted query text and pass request values through input.") }
+            v.h3(id: "query-metadata") { v => v.text("Source locations") }
+            v.p { v => v.text("Set query_metadata to true or turn on Source locations in the playground. Each solution contains OPA expression objects with value, text and location. The result is an array even for a single decision. Rows omit empty bindings. A query with no solutions returns [].") }
+            snippet(mut v, "locations_tests.blood", r##"namespace shipping
+
+test "locate a decision in a multiline query" {
+    let policy = rego.compile("package access\nallow := false")?
+    let rows = rego.evaluate_with_options(
+        policy, "# Preview\n  data.access.allow", .None,
+        std.json.object().finish(), rego.Options { query_metadata: true }
+    )? ?? .Null
+    let row = rows.at(0) ?? .Null
+    let expressions = row.get("expressions") ?? .Null
+    let expr = expressions.at(0) ?? .Null
+    let location = expr.get("location") ?? .Null
+    assert (expr.get("value") ?? .Null).as_bool() == .Some(false)
+    assert (expr.get("text") ?? .Null).as_str() == .Some("data.access.allow")
+    assert (location.get("row") ?? .Null).encode() == "2"
+    assert (location.get("col") ?? .Null).encode() == "3"
+}"##)
+            snippet(mut v, "result.json", r#"[{
+  "expressions": [{
+    "value": false,
+    "text": "data.access.allow",
+    "location": {"row": 2, "col": 3}
+  }]
+}]"#)
+            v.p { v => v.text("Rows and columns start at 1 in the query you supplied. Columns count Unicode code points, with one column per tab. The text includes comments and spacing between the first and last tokens. Expressions appear in evaluation order, so use location to map each value back to the editor.") }
             signature(mut v, "evaluate", "policy: Policy, query: str, input: std.json.Value,\n    data: std.json.Value, budget: u64", "Option<std.json.Value>")
             v.p { v => v.text("Use evaluate to supply a JSON object of external facts or choose the step budget. Pass the object itself, without a data wrapper. Reserve the first segment of every linked package. For host.gate, an external host key raises InvalidData even if its value is null.") }
             snippet(mut v, "permissions_tests.blood", r##"namespace shipping
@@ -195,6 +222,7 @@ test "look up a member by value" {
             signature(mut v, "evaluate_with_options", "policy: Policy, query: str,\n    input: Option<std.json.Value>, data: std.json.Value, options: Options", "Option<std.json.Value>")
             v.p { v => v.text("Use rego.Options to configure a single evaluation. The input is optional, just as it is for evaluate_optional.") }
             definitions(mut v, [
+                ("query_metadata: bool", "Defaults to false. Set true to include source text and location for every expression. This implies query_results and takes precedence over the compact format."),
                 ("query_results: bool", "Defaults to false. Set true for an array of solutions even for a single expression or dotted path. Undeclared documents then yield zero rows."),
                 ("budget: u64", "Defaults to 100,000 steps. A fresh budget applies to each call."),
                 ("now_ns: Option<i64>", "Defaults to .None. Supply .Some(instant) with Unix nanoseconds for time.now_ns(), JWT claims and certificate chains. Explicit JWT time and X.509 CurrentTime values take precedence."),
@@ -281,7 +309,7 @@ test "distinguish bad operands from a missing field" {
             v.p { v => v.text("Run from a checkout of rego.blood with OpenSSL 3 or 4 development headers and libcrypto installed. Pass the first module, a quoted query and an input file, followed by optional base data and additional modules. For linked modules without external data, supply a file containing {}.") }
             snippet(mut v, "Shell", r#"blood run eval.main -- examples/gate.rego data.host.gate.allow \
   examples/request.json examples/permissions.json"#)
-            v.p { v => v.text("This prints true. Add --query-results to always print solution rows. Place --strict-builtin-errors before the policy path for strict diagnostics. The CLI uses fresh randomness and a single timestamp per query. Pass --test-sleep only for tests. It permits up to 16 waits and 100 ms total requested delay. The CLI requests detailed conflicts by default. Pass --merge-base-data to share package roots with trusted base data. Pass --input-term to read a Rego literal from the input file. Use --no-input in place of the request file to omit input. Exit 0 covers any successful evaluation, including false and the unquoted word undefined. Exit 1 reports an error on stderr. Exit 2 indicates incorrect usage.") }
+            v.p { v => v.text("This prints true. Add --query-results for compact rows or --query-metadata for rows with source locations. Place --strict-builtin-errors before the policy path for strict diagnostics. The CLI uses fresh randomness and a single timestamp per query. Pass --test-sleep only for tests. It permits up to 16 waits and 100 ms total requested delay. The CLI requests detailed conflicts by default. Pass --merge-base-data to share package roots with trusted base data. Pass --input-term to read a Rego literal from the input file. Use --no-input in place of the request file to omit input. Exit 0 covers any successful evaluation, including false and the unquoted word undefined. Exit 1 reports an error on stderr. Exit 2 indicates incorrect usage.") }
             v.link("$ROOT/#playground", class: "btn primary") { v => v.text("Try the playground →") }
         }
     }
@@ -292,7 +320,7 @@ priv fn errors(mut v: web.View<()>) {
     v.p { v => v.text("Use ? to propagate a failure or try to inspect the error. Keep evaluation failures separate from policy decisions. For an authorization gate, stop on failure and report the diagnostic to the caller.") }
     definitions(mut v, [
         ("Invalid { line: u64, message: str }", "Check syntax, variable bindings, argument types and rule declarations. Source lines start at 1. A runtime diagnostic without a source location can use 0."),
-        ("UnknownRule(str)", "Check the query path. A misspelled dotted decision path raises this error by default. Use query_results to treat a missing document as no solutions."),
+        ("UnknownRule(str)", "Check the query path. A misspelled dotted decision path raises this error by default. Use query_results or query_metadata to treat a missing document as no solutions."),
         ("Conflict(str)", "Check for competing complete results, conflicting object entries or duplicate document keys."),
         ("Evaluation { code: str, message: str, module_index: u64, line: u64 }", "Inspect eval_type_error, eval_builtin_error or eval_conflict_error. Module indices start at 0. Index 64 identifies the query itself. The line starts at 1, with 0 for an unavailable location."),
         ("InvalidData", "Supply an object for base data and remove keys that collide with a package root."),

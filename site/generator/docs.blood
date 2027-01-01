@@ -1,6 +1,6 @@
 namespace generator
 
-priv const LIB_REV: str = "14535c0e1b89c117e2d1cdc81f631c7966126e44"
+priv const LIB_REV: str = "f4fd60703caec5da72b6003c9a54804865a5f435"
 
 priv fn highlight(mut v: web.View<()>, source: str, lang: str) {
     for (style, token) in playground.tokens(source, lang) {

@@ -77,7 +77,11 @@ h2 { font-size:clamp(25px,2.3vw,32px) }
 .results>* { padding:18px 26px; gap:18px; min-width:0 }
 .query textarea,.answer output { font:14px/1.6 var(--mono) }
 .query textarea { resize:vertical; min-height:3.3em; background:#0d1426; border:1px solid #35415a; padding:7px 11px; border-radius:7px; flex:1; min-width:0; color:#e9eeff }
-.answer output { white-space:pre-wrap; overflow-wrap:anywhere; max-height:140px; overflow:auto }
+.results>.answer { display:grid; grid-template-columns:1fr auto; align-content:start; gap:8px }
+.locations { padding:4px 10px; border-radius:6px; border:1px solid #485672; color:#c5cee4; font-size:12px }
+.locations:hover { border-color:#a6b3ce; color:white }
+.locations[aria-pressed=true] { color:#88f4d6; border-color:#4acaa6; background:#14383c }
+.answer output { grid-column:1/-1; min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; max-height:220px; overflow:auto }
 .done { color:#62e6be }
 .error { color:#ff91a8 }
 .hint { margin:18px 0; font-size:14px; color:var(--muted) }

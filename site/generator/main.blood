@@ -97,7 +97,7 @@ priv fn home(mut v: web.View<()>, wasm: str, mark: str) {
             v.link("$ROOT/reference/#query-expressions") { v => v.text("Rego query") }
             v.text(" such as ")
             v.code { v => v.text("some k, v in input") }
-            v.text(" to see bindings. Random examples use a fixed seed.")
+            v.text(" to see bindings. Turn on Source locations to see where each value came from. Random examples use a fixed seed.")
         }
     }
 }

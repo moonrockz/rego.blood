@@ -2,7 +2,7 @@ Package {
     name: "rego"
     caps: []
     ffi: Ffi {
-        symbols: ["bridge", "publish", "report", "invoke", "size_of_value", "read_value"]
+        symbols: ["bridge", "retain", "publish", "publish_text", "report", "invoke", "size_of_value", "read_value"]
         common: Link { c_sources: ["abi.c"], ld_flags: ["--allow-undefined"] }
     }
 }

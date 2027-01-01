@@ -1,19 +1,23 @@
-// Pointers crossing the OPA ABI belong to this arena. Blood owns a separate
-// allocator, so rewinding a host checkpoint never invalidates a live frame.
+// One long-lived allocation backs the SDK heap. Rewinding a host checkpoint
+// never invalidates the compiled program or a live Blood frame.
 #include <stdint.h>
 #define EXPORT(name) __attribute__((export_name(#name)))
 typedef uint32_t u32;
 typedef struct { u32 magic; char *json, *term; } Value;
 typedef struct { Value *input, *data, *result; u32 id; } Context;
 typedef struct Block { u32 size; struct Block *next; } Block;
-static _Alignas(8) unsigned char arena[16 << 20];
-static unsigned char *cursor = arena;
+static unsigned char *arena, *cursor;
+static u32 capacity;
+static uint64_t program, tables;
+static int exhausted;
 static Block *blocks, *stash;
 // Mark live blocks so a repeated free cannot introduce cycles in the list.
 #define LIVE ((Block *)(uintptr_t)1)
-static char config[3 << 20], error[1024];
+static char error[1024];
 
-extern u32 bridge(u32, u32, const char *, u32, const char *, u32, const char *, u32);
+extern void *blood_alloc(u32, u32);
+extern void blood_free(void *, u32);
+extern u32 bridge(u32, u32, uint64_t, const char *, u32, const char *, u32, const char *, u32);
 extern void opa_abort(const char *);
 extern Value *opa_builtin0(u32, u32);
 extern Value *opa_builtin1(u32, u32, Value *);
@@ -34,7 +38,7 @@ static u32 length(const char *s) {
 
 EXPORT(opa_heap_ptr_get) void *heap_get(void) { return cursor; }
 EXPORT(opa_heap_ptr_set) void heap_set(unsigned char *p) {
-    if (p < arena || p > arena + sizeof arena) fatal("invalid heap pointer");
+    if (p < arena || p > arena + capacity) fatal("invalid heap pointer");
     cursor = p;
     blocks = 0;
 }
@@ -42,8 +46,8 @@ EXPORT(opa_heap_blocks_stash) void save_blocks(void) { stash = blocks; blocks = 
 EXPORT(opa_heap_stash_clear) void clear_stash(void) { stash = 0; }
 EXPORT(opa_heap_blocks_restore) void restore_blocks(void) { blocks = stash; stash = 0; }
 
-EXPORT(opa_malloc) void *allocate(u32 n) {
-    if (n > sizeof arena) fatal("opa_malloc: failed");
+static void *try_allocate(u32 n) {
+    if (n > capacity) return 0;
     n = (n + 7) & ~7u;
     for (Block **b = &blocks; *b; b = &(*b)->next) {
         if ((unsigned char *)(*b + 1) > cursor) fatal("invalid free block");
@@ -54,12 +58,18 @@ EXPORT(opa_malloc) void *allocate(u32 n) {
         return found + 1;
     }
     Block *block = (Block *)(((uintptr_t)cursor + 7) & ~7u);
-    if ((uintptr_t)block + sizeof(Block) + n > (uintptr_t)arena + sizeof arena)
-        fatal("opa_malloc: failed");
+    if ((uintptr_t)block + sizeof(Block) + n > (uintptr_t)arena + capacity)
+        return 0;
     block->size = n;
     block->next = LIVE;
     cursor = (unsigned char *)(block + 1) + n;
     return block + 1;
+}
+
+EXPORT(opa_malloc) void *allocate(u32 n) {
+    void *p = try_allocate(n);
+    if (!p) fatal("opa_malloc: failed");
+    return p;
 }
 
 EXPORT(opa_free) void release(void *p) {
@@ -71,10 +81,28 @@ EXPORT(opa_free) void release(void *p) {
     blocks = b;
 }
 
-static char *copy(const char *s, u32 n) {
-    char *p = allocate(n + 1);
+// Never throw through a Blood frame on an internal allocation failure.
+// In particular a host argument can exhaust the arena while the compiled
+// program is checked out. Let Blood restore it before notifying the SDK.
+static u32 dispatch(u32 op, u32 id, uint64_t handle, const char *a, u32 na,
+                    const char *b, u32 nb, const char *c, u32 nc) {
+    exhausted = 0;
+    u32 result = bridge(op, id, handle, a, na, b, nb, c, nc);
+    if (exhausted) fatal("opa_malloc: failed");
+    return result;
+}
+
+char *publish_text(const char *s, u32 n) {
+    char *p = try_allocate(n + 1);
+    if (!p) { exhausted = 1; return 0; }
     __builtin_memcpy(p, s, n);
     p[n] = 0;
+    return p;
+}
+
+static char *dump(const char *s) {
+    char *p = publish_text(s, length(s));
+    if (!p) fatal("opa_malloc: failed");
     return p;
 }
 
@@ -90,8 +118,10 @@ static Value *checked(Value *v) {
 }
 
 Value *publish(const char *json, u32 n, const char *term, u32 m) {
-    Value *v = allocate(sizeof(Value));
-    *v = (Value){MAGIC, copy(json, n), copy(term, m)};
+    Value *v = try_allocate(sizeof(Value));
+    if (!v) { exhausted = 1; return 0; }
+    *v = (Value){MAGIC, publish_text(json, n), publish_text(term, m)};
+    if (exhausted) return 0;
     return v;
 }
 u32 report(const char *text, u32 n) {
@@ -127,19 +157,20 @@ EXPORT(opa_json_dump) char *json_dump(Value *v) {
         while (n) message[pos++] = digits[--n];
         fatal(message);
     }
-    char *json = v->json;
-    return copy(json, length(json));
+    return dump(v->json);
 }
 EXPORT(opa_value_dump) char *value_dump(Value *v) {
     if (!v) return 0;
-    char *term = checked(v)->term;
-    return copy(term, length(term));
+    return dump(checked(v)->term);
+}
+static void validate_input(const char *s, u32 n) {
+    if (n > capacity || (uintptr_t)s + n < (uintptr_t)s ||
+        (uintptr_t)s + n > __builtin_wasm_memory_size(0) * 65536) fatal("invalid input range");
 }
 static Value *parse(u32 op, const char *s, u32 n) {
     if (!n) return 0;
-    if (n > sizeof arena || (uintptr_t)s + n < (uintptr_t)s ||
-        (uintptr_t)s + n > __builtin_wasm_memory_size(0) * 65536) fatal("invalid input range");
-    Value *v = (Value *)bridge(op, 0, s, n, "", 0, "", 0);
+    validate_input(s, n);
+    Value *v = (Value *)dispatch(op, 0, program, s, n, "", 0, "", 0);
     // Bridge statuses below the heap start never represent values.
     if ((uintptr_t)v == 1) fatal("illegal utf-8");
     return v;
@@ -152,7 +183,7 @@ static u32 edit(u32 op, Value *doc, Value *path, Value *value) {
     const char *a = doc ? checked(doc)->term : "null";
     const char *b = checked(path)->term;
     const char *c = op == 4 ? checked(value)->term : "";
-    u32 result = bridge(op, 0, a, length(a), b, length(b), c, length(c));
+    u32 result = dispatch(op, 0, program, a, length(a), b, length(b), c, length(c));
     if (result <= 3) return result ? result : 2;
     Value *v = checked((Value *)result);
     release(doc->json);
@@ -165,23 +196,30 @@ static u32 edit(u32 op, Value *doc, Value *path, Value *value) {
 EXPORT(opa_value_add_path) u32 add_path(Value *d, Value *p, Value *v) { return edit(4, d, p, v); }
 EXPORT(opa_value_remove_path) u32 remove_path(Value *d, Value *p) { return edit(5, d, p, 0); }
 
-// Only the linker can see these two exports. The embedded data segment
-// contains the validated configuration followed by both discovery tables.
-EXPORT(config_addr) char *config_addr(void) { return config; }
-EXPORT(check) char *check(void) {
-    Value *v = (Value *)bridge(0, 0, config, length(config), "", 0, "", 0);
+// Called by the linker and the generated start function only. The source
+// buffer can be released as soon as Blood owns the compiled program.
+void retain(uint64_t handle, uint64_t discovery) {
+    program = handle;
+    tables = discovery;
+}
+
+EXPORT(initialize) void initialize(char *source, u32 n, u32 bytes) {
+    if (program) fatal("policy already initialized");
+    dispatch(0, 0, 0, source, n, "", 0, "", 0);
+    blood_free(source, n);
+    if (!program) fatal(error);
+    capacity = bytes;
+    arena = cursor = blood_alloc(bytes, 16);
+    if (!arena) fatal("cannot allocate SDK heap");
+}
+
+static Value *table(u32 op) {
+    Value *v = (Value *)dispatch(op, 0, tables, "", 0, "", 0, "", 0);
     if (!v) fatal(error);
-    return v->json;
+    return v;
 }
-static char *next(char *s) { return s + length(s) + 1; }
-EXPORT(builtins) Value *builtins(void) {
-    char *s = next(config);
-    return json_parse(s, length(s));
-}
-EXPORT(entrypoints) Value *entrypoints(void) {
-    char *s = next(next(config));
-    return json_parse(s, length(s));
-}
+EXPORT(builtins) Value *builtins(void) { return table(6); }
+EXPORT(entrypoints) Value *entrypoints(void) { return table(7); }
 
 EXPORT(opa_eval_ctx_new) Context *new_ctx(void) {
     Context *ctx = allocate(sizeof(Context));
@@ -196,7 +234,7 @@ EXPORT(opa_eval_ctx_get_result) Value *get_result(Context *ctx) { return ctx->re
 static Value *run(u32 id, Value *input, Value *data) {
     const char *b = input ? checked(input)->term : "";
     const char *c = data ? checked(data)->term : "";
-    Value *v = (Value *)bridge(3, id, config, length(config), b, length(b), c, length(c));
+    Value *v = (Value *)dispatch(3, id, program, "", 0, b, length(b), c, length(c));
     if (!v) fatal(error);
     return v;
 }
@@ -210,6 +248,10 @@ EXPORT(opa_eval) char *evaluate_once(u32 reserved, u32 id, Value *data,
                                     const char *input, u32 n, unsigned char *heap, u32 format) {
     if (reserved) fatal("invalid reserved argument");
     heap_set(heap);
-    Value *v = run(id, value_parse(input, n), data);
-    return format == 1 ? v->term : v->json;
+    validate_input(input, n);
+    const char *base = data ? checked(data)->term : "";
+    char *result = (char *)dispatch(format == 1 ? 9 : 8, id, program, "", 0,
+                                  input, n, base, length(base));
+    if (!result) fatal(error);
+    return result;
 }

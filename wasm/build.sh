@@ -11,4 +11,4 @@ cd target
 blood check
 blood lint
 BLOOD_CPU=-mno-simd128 blood build rego.bridge --emit cdylib --target wasm32-unknown-unknown \
-    --opt z --wasm-stack-size 4194304 -o engine.wasm
+    --opt z --wasm-stack-size 1048576 -o engine.wasm

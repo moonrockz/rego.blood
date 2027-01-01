@@ -7,11 +7,12 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   entrypoint: { type: "string", short: "e", multiple: true, default: [] },
   output: { type: "string", short: "o", default: "policy.wasm" },
   builtin: { type: "string", multiple: true, default: [] },
+  "heap-size": { type: "string", default: "2" },
   budget: { type: "string", default: "100000" },
 }});
 const entrypoints = values.entrypoint;
 if (!positionals.length || !entrypoints.length)
-  throw Error("usage: node wasm/bundle.mjs -e package/rule [-e ...] [--builtin name=arity] [--budget steps] [-o policy.wasm] file.rego ...");
+  throw Error("usage: node wasm/bundle.mjs -e package/rule [-e ...] [--builtin name=arity] [--budget steps] [--heap-size MiB] [-o policy.wasm] file.rego ...");
 if (new Set(entrypoints).size !== entrypoints.length || entrypoints.some(e => !/^[^./\s]+(\/[^./\s]+)*$/u.test(e)))
   throw Error("expected distinct slash-separated entrypoints");
 const budget = Number(values.budget);
@@ -26,25 +27,21 @@ for (const spec of values.builtin) {
 }
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const modules = positionals.map(path => decoder.decode(readFileSync(path)));
-const config = Buffer.from(JSON.stringify({ modules, entrypoints, hosts, budget }) + "\0");
+const heapMiB = Number(values["heap-size"]);
+if (!Number.isInteger(heapMiB) || heapMiB < 1 || heapMiB > 256)
+  throw Error("expected an SDK heap size of 1 to 256 MiB");
+const config = Buffer.from(JSON.stringify({ modules, entrypoints, hosts, budget }));
+if (config.length > (3 << 20)) throw Error("policy configuration exceeds 3 MiB");
 const engine = readFileSync(new URL("target/engine.wasm", import.meta.url));
-const raw = new WebAssembly.Module(engine);
-function read(ptr) {
-  const bytes = new Uint8Array(x.memory.buffer);
-  return decoder.decode(bytes.subarray(ptr, bytes.indexOf(0, ptr)));
-}
-const env = { opa_abort: ptr => { throw Error(read(ptr)); } };
+const wasm = link(engine, config, heapMiB * 1024 * 1024);
+
+// Run exactly the start function consumers will run. Reject invalid policies
+// before writing, without ever evaluating a rule or invoking a host builtin.
+const memory = new WebAssembly.Memory({ initial: 1 });
+const env = { memory, opa_abort(ptr) {
+  const bytes = new Uint8Array(memory.buffer);
+  throw Error(decoder.decode(bytes.subarray(ptr, bytes.indexOf(0, ptr))));
+} };
 for (let i = 0; i <= 4; i++) env["opa_builtin" + i] = () => { throw Error("unexpected host call"); };
-const x = new WebAssembly.Instance(raw, { env }).exports;
-x.__wasm_call_ctors();
-const address = x.config_addr();
-const limit = 3 << 20;
-if (config.length > limit) throw Error("policy configuration exceeds 3 MiB");
-new Uint8Array(x.memory.buffer).set(config, address);
-const builtins = read(x.check());
-const ids = Object.fromEntries(entrypoints.map((key, id) => [key, id]));
-const payload = Buffer.concat([config, Buffer.from(builtins + "\0" + JSON.stringify(ids) + "\0")]);
-if (payload.length > limit) throw Error("policy configuration exceeds 3 MiB");
-const wasm = link(engine, address, payload);
-if (!WebAssembly.validate(wasm)) throw Error("invalid linked module");
+new WebAssembly.Instance(new WebAssembly.Module(wasm), { env });
 writeFileSync(values.output, wasm);

@@ -8,8 +8,8 @@ const bytes = name => readFileSync("target/" + name + ".wasm");
 const moduleOf = name => new WebAssembly.Module(bytes(name));
 const data = { roles: { ana: ["publish"], ben: ["read"] } };
 
-function host(name, callback) {
-  const memory = new WebAssembly.Memory({ initial: 5 });
+function host(name, callback, maximum) {
+  const memory = new WebAssembly.Memory({ initial: 5, maximum });
   const view = () => new Uint8Array(memory.buffer);
   function text(ptr) {
     return new TextDecoder().decode(view().subarray(ptr, view().indexOf(0, ptr)));
@@ -119,6 +119,57 @@ for (const name of ["opa", "policy"]) {
   });
 }
 
+test("prepared instances fit in 4 MiB and survive mixed calls and SDK resets", () => {
+  // The module gets five initial pages. Enforce a real cap during start
+  // and evaluation, including any temporary memory used for compilation.
+  const h = host("policy", (name, [request], { read, json }) => {
+    assert.equal(name, "http.send");
+    assert.deepEqual(read(h.x.entrypoints()), h.ids);
+    assert.deepEqual(read(h.x.builtins()), { "http.send": 0 });
+    return json(read(request).url);
+  }, 64);
+  const base = h.x.opa_heap_ptr_get();
+  const moduleSize = h.x.memory.buffer.byteLength;
+  for (let i = 0; i < 100; i++) {
+    h.x.opa_heap_ptr_set(base);
+    const doc = h.json(i % 2 ? { roles: {} } : data);
+    const expected = [{ result: i % 2 === 0 }];
+    assert.deepEqual(h.read(h.evaluate("deploy/allow", h.json({ user: "ana" }), doc)), expected);
+    assert.deepEqual(JSON.parse(h.fast("deploy/allow", '{"user":"ana"}', 0, doc)), expected);
+    assert.equal(h.fast("deploy/response", '{"url":"ok"}'), '[{"result":"ok"}]');
+    assert.equal(h.fast("deploy/echo", "{bad"), "[]");
+  }
+  assert.ok(moduleSize <= 4 * 1024 * 1024);
+});
+
+test("one-shot evaluation copies only the requested format onto the SDK heap", () => {
+  const h = host("policy");
+  const value = "x".repeat(128 * 1024);
+  for (const format of [0, 1]) {
+    const start = h.x.opa_heap_ptr_get();
+    const text = h.fast("deploy/echo", JSON.stringify(value), format);
+    assert.equal(text, format ? '{{"result": "' + value + '"}}' : '[{"result":"' + value + '"}]');
+    // One raw input and one output, plus headers, punctuation and alignment.
+    assert.ok(h.x.opa_heap_ptr_get() - start < 2 * value.length + 128);
+    h.x.opa_heap_ptr_set(start);
+  }
+});
+
+test("custom SDK heap and callback argument exhaustion leave the program reusable", () => {
+  const run = spawnSync(process.execPath, ["bundle.mjs", "--heap-size", "1",
+    "-e", "deploy/response", "-o", "target/small.wasm", "tests/helpers.rego", "tests/policy.rego"],
+    { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const h = host("small", (_, [request], { read, json }) => json(read(request).url));
+  const heap = h.x.opa_heap_ptr_get();
+  assert.throws(() => h.x.opa_malloc(1024 * 1024), /opa_malloc/);
+  // Exhaust the arena while Blood is preparing a callback, then rewind.
+  h.x.opa_malloc(1024 * 1024 - 2048);
+  assert.throws(() => h.fast("deploy/response", JSON.stringify({ url: "x".repeat(1024) })), /opa_malloc/);
+  h.x.opa_heap_ptr_set(heap);
+  assert.equal(h.fast("deploy/response", '{"url":"recovered"}'), '[{"result":"recovered"}]');
+});
+
 test("host arities 0–4, Rego callbacks, undefined, overrides and budget recovery", () => {
   const calls = [];
   const h = host("host", (name, args, { read, dump, json, term }) => {
@@ -158,6 +209,7 @@ test("bad arguments, invalid handles and evaluation errors are recoverable", () 
 
 test("reject unknown entrypoints, bad arities and invalid policies before writing", () => {
   for (const args of [
+    ["-e", "deploy/allow", "--heap-size", "0"], ["-e", "deploy/allow", "--heap-size", "257"],
     ["-e", "deploy/oops"], ["-e", "helpers/allowed"], ["-e", "deploy/allow", "--builtin", "http.send=2"],
     ["-e", "deploy/allow", "--builtin", "test.foo=5"], ["-e", "deploy/allow", "tests/host.rego"],
   ]) {

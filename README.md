@@ -191,7 +191,9 @@ node wasm/bundle.mjs -e workload/allow -e workload/missing -o policy.wasm exampl
 ```
 
 Load `policy.wasm` in an OPA Wasm SDK. The module runs the Blood evaluator
-and includes the Rego source. No OPA installation is needed to build or run it.
+and compiles the embedded Rego once per instance. Reuse the loaded policy for
+successive decisions. The default SDK heap is 2 MiB. Pass `--heap-size 16` to
+keep the previous capacity. No OPA installation is needed to build or run it.
 See the [Wasm guide](wasm/) for SDK examples, host built-ins, memory limits
 and the ABI 1.3 compatibility tests.
 

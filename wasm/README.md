@@ -17,11 +17,18 @@ node wasm/bundle.mjs -e workload/allow -e workload/missing \
 ```
 
 The first step builds the shared engine. Repeat it when the Blood library
-or adapter changes. The second step validates and embeds the modules,
-entrypoints and host function table. Repeat it for each policy. Pass all
+or adapter changes. The second step embeds the modules, entrypoints and host function signatures,
+then instantiates the result to validate it. Repeat it for each policy. Pass all
 imported modules as additional file arguments. Use a slash-separated
 document path without `data/` for each `-e`. The first entrypoint has ID 0.
 Pass `--budget 250000` to change the default 100,000 evaluation steps.
+
+**Reuse the loaded instance.** Its start function compiles and validates
+the embedded Rego source once, resolves every entrypoint and releases the
+temporary source buffer. The compiled policy and discovery tables live
+outside the SDK heap. Switching entrypoints, replacing base data and
+resetting the heap all reuse that policy. Each evaluation starts with
+fresh bindings, rule caches and a fresh step budget.
 
 For example, in a Node project with `@open-policy-agent/opa-wasm@1.10.0`
 installed, load the output with the official npm SDK.
@@ -73,21 +80,29 @@ caching of time or randomness. Grant only the callbacks the policy needs.
   JSON represents sets as arrays. Use semantic comparisons since object
   and set order, number spelling and error text can differ. Input parsing
   rejects malformed or trailing content that OPA may accept.
-- The host must supply fresh, growable Wasm memory with bulk memory support.
-  The module grows it at startup to about 24 MiB with this toolchain, including
-  a 4 MiB stack and a 16 MiB arena for SDK allocations. Allow additional
-  growth for Blood's private allocator. A fixed five-page maximum cannot
-  load this engine. Save a heap checkpoint after loading data and reset
-  before each evaluation. Pointers allocated after a reset point expire.
-  Parse, dump and result buffers all count toward the arena.
+- Supply fresh, growable Wasm memory with bulk memory support. The default
+  build has a 1 MiB stack and a 2 MiB SDK heap. The two-module test policy
+  runs within 4 MiB of linear memory, including startup. Larger policies,
+  inputs and intermediate values can grow Blood's private allocator. A
+  fixed five-page maximum cannot load this engine.
+- **The default SDK heap has changed from 16 MiB to 2 MiB.** Use
+  `--heap-size 16` to restore the previous capacity or choose a whole
+  number of MiB from 1 to 256 when bundling. SDK allocations share this
+  space, including base data, input, callback arguments and results.
+  The one-shot path reads input directly and writes only the requested
+  output format. Bound input sizes in the host before writing to memory.
+- Raw hosts should save a checkpoint after loading data and reset it
+  before each evaluation. Pointers above the reset point expire. After
+  an SDK heap allocation failure, rewind the heap before retrying.
+  Discard the instance after a Wasm trap or an exception escaping a host
+  callback.
 - Path updates take a nonempty array of string keys and copy the inserted
   value. Status 0 means success, 2 means a non-object parent, and 3 means
   an invalid path. Maximum path length is 48.
-- The module embeds readable policy source and links it on each evaluation.
-  Account for this work separately from the step budget. The serialized
-  configuration and discovery tables must fit in 3 MiB. The [library
-  limits](../README.md#supported-rego-subset) also apply. Bound request sizes
-  and use trusted policies. The browser playground uses its own interface.
+- The module embeds readable source. The serialized configuration must
+  fit in 3 MiB. Compilation occurs at startup outside the evaluation step
+  budget. The [library limits](../README.md#supported-rego-subset) also
+  apply. Use trusted policies. The browser playground uses its own interface.
 
 ## Verify
 
@@ -99,3 +114,15 @@ imports, version globals and discovery tables, then exercises both through
 the raw ABI, the npm SDK and the Java SDK in compiler and interpreter modes.
 Additional Blood tests cover custom callback arities, undefined host results,
 overrides, invalid policies, conflicts and budget exhaustion.
+
+## Measure repeated evaluations
+
+After `wasm/test.sh`, run `node wasm/bench.mjs` from the repository root
+with the paths to one or more copies of the test fixture. By default the
+script uses the current build. It checks alternating allow and deny
+decisions with the npm SDK and prints the initial, warm and final Wasm
+linear memory sizes in bytes. Timing is the median of five batches of
+10,000 decisions after warming up with 1,000 calls. It excludes module
+loading and compilation. The memory figures exclude the JavaScript host
+and compiled machine code. CI checks memory bounds and decision accuracy
+without a machine-dependent timing threshold.

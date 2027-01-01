@@ -41,7 +41,7 @@ class Reader {
   rest() { return this.bytes.subarray(this.pos); }
 }
 
-export function link(engine, address, config) {
+export function link(engine, config, heapSize) {
   const file = new Reader(engine.subarray(8));
   const sections = new Map();
   while (file.rest().length) {
@@ -67,28 +67,32 @@ export function link(engine, address, config) {
   const version = n => [0x7f, 0, 0x41, n, 0x0b];
   const global = append(6, version(1), version(3));
   const exports = new Reader(sections.get(7)), visible = [];
-  let ctor;
+  const functions = new Map();
   for (let n = exports.uint(); n; --n) {
     const key = exports.vector().toString(), kind = exports.byte(), index = exports.uint();
-    if (key === "__wasm_call_ctors") ctor = index;
+    if (kind === 0) functions.set(key, index);
     if (/^(memory|entrypoints|builtins|eval|opa_.*)$/.test(key))
       visible.push(concat(name(key), [kind], leb(index)));
   }
   assert.equal(visible.length, 24);
-  assert.notEqual(ctor, undefined);
+  function call(key) {
+    assert(functions.has(key), "missing engine export " + key);
+    return concat([0x10], leb(functions.get(key)));
+  }
   visible.push(concat(name("opa_wasm_abi_version"), [3], leb(global)),
                concat(name("opa_wasm_abi_minor_version"), [3], leb(global + 1)));
   sections.set(7, concat(leb(visible.length), ...visible));
 
   const body = [
-    [0, 0x3f, 0], constant(pages), [0x49, 0x04, 0x40], // if memory.size < pages
+    [1, 1, 0x7f], // one local for the temporary configuration pointer
+    [0x3f, 0], constant(pages), [0x49, 0x04, 0x40], // if memory.size < pages
     constant(pages), [0x3f, 0, 0x6b, 0x40, 0, 0x1a, 0x0b], // grow by the difference
   ];
   const data = new Reader(sections.get(11)), segments = [];
-  function initialize(offset, bytes) {
+  function initialize(destination, bytes) {
     const id = leb(segments.length);
     segments.push(concat([1], sized(bytes)));
-    body.push(constant(offset), constant(0), constant(bytes.length),
+    body.push(destination, constant(0), constant(bytes.length),
               [0xfc, 8], id, [0, 0xfc, 9], id); // memory.init, data.drop
   }
   for (let n = data.uint(); n; --n) {
@@ -96,12 +100,18 @@ export function link(engine, address, config) {
     assert.equal(data.byte(), 0x41);
     const offset = data.uint();
     assert.equal(data.byte(), 0x0b);
-    initialize(offset, data.vector());
+    initialize(constant(offset), data.vector());
   }
-  initialize(address, config);
+  // Allocate only the actual payload size. initialize() links the policy
+  // once and releases this temporary buffer before reserving SDK storage.
+  body.push(call("__wasm_call_ctors"), constant(config.length), constant(16),
+            call("blood_alloc"), [0x21, 0], // local.set 0
+            [0x20, 0, 0x45, 0x04, 0x40, 0x00, 0x0b]); // trap on null
+  initialize([0x20, 0], config);
+  body.push([0x20, 0], constant(config.length), constant(heapSize), call("initialize"));
   sections.set(12, leb(segments.length));
   sections.set(11, concat(leb(segments.length), ...segments));
-  append(10, sized(concat(...body, [0x10], leb(ctor), [0x0b])));
+  append(10, sized(concat(...body, [0x0b])));
   const order = [1,2,3,4,6,7,8,9,12,10,11];
   return concat(engine.subarray(0, 8), ...order.map(id => concat([id], sized(sections.get(id)))));
 }

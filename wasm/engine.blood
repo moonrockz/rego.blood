@@ -1,6 +1,8 @@
 namespace rego
 
 priv extern service Abi {
+    fn retain(handle: u64, tables: u64) = "retain"
+    fn publish_text(text: [u8]) -> u32 = "publish_text"
     fn publish(json: [u8], term: [u8]) -> u32 = "publish"
     fn report(message: [u8]) -> u32 = "report"
     fn invoke(id: u32, a: u32, b: u32, c: u32, d: u32) -> u32 = "invoke"
@@ -16,6 +18,7 @@ priv layer WasmHost: BuiltinHost needs { Abi } {
             let text = if types.lookup(i) is .Some(term) { rego_text(term)? }
                 else { display_term(args[i], true, 0)? }
             ids[i] = Abi.publish(args[i].encode(), text)
+            if ids[i] == 0 { fail .Format }
         }
         let addr = Abi.invoke(id.to_u32(), ids[0], ids[1], ids[2], ids[3])
         if addr == 0 { return .None }
@@ -27,12 +30,17 @@ priv layer WasmHost: BuiltinHost needs { Abi } {
 }
 
 priv fn read_ground(text: str) -> Ground fails { Error } {
-    let budget = 1000000u64
     let parsed = (try std.json.Value.parse(text)).ok()
     if parsed is .Some(v) {
         check_document(v, 0)?
+        let budget = 1000000u64
         return json_ground(v, mut budget, 0)?
     }
+    read_literal(text)?
+}
+
+priv fn read_literal(text: str) -> Ground fails { Error } {
+    let budget = 1000000u64
     if text.starts_with("`") { fail .Format }
     let parser = Parser { tokens: lex(text)?, package_path: ["#input"] }
     let expr = expression(mut parser, 0)?
@@ -100,7 +108,21 @@ priv fn entry(policy: Policy, name: str) -> Expr fails { Error } {
     expr
 }
 
-priv fn run_policy(config: std.json.Value, index: u32, input: str, data: str, checking: bool) -> u32 needs { Abi, RsaSigner, BuiltinHost } fails { Error } {
+// Keep the validated policy and resolved documents together for the lifetime
+// of one Wasm instance. SDK heap checkpoints never own this Blood box.
+priv struct Program {
+    policy: Policy
+    entries: Vec<Expr>
+    budget: u64
+}
+
+// Host callbacks may read the discovery tables during evaluation.
+priv struct Tables {
+    builtins: std.json.Value
+    names: std.json.Value
+}
+
+priv fn prepare(config: std.json.Value) -> (Program, Tables) fails { Error } {
     let sources: Vec<str> = []
     for source in members(config.get("modules") ?? fail .Format) {
         sources.push(source.as_str() ?? fail .Format)
@@ -115,47 +137,109 @@ priv fn run_policy(config: std.json.Value, index: u32, input: str, data: str, ch
         arities.insert(name.clone(), n)
     }
     let policy = link_modules(sources, arities)?
+    // Type information is only needed to compile further query expressions.
+    // The SDK selects from a fixed set of document entrypoints.
+    policy.types = TypeChecker {}
     let names = members(config.get("entrypoints") ?? fail .Format)
-    if checking {
-        for name in names { let _ = entry(policy, name.as_str() ?? fail .Format)? }
-        let table = std.json.object()
-        for name in policy.host_ids.keys_view() {
-            table.push(name.clone(), std.json.Value.from_u64(policy.host_ids.get(name) ?? fail .Format))
-        }
-        return Abi.publish(table.finish().encode(), "")
+    let entries: Vec<Expr> = []
+    let ids = std.json.object()
+    for name in names {
+        let path = name.as_str() ?? fail .Format
+        ids.push(path, std.json.Value.from_u64(entries.len()))
+        entries.push(entry(policy, path)?)
     }
-    if index.to_u64() >= names.len() { return Abi.report("internal: illegal entrypoint id") }
-    let expr = entry(policy, names[index.to_u64()].as_str() ?? fail .Format)?
+    let table = std.json.object()
+    for name in policy.host_ids.keys_view() {
+        table.push(name.clone(), std.json.Value.from_u64(policy.host_ids.get(name) ?? fail .Format))
+    }
     let budget = (whole_i64(config.get("budget") ?? fail .Format) ?? fail .Format).to_u64()
+    (Program { policy, entries, budget }, Tables { builtins: table.finish(), names: ids.finish() })
+}
+
+// Ordinary JSON needs no parallel tree of typed collections. Only Rego
+// literals (sets, non-string keys) need the Ground representation.
+priv fn load_document(text: str, mut term: Option<Ground>) -> std.json.Value fails { Error } {
+    if (try std.json.Value.parse(text)).ok() is .Some(v) {
+        check_document(v, 0)?
+        return v
+    }
+    let parsed = read_literal(text)?
+    let value = parsed.value.clone()
+    term = .Some(parsed)
+    value
+}
+
+priv struct Decision {
+    value: Option<std.json.Value>
+    typed: Option<Ground>
+}
+
+priv fn run_policy(program: Program, index: u32, input: str, data: str) -> Decision needs { RsaSigner, BuiltinHost } fails { Error } {
+    let budget = program.budget
     let state = Evaluation {
         input: .None, data: std.json.object().finish(), remaining: budget,
         options: Options { budget, merge_base_data: true }
     }
     if !input.is_empty() {
-        let term = read_ground(input)?
-        state.input = .Some(term.value.clone())
-        state.input_term = .Some(term)
+        // OPA treats a malformed one-shot input as absent.
+        state.input = (try load_document(input, mut state.input_term)).ok()
     }
     if !data.is_empty() {
-        let term = read_ground(data)?
-        state.data = term.value.clone()
-        state.data_term = .Some(term)
+        state.data = load_document(data, mut state.data_term)?
     }
-    let out: Option<Ground> = .None
-    let result = evaluate_term(policy, mut state, Bindings {}, expr, 0, mut out) catch {
-        Error.Limit => return Abi.report("step budget of $budget exceeded"),
-        error => fail error,
-    }
-    let .Some(v) = result else { return Abi.publish("[]", "set()") }
-    let text = if out is .Some(term) { rego_text(term)? } else { display_term(v, true, 0)? }
-    Abi.publish("[{\"result\":${v.encode()}}]", "{{\"result\": ${text}}}")
+    let typed: Option<Ground> = .None
+    let value = evaluate_term(program.policy, mut state, Bindings {}, program.entries[index.to_u64()], 0, mut typed)?
+    Decision { value, typed }
 }
 
-// Bridge operations 0 to 5 are link, JSON parse, Rego parse, eval, add and
-// remove. Return a value address, 0 on failure, 1 for malformed UTF-8, or
-// path status 2 (wrong document type) or 3 (invalid path).
-priv fn dispatch(op: u32, index: u32, a: str, b: str, c: str) -> u32 needs { Abi, RsaSigner, BuiltinHost } fails { Error } {
-    if op == 0 || op == 3 { return run_policy(std.json.Value.parse(a) ?? fail .Format, index, b, c, op == 0)? }
+// Context results must support either dump function later. The one-shot
+// APIs request just one format and can return its bytes directly.
+priv fn publish_decision(op: u32, result: Decision) -> u32 needs { Abi } fails { Error } {
+    let json = "[]"
+    let rego = "set()"
+    if result.value is .Some(v) {
+        if op != 9 { json = "[{\"result\":${v.encode()}}]" }
+        if op != 8 {
+            let text = if result.typed is .Some(term) { rego_text(term)? } else { display_term(v, true, 0)? }
+            rego = "{{\"result\": ${text}}}"
+        }
+    }
+    if op == 8 { return Abi.publish_text(json) }
+    if op == 9 { return Abi.publish_text(rego) }
+    Abi.publish(json, rego)
+}
+
+// Bridge operations 0–7 are link, JSON parse, Rego parse, context eval,
+// add, remove, builtins and entrypoints. 8 and 9 evaluate to JSON or Rego.
+// Small return values are reserved for errors and path statuses.
+priv fn dispatch(op: u32, index: u32, handle: u64, a: str, b: str, c: str) -> u32 needs { Abi, RsaSigner, BuiltinHost } fails { Error } {
+    if op == 0 {
+        let (program, tables) = prepare(std.json.Value.parse(a) ?? fail .Format)?
+        Abi.retain(std.hot.box_new(move program), std.hot.box_new(move tables))
+        return 1
+    }
+    if op == 6 || op == 7 {
+        let tables = std.hot.box_take<Tables>(handle)
+        let table = if op == 6 { tables.builtins.clone() } else { tables.names.clone() }
+        std.hot.box_put(handle, move tables)
+        return Abi.publish(table.encode(), display_term(table, true, 0)?)
+    }
+    if op == 3 || op == 8 || op == 9 {
+        let program = std.hot.try_box_take<Program>(handle) ?? return Abi.report("policy is busy")
+        let budget = program.budget
+        if index.to_u64() >= program.entries.len() {
+            std.hot.box_put(handle, move program)
+            return Abi.report("internal: illegal entrypoint id")
+        }
+        // Restore before publishing the result or reporting any errors.
+        let result = try run_policy(program, index, b, c)
+        std.hot.box_put(handle, move program)
+        match result {
+            .Ok(decision) => return publish_decision(op, decision)?,
+            .Err(.Limit) => return Abi.report("step budget of $budget exceeded"),
+            .Err(error) => fail error,
+        }
+    }
     if op == 1 {
         let v = std.json.Value.parse(a) ?? fail .Format
         check_document(v, 0)?
@@ -173,12 +257,12 @@ priv fn dispatch(op: u32, index: u32, a: str, b: str, c: str) -> u32 needs { Abi
 }
 
 @export("bridge")
-pub fn bridge(op: u32, index: u32, a: [u8], b: [u8], c: [u8]) -> u32 needs { Abi } {
+pub fn bridge(op: u32, index: u32, handle: u64, a: [u8], b: [u8], c: [u8]) -> u32 needs { Abi } {
     let x = std.text.from_utf8_slice(a) ?? return 1
-    let y = std.text.from_utf8_lossy(b)
-    let z = std.text.from_utf8_lossy(c)
+    let y = std.text.from_utf8_slice(b) ?? return Abi.report("illegal utf-8")
+    let z = std.text.from_utf8_slice(c) ?? return Abi.report("illegal utf-8")
     provide { RsaSigner.Disabled, WasmHost } {
-        dispatch(op, index, x, y, z) catch {
+        dispatch(op, index, handle, x, y, z) catch {
             Error.InvalidData => if op == 4 || op == 5 { 2 } else { Abi.report("invalid data") },
             Error.Conflict(name) => Abi.report("evaluation conflict in $name"),
             error => Abi.report("$error"),

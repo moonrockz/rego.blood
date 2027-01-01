@@ -12,6 +12,7 @@ pub enum Error {
     UnsupportedNumber(str)
     UnsupportedRegex
     UnsupportedSchema(str)
+    UnsupportedYaml(str)
     UnsupportedTemplate(str)
     UnsupportedJwt(str)
     UnsupportedX509(str)
@@ -59,6 +60,7 @@ priv struct Rule {
     name: str
     line: u64
     module_index: u64 = 0
+    metadata: Option<RuleMetadata> = .None
     fallback: bool
     partial: bool
     set_result: bool = false

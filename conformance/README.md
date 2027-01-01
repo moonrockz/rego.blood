@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 871 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 1,044 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -16,7 +16,12 @@ neither OPA nor Python.
   limits, URIs and label sets. The suite also compares mixed-family CIDR
   merging and 28 regex patterns applied to 11 texts each, checking captures,
   splitting and replacement. It checks UUID parsing, glob escaping, virtual
-  documents, nested reference heads, merged package data and 44 invalid operations in both default and strict modes.
+  documents, nested reference heads, merged package data and 49 invalid operations
+  in both default and strict modes. The suite compares 1,800 quotients
+  in 45 batches, including signed fractions and scaled operands. YAML
+  checks cover document streams, ambiguous scalars and round trips.
+  Metadata tests check scope ordering across files, functions and nested
+  rule heads.
   The [GraphQL gateway](../examples/graphql.rego) checks read-only requests,
   including documents with mixed operations. The suite compares complete
   query and schema trees, validation from text and parsed objects, fragment
@@ -59,9 +64,9 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,500 | 2,235 decisions and 265 expected errors matched. |
+| Pass | 2,511 | 2,245 decisions and 266 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 38 | 35 decision cases and 3 error cases stopped at an unsupported operation or other rejection. |
+| Rejected | 27 | 25 decision cases and 2 error cases stopped at an unsupported operation or other rejection. |
 | Outside the adapter | 0 | CI fails if any case is skipped. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 

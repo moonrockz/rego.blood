@@ -8,6 +8,8 @@ priv struct Scanner {
     pos: u64 = 0
     line: u64 = 1
     tokens: Vec<Token> = []
+    notes: Vec<MetadataBlock> = []
+    last_comment: u64 = 0
 }
 
 /// String fragments are JSON tokens. Embedded expressions use the ordinary
@@ -68,6 +70,9 @@ priv fn scan_code(source: str, mut s: Scanner, depth: u64) fails { Error } {
         if std.text.is_ascii_space(b) { continue }
         if b == '#' {
             while s.pos < source.len() && source.byte(s.pos) != '\n' { s.pos += 1 }
+            if depth == 0 && braces == 0 && (s.tokens.is_empty() || s.tokens[s.tokens.len() - 1].line < s.line) {
+                metadata_comment(mut s, source[start + 1..s.pos])
+            }
             continue
         }
         if letter(b) {
@@ -99,14 +104,20 @@ priv fn scan_code(source: str, mut s: Scanner, depth: u64) fails { Error } {
 }
 
 priv fn lex(source: str) -> Vec<Token> fails { Error } {
+    module_parser(source)?.tokens
+}
+
+priv fn module_parser(source: str) -> Parser fails { Error } {
     let s = Scanner {}
     scan_code(source, mut s, 0)?
     s.tokens.push(Token { text: "", line: s.line + 1 })
-    s.tokens
+    Parser { tokens: s.tokens, notes: s.notes }
 }
 
 priv struct Parser {
     tokens: Vec<Token>
+    notes: Vec<MetadataBlock> = []
+    metadata_calls: u64 = 0
     pos: u64 = 0
     package_path: Vec<str> = []
     pipe_depth: u64 = 0

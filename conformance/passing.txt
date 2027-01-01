@@ -86,6 +86,7 @@ aggregates/test-membership.yaml#9
 arithmetic/test-arithmetic-0810.yaml#1
 arithmetic/test-arithmetic-0811.yaml#1
 arithmetic/test-arithmetic-0812.yaml#1
+arithmetic/test-arithmetic-0813.yaml#1
 arithmetic/test-arithmetic-0814.yaml#1
 arithmetic/test-arithmetic-0815.yaml#1
 arithmetic/test-arithmetic-0816.yaml#1
@@ -795,6 +796,9 @@ jsonbuiltins/test-is-valid-empty.yaml#1
 jsonbuiltins/test-is-valid-empty.yaml#2
 jsonbuiltins/test-is-valid.yaml#1
 jsonbuiltins/test-is-valid.yaml#2
+jsonbuiltins/test-is-valid.yaml#3
+jsonbuiltins/test-is-valid.yaml#4
+jsonbuiltins/test-is-valid.yaml#5
 jsonbuiltins/test-json-marshal-with-options.yaml#1
 jsonbuiltins/test-json-marshal-with-options.yaml#2
 jsonbuiltins/test-json-marshal-with-options.yaml#3
@@ -810,6 +814,8 @@ jsonbuiltins/test-json-unmarshal-number-range.yaml#3
 jsonbuiltins/test-jsonbuiltins-0924.yaml#1
 jsonbuiltins/test-jsonbuiltins-0925.yaml#1
 jsonbuiltins/test-jsonbuiltins-0926.yaml#1
+jsonbuiltins/test-jsonbuiltins-0927.yaml#1
+jsonbuiltins/test-jsonbuiltins-0928.yaml#1
 jsonbuiltins/test-jsonbuiltins-lone-surrogates.yaml#1
 jsonbuiltins/test-jsonbuiltins-lone-surrogates.yaml#2
 jsonbuiltins/test-jsonbuiltins-lone-surrogates.yaml#3
@@ -1666,6 +1672,11 @@ regexsplit/test-regexsplit-0862.yaml#4
 regexsplit/test-regexsplit-0862.yaml#5
 regexsplit/test-regexsplit-0863.yaml#1
 regexsplit/test-regexsplit-0864.yaml#1
+regometadatachain/test-regometadatachain-1.yaml#1
+regometadatachain/test-regometadatachain-1.yaml#2
+regometadatachain/test-regometadatachain-1.yaml#3
+regometadatarule/test-regometadatarule-1.yaml#1
+regometadatarule/test-regometadatarule-1.yaml#2
 rendertemplate/rendertemplate.yaml#1
 rendertemplate/rendertemplate.yaml#2
 rendertemplate/rendertemplate.yaml#3

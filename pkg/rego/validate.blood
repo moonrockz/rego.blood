@@ -1,6 +1,8 @@
 namespace rego
 
 priv struct Scope {
+    annotation: std.json.Value = .Null
+    chain: std.json.Value = .Null
     line: u64
     fallback: bool
     locals: Set<str> = Set.new()
@@ -100,7 +102,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
         .Query(kind, args, steps, names) => {
             // A closed comprehension is legal in a default. Its local scope
             // can read input and base data when the fallback is evaluated.
-            let nested = Scope { line: scope.line, fallback: false, functions: scope.functions.clone(), branches: scope.branches.clone(), constants: scope.constants.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
+            let nested = Scope { annotation: scope.annotation.clone(), chain: scope.chain.clone(), line: scope.line, fallback: false, functions: scope.functions.clone(), branches: scope.branches.clone(), constants: scope.constants.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
             let head = Expr.Literal(boolean(true))
             if kind == "every" {
                 head = resolve(args[0], mut scope, kinds, .Collection)?
@@ -120,6 +122,10 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
         },
         .Apply(op, args) => {
             if scope.fallback { fail invalid(scope.line, "Expected a constant default") }
+            // OPA metadata is bound to the enclosing rule, even inside a
+            // comprehension or a function invoked from another package.
+            if op == "rego.metadata.rule" { return .Literal(scope.annotation.clone()) }
+            if op == "rego.metadata.chain" { return .Literal(scope.chain.clone()) }
             if op == "#root" {
                 // Resolve known roots before dependency checking. An arbitrary
                 // computed root could refer back to the current document.
@@ -197,7 +203,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                     _ => false,
                 }
                 let usage = if logical { Context.Predicate } else if op.starts_with("call:") || allow_set || !relation.is_empty() { Context.Collection } else { Context.Value }
-                if i == 0 && (op == "graph.reachable" || op == "graph.reachable_paths" || op == "json.marshal" || op == "json.marshal_with_options") { usage = .Json }
+                if i == 0 && (op == "graph.reachable" || op == "graph.reachable_paths" || op == "yaml.marshal" || op == "json.marshal" || op == "json.marshal_with_options") { usage = .Json }
                 if op == "strings.render_template" && i == 1 { usage = .Json }
                 if op == "providers.aws.sign_req" { usage = .Json }
                 if op == "io.jwt.encode_sign" { usage = .Json }
@@ -439,7 +445,7 @@ priv fn check_body(steps: Vec<Step>, mut scope: Scope, kinds: Map<str, bool>) ->
 
 /// Resolve after collecting all heads so forward references are legal. All
 /// clauses for one document must be acyclic, even unreachable clauses.
-priv fn validate(mut policy: Policy) fails { Error } {
+priv fn validate(mut policy: Policy, metadata: MetadataIndex) fails { Error } {
     let kinds: Map<str, bool> = Map.new()
     let declared: Set<str> = Set.new()
     let defaults: Set<str> = Set.new()
@@ -492,8 +498,19 @@ priv fn validate(mut policy: Policy) fails { Error } {
         }
     }
     let edges: Map<str, Vec<str>> = Map.new()
+    // Shared package metadata can expand into many literal expressions.
+    // Charge the full chain for each call before folding the rule.
+    let metadata_budget = 1048576u64
     for rule in mut policy.rules {
         let scope = Scope { line: rule.line, fallback: rule.fallback, functions: functions.clone(), branches: policy.branches.clone() }
+        if rule.metadata.clone() is .Some(info) {
+            scope.annotation = info.local.get_cloned(0) ?? std.json.object().finish()
+            scope.chain = metadata_chain(info, metadata)
+            let bytes = scope.chain.encode().len()
+            if bytes > metadata_budget / info.calls { fail .Limit }
+            metadata_budget -= bytes * info.calls
+        }
+        rule.metadata = .None
         for name in rule.params.clone() {
             if name == "input" || name == "data" || !scope.locals.insert(name.clone()) {
                 fail invalid(rule.line, "Duplicate or reserved function parameter")

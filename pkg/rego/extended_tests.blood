@@ -20,7 +20,7 @@ test "decimal operations preserve low digits and use numeric equality across sca
     let input = std.json.Value.parse("9007199254740993.125")?
     assert (query(policy, "data.p.ok", input)? ?? .Null).as_bool() == .Some(true)
     assert (query(policy, "data.p.values", .Null)? ?? .Null).encode() == "[-2,-1,-3,1,0.125,0.3,2.2]"
-    assert (try query(policy, "data.p.repeating", .Null)) is .Err(.UnsupportedNumber(_))
+    assert (query(policy, "data.p.repeating", .Null)? ?? .Null).encode() == "0.33333333333333333334"
     assert (try query(policy, "data.p.excessive", .Null)) is .Err(.UnsupportedNumber(_))
     assert (try compile("package p\nv := 1e999999999999999999999")) is .Err(.UnsupportedNumber(_))
 }

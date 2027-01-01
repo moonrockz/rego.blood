@@ -17,8 +17,8 @@ priv fn decimal_math(op: str, x: Decimal, y: Decimal) -> Decimal fails { Error }
         let a = coefficient(x, x.power)?
         let b = coefficient(y, y.power)?
         if op == "*" { return from_big(a.mul(b), x.power + y.power)? }
-        // Divide exactly. Stop at a bounded precision if the quotient
-        // repeats instead of silently changing a comparison by rounding.
+        // Preserve exact quotients when available. Use OPA precision
+        // for repeating results and those requiring more than 128 places.
         let factor = std.bigint.BigInt.from_i64(100000000)
         let power = x.power - y.power
         for i in 0..17 {
@@ -27,7 +27,7 @@ priv fn decimal_math(op: str, x: Decimal, y: Decimal) -> Decimal fails { Error }
             a = a.mul(factor)
             power -= 8
         }
-        fail .UnsupportedNumber("Division requires more than 128 decimal places")
+        return rounded_quotient(x, y)?
     }
     let a = coefficient(x, 0)?
     let b = coefficient(y, 0)?

@@ -182,6 +182,7 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
     if !take(mut p, "(") { return .Name(name) }
     let args = arguments(mut p, ")", depth)?
     if name == "set" && args.is_empty() { return .Apply("set", []) }
+    if name == "rego.metadata.rule" || name == "rego.metadata.chain" { p.metadata_calls += 1 }
     let .Some(arity) = builtin_arity(name) else { return .Apply("call:$name", args) }
     if args.len() == arity + 1 {
         // Only a standalone body call may have an output operand.
@@ -556,15 +557,15 @@ priv fn header(mut p: Parser) -> str fails { Error } {
 /// Parse and validate a single Rego module once for repeated evaluations.
 pub fn compile(source: str) -> Policy fails { Error } {
     if source.len() > 65536 { fail .Limit }
-    let p = Parser { tokens: lex(source)? }
+    let p = module_parser(source)?
     let package_name = header(mut p)?
     if !p.imports.is_empty() { return compile_modules([source.clone()])? }
-    let rules: Vec<Rule> = []
-    while !peek(p).is_empty() { rule(mut p, mut rules)? }
+    let metadata = MetadataIndex {}
+    let rules = module_rules(mut p, mut metadata)?
     lower_paths(mut rules)?
     add_parents(mut rules)
     let policy = Policy { package_name, rules }
-    validate(mut policy)?
+    validate(mut policy, metadata)?
     policy
 }
 
@@ -572,6 +573,7 @@ pub fn compile(source: str) -> Policy fails { Error } {
 /// Internal document paths start with @ so they cannot capture a local variable.
 pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
     if sources.is_empty() || sources.len() > 64 { fail .Limit }
+    let metadata = MetadataIndex {}
     let modules: Vec<Parser> = []
     let packages: Vec<str> = []
     let roots: Set<str> = Set.new()
@@ -579,7 +581,7 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
     for source in sources {
         size += source.len()
         if source.len() > 65536 || size > 1048576 { fail .Limit }
-        let p = Parser { tokens: lex(source)? }
+        let p = module_parser(source)?
         packages.push(header(mut p)?)
         let _ = roots.insert(p.package_path[0].clone())
         modules.push(p)
@@ -610,8 +612,7 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
         }
         // An empty package still contributes an empty object.
         if !declared.contains(packages[i]) { rules.push(empty_object(prefix.clone(), 1)) }
-        let local: Vec<Rule> = []
-        while !peek(p).is_empty() { rule(mut p, mut local)? }
+        let local = module_rules(mut p, mut metadata)?
         for item in local {
             let linked = item.clone()
             linked.module_index = i
@@ -622,7 +623,7 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
     lower_paths(mut rules)?
     add_parents(mut rules)
     let policy = Policy { package_name: packages[0].clone(), rules, roots }
-    validate(mut policy)?
+    validate(mut policy, metadata)?
     policy
 }
 

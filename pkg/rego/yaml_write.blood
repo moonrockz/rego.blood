@@ -1,0 +1,132 @@
+namespace rego
+
+// Compare digit runs by value so e.g. node2 precedes node10.
+priv fn yaml_key_order(a: str, b: str) -> Ordering {
+    let i = 0u64
+    while i < a.len() && i < b.len() {
+        if std.text.is_ascii_digit(a.byte(i)) && std.text.is_ascii_digit(b.byte(i)) {
+            let left = i
+            let right = i
+            while left < a.len() && std.text.is_ascii_digit(a.byte(left)) { left += 1 }
+            while right < b.len() && std.text.is_ascii_digit(b.byte(right)) { right += 1 }
+            let x = i
+            let y = i
+            while x < left && a.byte(x) == '0' { x += 1 }
+            while y < right && b.byte(y) == '0' { y += 1 }
+            if left - x != right - y { return (left - x).cmp(right - y) }
+            let cmp = std.text.cmp(a[x..left], b[y..right])
+            if cmp != .Equal { return cmp }
+            if left != right { return left.cmp(right) }
+            i = left
+        } else {
+            if a.byte(i) != b.byte(i) { return a.byte(i).cmp(b.byte(i)) }
+            i += 1
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn yaml_numeric_text(value: std.json.Value) -> str {
+    let raw = value.encode()
+    if !raw.contains(".") && !raw.contains("e") && !raw.contains("E") { return raw }
+    let n = decimal_value(value)
+    if n.digits == "0" { return if raw.starts_with("-") { "-0" } else { "0" } }
+    let exponent = n.digits.len().to_i64() - 1 + n.power
+    if exponent >= -4 && exponent < 6 { return decimal_text(n) }
+    let text = if n.negative { "-" } else { "" }
+    text.push(n.digits[..1])
+    if n.digits.len() > 1 { text.push(".${n.digits[1..]}") }
+    text.push(if exponent < 0 { "e-" } else { "e+" })
+    let magnitude = if exponent < 0 { -exponent } else { exponent }
+    if magnitude < 10 { text.push("0") }
+    text.push("$magnitude")
+    text
+}
+
+priv fn yaml_ambiguous(text: str) -> bool fails { Error } {
+    match text {
+        "y" | "Y" | "n" | "N" | "yes" | "Yes" | "YES" | "no" | "No" | "NO" |
+        "on" | "On" | "ON" | "off" | "Off" | "OFF" | "<<" |
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" | "-.inf" | "-.Inf" | "-.INF" |
+        ".nan" | ".NaN" | ".NAN" => return true,
+        _ => (),
+    }
+    if !yaml_plain(text)?.is_str() { return true }
+    if text.len() >= 10 && text.byte(4) == '-' && text.byte(7) == '-' && text.is_char_boundary(10) &&
+        (text.len() == 10 || text.byte(10) == 'T' || text.byte(10) == 't' || text.byte(10) == ' ') &&
+        (try std.time.parse_date(text[..10])).ok().is_some() { return true }
+    if text.contains(":") {
+        let parts = text.split(":")
+        for i in 0..parts.len() {
+            if parts[i].is_empty() || (i > 0 && parts[i].len() > 2) { return false }
+            for j in 0..parts[i].len() { if !std.text.is_ascii_digit(parts[i].byte(j)) { return false } }
+            if i > 0 && (ip_number(parts[i], 10) ?? 60) >= 60 { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn yaml_string(text: str, indent: u64, key: bool) -> str fails { Error } {
+    if text.is_empty() { return "\"\"" }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < 32 && b != '\n') || b == 127 { return string(text).encode() }
+    }
+    if text.contains("\n") {
+        if key || text.contains(" \n") { return string(text).encode() }
+        let marker = if text.starts_with(" ") || text.starts_with("\n") { "|2" } else { "|" }
+        if !text.ends_with("\n") { marker.push("-") }
+        else if text == "\n" || text.ends_with("\n\n") { marker.push("+") }
+        let lines = text.split("\n")
+        let pad = std.text.repeat(" ", std.num.max(indent, 2))
+        let end = if text.ends_with("\n") { lines.len() - 1 } else { lines.len() }
+        for i in 0..end {
+            if marker.len() > 1048576 { fail .Limit }
+            marker.push("\n")
+            if !lines[i].is_empty() { marker.push(pad); marker.push(lines[i]) }
+        }
+        return marker
+    }
+    if yaml_ambiguous(text)? { return string(text).encode() }
+    if text.starts_with(" ") || text.ends_with(" ") || text.starts_with("---") || text.starts_with("...") ||
+        text.contains(": ") || text.ends_with(":") || text.contains(" #") || yaml_dash(text) ||
+        text == "?" || text.starts_with("? ") || (text.byte(0) < 128 && ",[]{}#&*!|>'\"%@${std.text.from_scalar(96)}".contains(text[..1])) {
+        return "'${text.replace("'", "''")}'"
+    }
+    text.clone()
+}
+
+priv fn yaml_write(mut out: str, value: std.json.Value, depth: u64, mut remaining: u64) fails { Error } {
+    if depth > 48 || out.len() > 1048576 { fail .Limit }
+    spend(mut remaining)?
+    if value.as_str() is .Some(text) {
+        charge_bytes(text.len(), mut remaining)?
+        out.push(yaml_string(text, depth * 2, false)?)
+    } else if value.is_number() { out.push(yaml_numeric_text(value)) }
+    else if (!value.is_array() && !value.is_object()) || value.len() == 0 { out.push(value.encode()) }
+    else {
+        let names = sorted_keys(value)
+        names.sort_by { a, b => yaml_key_order(a, b) }
+        let pad = std.text.repeat(" ", depth * 2)
+        for i in 0..value.len() {
+            if i != 0 { out.push("\n"); out.push(pad) }
+            if value.is_array() {
+                out.push("- ")
+                yaml_write(mut out, value.at(i) ?? fail .Format, depth + 1, mut remaining)?
+            } else {
+                let child = value.get_view(names[i]) ?? fail .Format
+                charge_bytes(names[i].len(), mut remaining)?
+                out.push(yaml_string(names[i], depth * 2, true)?)
+                out.push(":")
+                if (child.is_object() || child.is_array()) && child.len() > 0 {
+                    out.push("\n")
+                    out.push(pad)
+                    out.push("  ")
+                } else { out.push(" ") }
+                yaml_write(mut out, child, depth + 1, mut remaining)?
+            }
+        }
+    }
+    if out.len() >= 1048576 { fail .Limit }
+}

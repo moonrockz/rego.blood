@@ -625,11 +625,125 @@ def main(binary, root):
         compare(binary, policy, "data.messages.result", path)
         count += 1
 
+    # Compare bare quotients without passing the input through Python floats.
+    # Results include small repeating fractions and large integer-valued floats.
+    policy.write_text("""package fractions
+        values := [z | some x in input; z := x[0] / x[1]]
+        rounded := [round(x) | some x in values]
+    """)
+    rng = random.Random(42)
+    for batch in range(45):
+        pairs = []
+        for _ in range(40):
+            a = rng.randrange(-10**16, 10**16)
+            b = rng.choice([3, 7, 9, 11, 13, 19, 127, 129, 513, 331, 211]) if batch < 15 else rng.randrange(3, 10**12)
+            if a % b == 0:
+                a += 1
+            left = rng.randint(-90, 30) if batch >= 30 else 0
+            right = rng.randint(-10, 80) if batch >= 30 else 0
+            pairs.append(f"[{a}e{left},{b}e{right}]")
+        path.write_text("[" + ",".join(pairs) + "]")
+        compare(binary, policy, "data.fractions.values", path)
+        count += 1
+    path.write_text("[[1,3],[-2,3],[2,7],[-5,7],[1,2],[0,1],[10,17],[5,2]]")
+    compare(binary, policy, "data.fractions.rounded", path)
+    count += 1
+
+    policy.write_text("""package documents
+        valid := yaml.is_valid(input)
+        value := yaml.unmarshal(input)
+        text := yaml.marshal(input)
+        back := yaml.unmarshal(text)
+    """)
+    for source in [
+        "", "---", "# comment\n", "null", "true", "nulls: [~, null, NULL]",
+        "id: 1\nid: 2", "x: 1\n---\ny: 2\n", "a: 1\n---\n\tb: 2\n", "  test:\ntest1: hello\n",
+        "one: 1\r\ntwo: 2\r\n", "a:\n- one\n- two\nb: true",
+        "zones:\n  - name: east\n    hosts: [a, b]\n  - name: west\n    hosts: []",
+        "a: [1, -2, 0.125, .5, 1e3, -010, 0xFF, 0o10, 0b101, 019, 12_345]",
+        "a: [yes, NO, On, off, y, N, Null, 2026-01-01]", "yes: true\n01: ok",
+        "url: https://example.org/x#anchor # ignored", "a: 'it''s # literal' # ignored",
+        'label: "a: b\\nline"', '{"app":{"labels":["east", "west"]}}',
+        "node: {name: ship, ports: [80, 443]}", "msg: |\n  first\n  # second\n",
+        "msg: >-\n  first\n  second\n\n  third\n", "a: [one,\n    two,\n    three]\n",
+        r'msg: "\x41\u0062\U0001F680"', r'msg: "\e\0\a\v\ \_\N\L\P"', r'"\uD800"',
+        "|\nword\n", "x\n... no", "--- # note\none\n... # end", '{"<<": {a: b}}',
+        "x: {\n", "[1,2,3", "bad: : value", "x: ok\n  bad: nope", 123,
+    ]:
+        path.write_text(json.dumps(source))
+        for rule in ("valid", "value"):
+            compare(binary, policy, f"data.documents.{rule}", path)
+            count += 1
+    for value in [
+        None, True, 3, -2.25, "007", "on", "2026-01-02", "a: b", "test # ok",
+        ["", "y", "Null", "foo", "- x", "a'b", "first\nsecond\n"], {}, [],
+        [{"foo": [1, 2, 3]}], {"app": {"name": "部署", "ready": True, "ips": ["::1", "127.0.0.1"]}},
+        {"node10": 10, "node2": 2, "node1": 1}, {"message": "a\n  b\n\n", "x": None},
+        [[{"n": 1}, {"n": 2}], []],
+    ]:
+        path.write_text(json.dumps(value))
+        for rule in ("text", "back"):
+            compare(binary, policy, f"data.documents.{rule}", path)
+            count += 1
+
+    path.write_text("{}")
+    for annotation in [
+        "", "title: Rule", "scope: document\ntitle: Decision", "entrypoint: true",
+        "authors: [A, B <b@example.org>]\norganizations: [ACME, Space]",
+        "authors:\n- name: Flight\n  email: team@example.org\n- Ops",
+        "custom:\n  labels: [red, blue]\n  retry: 3\n  safe: true",
+        "description: |\n  first\n  second", "related_resources:\n- https://example.org",
+        "schemas:\n- input: schema.ship", "schemas:\n- input: {type: object}",
+        "scope: document\ntitle: Doc\nMETADATA\ntitle: Clause",
+        "title: first\nMETADATA\ntitle: second",
+    ]:
+        block = "# METADATA\n# " + annotation.replace("\n", "\n# ") + "\n" if annotation else ""
+        policy.write_text("package notes\n" + block +
+                          "result := [rego.metadata.rule(), rego.metadata.chain()]\n")
+        compare(binary, policy, "data.notes.result", path)
+        count += 1
+
+    parent = root / "parent.rego"
+    parent.write_text("# METADATA\n# scope: subpackages\n# title: All services\npackage services\n")
+    peer = root / "peer.rego"
+    peer.write_text("""# METADATA
+# title: Launch
+package services.launch
+
+# METADATA
+# scope: document
+# title: Check
+result := false if false
+""")
+    policy.write_text("""package services.launch
+
+# METADATA
+# title: Current branch
+result := rego.metadata.chain()
+
+# METADATA
+# title: Function
+f(x) := [x, rego.metadata.rule()]
+answer := f(1)
+
+# METADATA
+# title: Nested
+nested.item := [rego.metadata.rule() | some x in [1, 2]; x == 2]
+""")
+    for name in ("result", "answer", "nested"):
+        compare(binary, policy, f"data.services.launch.{name}", path, path, modules=(parent, peer))
+        count += 1
+
     # Each of these is undefined in default mode. Strict mode must identify
     # the same failure at the same source line in both evaluators.
     sign = "providers.aws.sign_req(input.request, input.config, 0)"
     errors = tuple(('regex.globs_match(input, "a")', value)
                    for value in (1, "é]", "[a", "a**", "[z-a]", "[a-]", "a\\")) + (
+              ("yaml.unmarshal(input)", "[1,2,3"),
+              ("yaml.unmarshal(input)", "a: 1\n---\n\tb: 2\n"),
+              ("yaml.unmarshal(input)", 12),
+              ("yaml.unmarshal(input)", r'"\uD800"'),
+              ("yaml.unmarshal(input)", r'"\xzz"'),
               ('json.match_schema({}, input)', {"type": "unknown"}),
               ('json.match_schema({}, input)', "not JSON"),
               ('json.match_schema(input, {})', "not JSON"),

@@ -1,0 +1,71 @@
+namespace rego
+
+test "metadata chains link annotations across modules in specificity order" {
+    let policy = compile_modules([r#"package fleet.ship
+# METADATA
+# title: Launch
+# authors:
+# - Pilot <p@example.org>
+# custom: {lane: blue}
+allow := [rego.metadata.rule().authors[0].email, rego.metadata.rule().custom.lane,
+          [e.annotations.title | some e in rego.metadata.chain()]]
+plain := [rego.metadata.rule(), rego.metadata.chain()[0]]
+"#, r#"# METADATA
+# title: Ship
+package fleet.ship
+# METADATA
+# scope: document
+# title: Gate
+allow := false if false
+"#, "# METADATA\n# scope: subpackages\n# title: Fleet\npackage fleet"])?
+    assert (query(policy, "data.fleet.ship.allow", .Null)? ?? .Null).encode() ==
+        r#"["p@example.org","blue",["Launch","Gate","Ship","Fleet"]]"#
+    assert (query(policy, "data.fleet.ship.plain", .Null)? ?? .Null).encode() ==
+        r#"[{},{"path":["fleet","ship","plain"]}]"#
+}
+
+test "metadata only attaches to declarations and rejects ambiguous scopes" {
+    let policy = compile("package p\ntext := `\n# METADATA\n# title: fake\n`\nr := rego.metadata.rule()")?
+    assert (query(policy, "data.p.r", .Null)? ?? .Null).encode() == "{}"
+    assert (try compile("package p\n# METADATA\n# scope: unknown\nr := 1")) is .Err(.Invalid { line: 2, .. })
+    assert (try compile("package p\n# METADATA\n# title: [\nr := 1")) is .Err(.Invalid { line: 2, .. })
+    let doc = "package p\n# METADATA\n# scope: document\nr := 1"
+    assert (try compile_modules([doc.clone(), doc])) is .Err(.Invalid { .. })
+    let large = std.text.repeat("a", 20000)
+    let calls = std.text.repeat("rego.metadata.chain(),", 54)
+    assert (try compile("# METADATA\n# title: $large\npackage p\nr := [${calls}0]")) is .Err(.Limit)
+}
+
+test "YAML preserves scalar types and handles compact nested maps and block strings" {
+    let policy = compile(r#"package p
+        parsed := yaml.unmarshal(input)
+        result := [parsed.jobs[0].steps, parsed.jobs[0].note, parsed.state]
+        text := yaml.marshal(input)
+        back := yaml.unmarshal(text)
+    "#)?
+    let source = string("jobs:\n- steps: [010, '010', yes, true, ~]\n  note: |-\n    title\n    # comment\nstate: old\nstate: new")
+    assert (query(policy, "data.p.result", source)? ?? .Null).encode() ==
+        r#"[[8,"010","yes",true,null],"title\n# comment","new"]"#
+    let obj = std.json.Value.parse(r#"{"node10":"yes","node2":"010"}"#)?
+    assert (query(policy, "data.p.text", obj)? ?? .Null).as_str() == .Some("node2: \"010\"\nnode10: \"yes\"\n")
+    assert (query(policy, "data.p.back", obj)? ?? .Null).get("node2")?.as_str() == .Some("010")
+}
+
+test "YAML validates the entire stream and propagates unsupported features and limits" {
+    let policy = compile("package p\nvalid := yaml.is_valid(input)\nvalue := yaml.unmarshal(input)")?
+    let data = std.json.object().finish()
+    let strict = Options { strict_builtin_errors: true }
+    let bad = string("ok\n---\n\tbad: 1\n")
+    assert query(policy, "data.p.value", string("ok\n---\nsecond"))? == .Some(string("ok"))
+    assert query(policy, "data.p.value", bad)?.is_none()
+    assert (try evaluate_with_options(policy, "data.p.value", .Some(bad.clone()), data, strict)) is .Err(.Evaluation { .. })
+    assert evaluate_with_options(policy, "data.p.valid", .Some(bad), data, strict)? == .Some(boolean(false))
+    assert (try query(policy, "data.p.value", string("x: &anchor a"))) is .Err(.UnsupportedYaml(_))
+    assert (try query(policy, "data.p.value", string("{<<: {k: v}}"))) is .Err(.UnsupportedYaml(_))
+    assert (try evaluate(policy, "data.p.valid", string(std.text.repeat("\n", 80)), data, 30)) is .Err(.Limit)
+}
+
+test "division preserves terminating decimals and rounds repeating fractions before use" {
+    let policy = compile("package p\nv := [1 / 40, 1 / 7, round(2 / 3), round(-2 / 3), floor(-1 / 3)]")?
+    assert (query(policy, "data.p.v", .Null)? ?? .Null).encode() == "[0.025,0.14285714285714285714,1,-1,-1]"
+}

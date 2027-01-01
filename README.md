@@ -211,7 +211,7 @@ unsupported calls still return undefined or a library-specific error.
 | Values | JSON null, booleans, strings, integers and decimals with optional exponents, arrays, objects with quoted or computed keys, set literals and `set()` |
 | References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access, composite key patterns such as `items[[id, 2]]`, `input.items[i]` and `input.items[_]` iteration in positive body expressions |
 | Overrides | `with input as value`, dotted input and base-data fields, leaf documents and set replacements, and scoped function replacements with a value or a function of matching arity |
-| Arithmetic | `to_number`, `round`, `ceil`, `floor`, checked `+`, `-`, `*`, exact `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
+| Arithmetic | `to_number`, `round`, `ceil`, `floor`, checked `+`, `-`, `*`, `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
 | Quantities | `units.parse` and `units.parse_bytes` for decimal and binary prefixes, including fractional amounts |
 | Bitwise operations | `bits.and`, `bits.or`, `bits.xor`, `bits.negate`, `bits.lsh`, `bits.rsh` |
 | Sets | Difference (`-`), intersection (`&`), union (`&#124;`), `intersection` and `union` on literal sets of sets |
@@ -220,6 +220,8 @@ unsupported calls still return undefined or a library-specific error.
 | Objects | `object.keys`, `object.union`, `object.union_n`, `object.filter`, `object.remove`, `object.subset` |
 | Networks | `net.lookup_ip_addr`, `net.cidr_is_valid`, `net.cidr_contains`, `net.cidr_intersects`, `net.cidr_contains_matches`, `net.cidr_merge` and `net.cidr_expand` for IPv4 and IPv6 |
 | JSON | `json.match_schema`, `json.verify_schema`, `json.filter`, `json.remove`, `json.patch`, `json.is_valid`, `json.marshal`, `json.marshal_with_options`, `json.unmarshal` |
+| YAML | `yaml.is_valid`, `yaml.unmarshal` and `yaml.marshal` |
+| Annotations | `rego.metadata.rule()` and `rego.metadata.chain()` |
 | GraphQL | `graphql.parse_query`, `graphql.parse_schema`, `graphql.parse`, `graphql.is_valid`, `graphql.schema_is_valid` and `graphql.parse_and_verify` |
 | Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
 | AWS | `providers.aws.sign_req(request, config, time_ns)` for offline Signature Version 4 request signing |
@@ -275,7 +277,34 @@ evaluation and become arrays on JSON export. Functions accept JSON values
 and sets. A set member appears as its own key in `walk` paths. Functions
 used as mocks call the original built-ins within their bodies.
 Missing references and most built-in type
-mismatches yield undefined. Metadata comments are ignored.
+mismatches yield undefined.
+
+Place a `# METADATA` block before a package or rule. Inside a rule,
+`rego.metadata.rule()` returns its annotation or an empty object.
+`rego.metadata.chain()` lists the rule, then any matching document,
+package and subpackages annotations across all compiled modules.
+Each entry has a path and may have annotations. For example:
+
+```rego
+package release
+
+# METADATA
+# title: Release gate
+# custom:
+#   owner: flight
+owner := rego.metadata.rule().custom.owner
+```
+
+The compiler accepts dotted schema references and inline definitions as
+metadata. They do not enforce input validation. Each metadata call counts
+its full encoded chain toward a shared 1 MiB expansion limit.
+
+The YAML reader supports block and flow collections, quoted and plain
+scalars, and literal and folded text. It checks the entire document stream
+and returns the first document. Unsupported constructs such as tags,
+anchors and aliases raise `UnsupportedYaml`. This also applies to
+`yaml.is_valid`. The reader and writer limit depth to 48 and size to
+1 MiB. Some multiline forms and diagnostics differ from OPA.
 
 `json.patch(document, operations)` applies `add`, `remove`, `replace`,
 `move`, `copy` and `test` in order, leaving the original document intact.
@@ -310,12 +339,16 @@ hostnames raise `UnmockedBuiltin` unless the policy supplies a result,
 for example `with net.lookup_ip_addr as {"192.0.2.4"}`. No DNS requests
 leave the evaluator.
 
-Numeric comparisons and arithmetic use exact decimal digits and Blood big
+Numeric comparisons, addition, subtraction and multiplication use exact decimal digits and Blood big
 integers. For example, `0.1 + 0.2 == 0.3` succeeds. A value supports up to
 4,096 significant digits and a normalized decimal exponent from −32,768 to
 32,768. Aligning operands can add up to 4,096 zeros. Division by zero is
-undefined. A repeating quotient such as `1 / 3` or a division needing more
-than 128 extra decimal places raises `UnsupportedNumber`. The `%f` formatter
+undefined. Division keeps exact results through 128 extra decimal places.
+For repeating or longer quotients, it rounds the operands and quotient
+to 64 significant binary bits, as in OPA 1.23. For example, `1 / 3`
+returns `0.33333333333333333334`. This fallback accepts normalized
+operand exponents from −4,096 to 4,096. Chained calculations and very
+precise terminating quotients can still differ from OPA. The `%f` formatter
 uses binary64 rounding and supports up to 18 decimal places.
 
 GraphQL parsing returns OPA-style syntax trees. Pass query text when using
@@ -438,8 +471,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,500 of 2,538 cases in OPA 1.23.0, including 2,235 decision cases and
-265 expected errors. The evaluator rejects the other 38 cases. The runner skips none.
+2,511 of 2,538 cases in OPA 1.23.0, including 2,245 decision cases and
+266 expected errors. The evaluator rejects the other 27 cases. The runner skips none.
 
 ## Website
 

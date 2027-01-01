@@ -1,0 +1,224 @@
+namespace rego
+
+// Block locations are token offsets, not line searches. A string containing
+// "# METADATA" is never a comment and cannot annotate a declaration.
+priv struct MetadataBlock {
+    token: u64
+    line: u64
+    text: str = ""
+}
+
+priv struct RuleMetadata {
+    path: Vec<str>
+    calls: u64
+    package_size: u64
+    local: Vec<std.json.Value> = []
+}
+
+priv struct MetadataIndex {
+    scoped: Map<str, std.json.Value> = Map.new()
+    remaining: u64 = 1048576
+}
+
+priv fn metadata_comment(mut s: Scanner, comment: str) {
+    if std.text.trim(comment) == "METADATA" {
+        s.notes.push(MetadataBlock { token: s.tokens.len(), line: s.line })
+    } else if !s.notes.is_empty() && s.last_comment + 1 == s.line {
+        let i = s.notes.len() - 1
+        if s.notes[i].token == s.tokens.len() {
+            let at = if comment.starts_with(" ") { 1u64 } else { 0u64 }
+            s.notes[i].text.push(comment[at..])
+            s.notes[i].text.push("\n")
+        }
+    } else { return }
+    s.last_comment = s.line
+}
+
+priv fn annotation_text(value: std.json.Value, line: u64) -> str fails { Error } {
+    if value is .Null { return "" }
+    if value.is_array() || value.is_object() { fail invalid(line, "Expected a metadata string") }
+    value.as_str() ?? value.encode()
+}
+
+priv fn annotation_author(value: std.json.Value, line: u64) -> std.json.Value fails { Error } {
+    let name = ""
+    let email = ""
+    if value.is_object() {
+        name = annotation_text(value.get("name") ?? .Null, line)?
+        email = annotation_text(value.get("email") ?? .Null, line)?
+    } else {
+        let text = annotation_text(value, line)?
+        if (try text.find("<")).ok() is .Some(at) && text.ends_with(">") {
+            name = std.text.trim(text[..at])
+            email = std.text.trim(text[at + 1..text.len() - 1])
+        } else { name = text }
+    }
+    let author = std.json.object()
+    if !name.is_empty() { author.push("name", string(name)) }
+    if !email.is_empty() { author.push("email", string(email)) }
+    author.finish()
+}
+
+priv fn annotation_resource(value: std.json.Value, line: u64) -> std.json.Value fails { Error } {
+    let ref = if value.is_object() { string_field(value, "ref") } else { annotation_text(value, line)? }
+    let description = string_field(value, "description")
+    let resource = std.json.object()
+    resource.push("ref", string(ref))
+    if !description.is_empty() { resource.push("description", string(description)) }
+    resource.finish()
+}
+
+priv fn annotation_path(parts: Vec<str>) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for part in parts { values.push(string(part)) }
+    array(values)
+}
+
+priv fn annotation_schema(value: std.json.Value, line: u64) -> std.json.Value fails { Error } {
+    if !value.is_object() || value.len() != 1 { fail invalid(line, "Expected one schema mapping") }
+    let path = sorted_keys(value)[0].clone()
+    let definition = value.get(path) ?? fail .Format
+    let obj = std.json.object()
+    obj.push("path", annotation_path(path.split(".")))
+    if definition.as_str() is .Some(reference) {
+        obj.push("schema", annotation_path(reference.split(".")))
+    } else if definition.is_object() { obj.push("definition", definition) }
+    else { fail invalid(line, "Expected a schema object or reference") }
+    obj.finish()
+}
+
+priv fn parse_annotation(note: MetadataBlock, package_scope: bool, mut remaining: u64) -> std.json.Value fails { Error } {
+    let doc = yaml_read(note.text, mut remaining) catch {
+        Error.Evaluation { message, .. } => fail invalid(note.line, message),
+        error => fail error,
+    }
+    if !doc.is_object() { fail invalid(note.line, "Expected a METADATA mapping") }
+    let entry = doc.get("entrypoint") ?? boolean(false)
+    let entrypoint = entry.as_bool() ?? fail invalid(note.line, "Expected boolean entrypoint")
+    let scope = string_field(doc, "scope")
+    if scope.is_empty() { scope = if package_scope { "package" } else if entrypoint { "document" } else { "rule" } }
+    if scope != "rule" && scope != "document" && scope != "package" && scope != "subpackages" {
+        fail invalid(note.line, "Invalid annotation scope '$scope'")
+    }
+    if package_scope != (scope == "package" || scope == "subpackages") { fail invalid(note.line, "Misplaced '$scope' metadata") }
+    if entrypoint && scope != "package" && scope != "document" { fail invalid(note.line, "Invalid entrypoint scope") }
+    let out = std.json.object()
+    out.push("scope", string(scope))
+    if entrypoint { out.push("entrypoint", boolean(true)) }
+    for key in ["title", "description"] {
+        let text = annotation_text(doc.get(key) ?? .Null, note.line)?
+        if !text.is_empty() { out.push(key, string(text)) }
+    }
+    if doc.get_view("custom") is .Some(custom) && !(custom is .Null) {
+        if !custom.is_object() { fail invalid(note.line, "Expected a custom metadata object") }
+        if custom.len() > 0 { out.push("custom", custom.to_owned()) }
+    }
+    for key in ["authors", "organizations", "related_resources", "schemas"] {
+        let .Some(items) = doc.get_view(key) else { continue }
+        if items is .Null { continue }
+        if !items.is_array() { fail invalid(note.line, "Expected a list for metadata $key") }
+        let values: Vec<std.json.Value> = []
+        for item in members(items) {
+            spend(mut remaining)?
+            values.push(match key {
+                "authors" => annotation_author(item, note.line)?,
+                "related_resources" => annotation_resource(item, note.line)?,
+                "schemas" => annotation_schema(item, note.line)?,
+                _ => string(annotation_text(item, note.line)?),
+            })
+        }
+        if !values.is_empty() { out.push(key, array(values)) }
+    }
+    out.finish()
+}
+
+priv fn metadata_key(scope: str, path: Vec<str>) -> str {
+    "$scope${annotation_path(path).encode()}"
+}
+
+priv fn annotations_at(p: Parser, mut cursor: u64, token: u64, path: Vec<str>, mut index: MetadataIndex) -> Vec<std.json.Value> fails { Error } {
+    let local: Vec<std.json.Value> = []
+    while cursor < p.notes.len() && p.notes[cursor].token <= token {
+        let note = p.notes[cursor]
+        if note.token != token { fail invalid(note.line, "Expected a declaration after METADATA") }
+        let annotation = parse_annotation(note, token == 0, mut index.remaining)?
+        let scope = string_field(annotation, "scope")
+        if scope == "rule" { local.push(annotation) }
+        else {
+            let key = metadata_key(scope, path)
+            if index.scoped.contains(key) { fail invalid(note.line, "Duplicate $scope annotation") }
+            index.scoped.insert(key, annotation)
+        }
+        cursor += 1
+    }
+    local
+}
+
+// Preserve the static part of a head before reference lowering and linking.
+// The metadata for a dynamic child ends at its last statically known parent.
+priv fn metadata_path(package_path: Vec<str>, head: Rule) -> Vec<str> {
+    let path = package_path.clone()
+    for part in head.name.split(".") { path.push(part.clone()) }
+    if head.keyed && head.head is .Array(pair) {
+        if head.tree && pair[0] is .Array(parts) {
+            for part in parts {
+                let .Literal(value) = part else { break }
+                let .Some(field) = value.as_str() else { break }
+                path.push(field.clone())
+            }
+        } else if pair[0] is .Literal(key) && key.as_str() is .Some(field) { path.push(field.clone()) }
+    }
+    path
+}
+
+priv fn module_rules(mut p: Parser, mut index: MetadataIndex) -> Vec<Rule> fails { Error } {
+    let cursor = 0u64
+    let _ = annotations_at(p, mut cursor, 0, p.package_path, mut index)?
+    let rules: Vec<Rule> = []
+    while !peek(p).is_empty() {
+        let token = p.pos
+        let first = rules.len()
+        p.metadata_calls = 0
+        rule(mut p, mut rules)?
+        if p.metadata_calls == 0 && (cursor == p.notes.len() || p.notes[cursor].token > token) { continue }
+        let path = metadata_path(p.package_path, rules[first])
+        let local = annotations_at(p, mut cursor, token, path, mut index)?
+        if p.metadata_calls > 0 {
+            for i in first..rules.len() {
+                rules[i].metadata = .Some(RuleMetadata { calls: p.metadata_calls, path: path.clone(), package_size: p.package_path.len(),
+                    local: if i == first { local.clone() } else { [] } })
+            }
+        }
+    }
+    if cursor < p.notes.len() { fail invalid(p.notes[cursor].line, "Expected a declaration after METADATA") }
+    rules
+}
+
+priv fn metadata_entry(path: Vec<str>, note: Option<std.json.Value>) -> std.json.Value {
+    let entry = std.json.object()
+    entry.push("path", annotation_path(path))
+    if note is .Some(annotation) { entry.push("annotations", annotation) }
+    entry.finish()
+}
+
+priv fn metadata_chain(info: RuleMetadata, index: MetadataIndex) -> std.json.Value {
+    let entries: Vec<std.json.Value> = []
+    if info.local.is_empty() { entries.push(metadata_entry(info.path, .None)) }
+    let i = info.local.len()
+    while i > 0 {
+        i -= 1
+        entries.push(metadata_entry(info.path, .Some(info.local[i].clone())))
+    }
+    for scope in ["document", "package", "subpackages"] {
+        let length = if scope == "document" { info.path.len() } else { info.package_size }
+        while length > 0 {
+            let prefix = info.path.slice(0, length)
+            if index.scoped.lookup(metadata_key(scope, prefix)) is .Some(note) {
+                entries.push(metadata_entry(prefix, .Some(note.clone())))
+            }
+            if scope != "subpackages" { break }
+            length -= 1
+        }
+    }
+    array(entries)
+}

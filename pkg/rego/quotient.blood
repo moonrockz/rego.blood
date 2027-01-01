@@ -1,0 +1,86 @@
+namespace rego
+
+// OPA 1.23 divides with Go big.Float's default 64 significant binary bits.
+// A positive value here is significand * 2^power. Keep the sign separately
+// and use integer remainders for every rounding decision.
+priv struct BinaryRatio {
+    significand: std.bigint.BigInt
+    power: i64
+}
+
+priv fn ratio_even(n: std.bigint.BigInt) -> bool {
+    n.bit_and(std.bigint.BigInt.one()).is_zero()
+}
+
+priv fn rounded_ratio(move a: std.bigint.BigInt, move b: std.bigint.BigInt) -> BinaryRatio fails { Error } {
+    let power = a.bit_len().to_i64() - b.bit_len().to_i64() - 63
+    if power < 0 { a = a.shl((-power).to_u64()) }
+    else { b = b.shl(power.to_u64()) }
+    if a < b.shl(63) {
+        a = a.shl(1)
+        power -= 1
+    }
+    let (q, rem) = a.div_rem(b) ?? fail .Format
+    let twice = rem.shl(1)
+    if twice > b || (twice == b && !ratio_even(q)) { q = q.add(std.bigint.BigInt.one()) }
+    if q.bit_len() > 64 { q = q.shr(1); power += 1 }
+    BinaryRatio { significand: q, power }
+}
+
+priv fn binary_operand(n: Decimal) -> BinaryRatio fails { Error } {
+    if n.power < -4096 || n.power > 4096 { fail .UnsupportedNumber("Division scale limit exceeded") }
+    let numerator = std.bigint.BigInt.parse(n.digits) ?? fail .Format
+    let denominator = std.bigint.BigInt.one()
+    if n.power < 0 { denominator = std.bigint.BigInt.parse("1${zeros((-n.power).to_u64())}") ?? fail .Format }
+    if n.power > 0 { numerator = std.bigint.BigInt.parse("${n.digits}${zeros(n.power.to_u64())}") ?? fail .Format }
+    rounded_ratio(numerator, denominator)?
+}
+
+// Find the shortest decimal within half a binary unit of the rounded
+// quotient. Both endpoints are included only for an even significand.
+priv fn shortest_ratio(value: BinaryRatio, negative: bool) -> Decimal fails { Error } {
+    let denominator = std.bigint.BigInt.one()
+    let numerator = value.significand.clone()
+    let margin = std.bigint.BigInt.one()
+    let inclusive = ratio_even(numerator)
+    if value.power >= 0 {
+        numerator = numerator.shl(value.power.to_u64())
+        margin = margin.shl(value.power.to_u64())
+    } else { denominator = denominator.shl((-value.power).to_u64()) }
+    // Begin at the largest candidate decimal place. If the estimate is
+    // one place high the first division simply yields a leading zero.
+    let power = numerator.to_str().len().to_i64() - denominator.to_str().len().to_i64()
+    if power > 0 {
+        let scale = std.bigint.BigInt.parse("1${zeros(power.to_u64())}") ?? fail .Format
+        denominator = denominator.mul(scale)
+    } else if power < 0 {
+        margin = std.bigint.BigInt.parse("1${zeros((-power).to_u64())}") ?? fail .Format
+        numerator = numerator.mul(margin)
+    }
+    let ten = std.bigint.BigInt.from_i64(10)
+    for _ in 0..23 {
+        let (q, r) = numerator.div_rem(denominator) ?? fail .Format
+        let down = r.shl(1)
+        let up = denominator.sub(r).shl(1)
+        let lower = down < margin || (inclusive && down == margin)
+        let upper = up < margin || (inclusive && up == margin)
+        if lower || upper {
+            if upper && (!lower || up < down || (up == down && !ratio_even(q))) {
+                q = q.add(std.bigint.BigInt.one())
+            }
+            return from_big(if negative { q.neg() } else { q }, power)?
+        }
+        numerator = numerator.mul(ten)
+        margin = margin.mul(ten)
+        power -= 1
+    }
+    fail .Format
+}
+
+priv fn rounded_quotient(x: Decimal, y: Decimal) -> Decimal fails { Error } {
+    let left = binary_operand(x)?
+    let right = binary_operand(y)?
+    let result = rounded_ratio(left.significand, right.significand)?
+    result.power += left.power - right.power
+    shortest_ratio(result, x.negative != y.negative)?
+}

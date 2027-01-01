@@ -1,0 +1,202 @@
+namespace rego
+
+// YAML's JSON-compatible value model. Keep a single slot per key, even
+// when a later entry replaces an earlier mapping value.
+priv struct YamlMap {
+    names: Vec<str> = []
+    values: Vec<std.json.Value> = []
+    slots: Map<str, u64> = Map.new()
+}
+
+priv fn yaml_put(mut fields: YamlMap, key: std.json.Value, move value: std.json.Value) fails { Error } {
+    if key is .Null || key.is_object() || key.is_array() { fail .UnsupportedYaml("non-scalar or null mapping key") }
+    let name = key.as_str() ?? key.encode()
+    if fields.slots.lookup(name) is .Some(i) { fields.values[i] = value }
+    else {
+        fields.slots.insert(name.clone(), fields.names.len())
+        fields.names.push(name.clone())
+        fields.values.push(value)
+    }
+}
+
+priv fn yaml_object(move fields: YamlMap) -> std.json.Value {
+    .Object { keys: fields.names.items, values: fields.values.items }
+}
+
+priv fn yaml_error(line: u64, reason: str) -> Error {
+    bad_call("yaml.unmarshal", "yaml: line $line: $reason")
+}
+
+priv fn yaml_number(text: str) -> Option<std.json.Value> fails { Error } {
+    let first = text.byte(0)
+    if !std.text.is_ascii_digit(first) && first != '+' && first != '-' && first != '.' { return .None }
+    let negative = first == '-'
+    let start = if negative || first == '+' { 1u64 } else { 0u64 }
+    let n = text[start..].clone().replace("_", "")
+    if n.is_empty() { return .None }
+    let sign = if negative { "-" } else { "" }
+    if n.len() > 1 && n.starts_with("0") {
+        let prefix = std.text.lower(n[..if n.byte(1) < 128 { 2u64 } else { 1u64 }])
+        let base = match prefix {
+            "0b" => 2u32,
+            "0o" => 8u32,
+            "0x" => 16u32,
+            _ => 8u32,
+        }
+        let explicit = prefix == "0b" || prefix == "0o" || prefix == "0x"
+        let digits = if explicit { n[2..].clone() } else { n.clone() }
+        if digits.len() > 4096 { fail .Limit }
+        if !digits.is_empty() && std.text.is_ascii_alnum(digits.byte(0)) &&
+            (try std.bigint.BigInt.parse_radix(digits, base)).ok() is .Some(number) {
+            let value = std.json.Value.parse("$sign${number.to_str()}") ?? fail .Format
+            check_document(value, 0)?
+            return .Some(value)
+        }
+        if explicit { return .None }
+        let i = 0u64
+        while i + 1 < n.len() && n.byte(i) == '0' && std.text.is_ascii_digit(n.byte(i + 1)) { i += 1 }
+        n = n[i..].clone()
+    }
+    if n.starts_with(".") && n.len() > 1 && std.text.is_ascii_digit(n.byte(1)) { n = "0$n" }
+    if !std.text.is_ascii_digit(n.byte(0)) { return .None }
+    if n.ends_with(".") { n.push("0") }
+    let parsed = std.json.Value.parse("$sign$n") ?? return .None
+    if !parsed.is_number() { return .None }
+    check_document(parsed, 0)?
+    .Some(parsed)
+}
+
+priv fn yaml_plain(text: str) -> std.json.Value fails { Error } {
+    match text {
+        "" | "~" | "null" | "Null" | "NULL" => .Null,
+        "true" | "True" | "TRUE" => boolean(true),
+        "false" | "False" | "FALSE" => boolean(false),
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" | "-.inf" | "-.Inf" | "-.INF" |
+        ".nan" | ".NaN" | ".NAN" => fail bad_call("yaml.unmarshal", "non-finite number"),
+        _ => yaml_number(text)? ?? string(text),
+    }
+}
+
+priv fn yaml_space(text: str, mut pos: u64) {
+    while pos < text.len() && std.text.is_ascii_space(text.byte(pos)) { pos += 1 }
+}
+
+// YAML has its own escape alphabet. In particular \x takes two digits,
+// \U takes eight and each escape must denote a Unicode scalar on its own.
+priv fn yaml_escape(text: str, mut pos: u64) -> str fails { Error } {
+    let c = text.byte(pos)
+    pos += 1
+    if c == 'x' || c == 'u' || c == 'U' {
+        let end = pos + (if c == 'x' { 2u64 } else if c == 'u' { 4u64 } else { 8u64 })
+        for i in pos..end {
+            if i >= text.len() || !std.text.is_ascii_hexdigit(text.byte(i)) {
+                fail bad_call("yaml.unmarshal", "yaml: did not find expected hexdecimal number")
+            }
+        }
+        let scalar = std.num.parse_u64_radix(text[pos..end], 16) ?? fail .Format
+        if scalar > 1114111 || (scalar >= 55296 && scalar <= 57343) {
+            fail bad_call("yaml.unmarshal", "yaml: found invalid Unicode character escape code")
+        }
+        pos = end
+        return std.text.from_scalar(scalar.to_u32())
+    }
+    let scalar = match c {
+        '0' => 0u32, 'a' => 7u32, 'b' => 8u32, 't' | '\t' => 9u32,
+        'n' => 10u32, 'v' => 11u32, 'f' => 12u32, 'r' => 13u32,
+        'e' => 27u32, ' ' => 32u32, '"' => 34u32, '\\' => 92u32,
+        'N' => 133u32, '_' => 160u32, 'L' => 8232u32, 'P' => 8233u32,
+        _ => fail bad_call("yaml.unmarshal", "yaml: found unknown escape character"),
+    }
+    std.text.from_scalar(scalar)
+}
+
+priv fn yaml_quoted(text: str, mut pos: u64, line: u64) -> std.json.Value fails { Error } {
+    let quote = text.byte(pos)
+    pos += 1
+    let start = pos
+    let out = ""
+    while pos < text.len() {
+        let c = text.byte(pos)
+        pos += 1
+        if quote == '"' && c == '\\' && pos < text.len() {
+            out.push(text[start..pos - 1])
+            out.push(yaml_escape(text, mut pos)?)
+            start = pos
+        } else if c == quote {
+            out.push(text[start..pos - 1])
+            if quote != 39 || pos == text.len() || text.byte(pos) != 39 { return string(out) }
+            out.push("'")
+            pos += 1
+            start = pos
+        }
+    }
+    fail yaml_error(line, "found unexpected end of stream")
+}
+
+priv fn yaml_inline(text: str, mut pos: u64, line: u64, flow: bool, key: bool, depth: u64, mut remaining: u64) -> std.json.Value fails { Error } {
+    if depth > 48 { fail .Limit }
+    spend(mut remaining)?
+    yaml_space(text, mut pos)
+    if pos == text.len() { fail yaml_error(line, "did not find expected node content") }
+    let first = text.byte(pos)
+    if first == '"' || first == 39 { return yaml_quoted(text, mut pos, line)? }
+    if first == '[' || first == '{' {
+        let mapping = first == '{'
+        let close = if mapping { '}' } else { ']' }
+        let items: Vec<std.json.Value> = []
+        let fields = YamlMap {}
+        pos += 1
+        loop {
+            yaml_space(text, mut pos)
+            if pos < text.len() && text.byte(pos) == close { pos += 1; break }
+            let key_start = pos
+            let item = yaml_inline(text, mut pos, line, true, mapping, depth + 1, mut remaining)?
+            yaml_space(text, mut pos)
+            if mapping {
+                if std.text.trim_end(text[key_start..pos]) == "<<" { fail .UnsupportedYaml("merge key") }
+                let value = std.json.Value.Null
+                if pos < text.len() && text.byte(pos) == ':' {
+                    pos += 1
+                    yaml_space(text, mut pos)
+                    if pos < text.len() && text.byte(pos) != ',' && text.byte(pos) != close {
+                        value = yaml_inline(text, mut pos, line, true, false, depth + 1, mut remaining)?
+                        yaml_space(text, mut pos)
+                    }
+                }
+                yaml_put(mut fields, item, value)?
+            } else { items.push(item) }
+            if pos < text.len() && text.byte(pos) == close { pos += 1; break }
+            if pos == text.len() || text.byte(pos) != ',' {
+                fail yaml_error(line, if mapping { "did not find expected ',' or '}'" } else { "did not find expected ',' or ']'" })
+            }
+            pos += 1
+        }
+        if mapping { return yaml_object(fields) }
+        return array(items)
+    }
+    if first == '*' || first == '&' || first == '!' || first == '%' { fail .UnsupportedYaml("anchors, aliases, tags or directives") }
+    if first == '@' || first == 96 || first == ',' || first == ']' || first == '}' {
+        fail yaml_error(line, "found character that cannot start any token")
+    }
+    let start = pos
+    while pos < text.len() {
+        let c = text.byte(pos)
+        if flow && (c == ',' || c == ']' || c == '}' || c == '[' || c == '{') { break }
+        if c == ':' && (pos + 1 == text.len() || std.text.is_ascii_space(text.byte(pos + 1)) ||
+            (flow && (text.byte(pos + 1) == ',' || text.byte(pos + 1) == '}'))) {
+            if key { break }
+            fail yaml_error(line, "mapping values are not allowed in this context")
+        }
+        pos += 1
+    }
+    if pos == start { fail yaml_error(line, "did not find expected node content") }
+    yaml_plain(std.text.trim_end(text[start..pos]))?
+}
+
+priv fn yaml_value(text: str, line: u64, depth: u64, mut remaining: u64) -> std.json.Value fails { Error } {
+    let pos = 0u64
+    let result = yaml_inline(text, mut pos, line, false, false, depth, mut remaining)?
+    yaml_space(text, mut pos)
+    if pos != text.len() { fail yaml_error(line, "did not find expected key") }
+    result
+}

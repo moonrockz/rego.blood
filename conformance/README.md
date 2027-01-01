@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 1,198 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 1,264 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -16,7 +16,7 @@ neither OPA nor Python.
   limits, URIs and label sets. The suite also compares mixed-family CIDR
   merging and 28 regex patterns applied to 11 texts each, checking captures,
   splitting and replacement. It checks UUID parsing, glob escaping, virtual
-  documents, nested reference heads, merged package data and 53 invalid operations
+  documents, nested reference heads, merged package data and 61 invalid operations
   in both default and strict modes. The suite compares 1,800 quotients
   in 45 batches, including signed fractions and scaled operands. YAML
   checks cover document streams, ambiguous scalars and round trips.
@@ -57,6 +57,10 @@ neither OPA nor Python.
   entire parsed records, including the public keys, raw fields, requested
   extensions and alternative names. They also cover mixed bundles with
   the RSA fixture, CRLF line endings, base64 PEM and concatenated DER.
+  Private-key tests generate disposable RSA and Ed25519 keys with OpenSSL
+  in a temporary directory. They compare complete key lists, JWKs and TLS
+  records, including PEM bundles, DER inputs, mismatched pairs and damaged
+  RSA components. Comparison failures redact the generated key material.
   Template checks include nested scopes, empty ranges, missing keys and
   whitespace trimming. Address comparisons use numeric literals and
   scoped replacements so they never require external DNS.
@@ -69,9 +73,9 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,522 | 2,256 decisions and 266 expected errors matched. |
+| Pass | 2,529 | 2,262 decisions and 267 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 16 | 14 decision cases and 2 error cases stopped at an unsupported operation or other rejection. |
+| Rejected | 9 | 8 decision cases and 1 error case stopped at an unsupported operation or other rejection. |
 | Outside the adapter | 0 | CI fails if any case is skipped. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 
@@ -138,7 +142,7 @@ with this operation.
 
 ## Run locally
 
-Use Blood 0.0.28, OPA 1.23.0, Python 3 with venv and Git. From the repository root run
+Use Blood 0.0.28, OPA 1.23.0, Python 3 with venv, OpenSSL 3 and Git. From the repository root run
 
 ```sh
 work=$(mktemp -d)

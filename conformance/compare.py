@@ -17,7 +17,7 @@ def run(*command):
     return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
 
 
-def compare(binary, policy, query, path, data=None, *, partial=False, modules=(), merge=False):
+def compare(binary, policy, query, path, data=None, *, partial=False, modules=(), merge=False, redact=None):
     blood = [binary]
     if merge:
         blood.append("--merge-base-data")
@@ -35,7 +35,69 @@ def compare(binary, policy, query, path, data=None, *, partial=False, modules=()
     actual = UNDEFINED if output == "undefined" else decode(output)
 
     if canonical(expected, partial) != canonical(actual, partial):
+        if redact:
+            raise AssertionError(f"{query} differs from OPA for {redact} (values redacted)")
         raise AssertionError(f"{query} for {path.read_text()}: OPA {expected!r}, Blood {actual!r}")
+
+
+def disposable_pair(root, algorithm):
+    """Only test data. The enclosing temporary directory owns all key files."""
+    path = root / (algorithm + ".pem")
+    args = ["-pkeyopt", "rsa_keygen_bits:2048"] if algorithm == "RSA" else []
+    subprocess.run(["openssl", "genpkey", "-algorithm", algorithm, *args, "-out", path],
+                   check=True, stderr=subprocess.PIPE)
+    cert = run("openssl", "req", "-new", "-x509", "-key", path, "-days", "1",
+               "-subj", "/CN=lander.example.org", "-addext", "subjectAltName=URI:spiffe://test/lander")
+    return cert + "\n", path.read_text()
+
+
+def key_cases(binary, policy, path):
+    policy.write_text("""package keyparse
+        keys := crypto.parse_private_keys(input)
+        jwk := crypto.x509.parse_rsa_private_key(input)
+        pair := crypto.x509.parse_keypair(input.cert, input.key)
+    """)
+    root = path.parent
+    cert, key = disposable_pair(root, "RSA")
+    traditional = run("openssl", "pkey", "-in", root / "RSA.pem", "-traditional") + "\n"
+    ed_cert, ed = disposable_pair(root, "ED25519")
+    _, other = disposable_pair(root, "RSA")
+
+    def wrapped(pem):
+        return base64.b64encode(pem.encode()).decode()
+
+    def der(pem):
+        return "".join(pem.splitlines()[1:-1])
+
+    # Keep the DER envelope intact but make a CRT field inconsistent.
+    damaged = bytearray(base64.b64decode(der(traditional)))
+    damaged[-1] ^= 1
+    invalid = ("-----BEGIN RSA PRIVATE KEY-----\n" + base64.b64encode(damaged).decode()
+               + "\n-----END RSA PRIVATE KEY-----\n")
+    count = 0
+    for i, source in enumerate([
+        "", "nope", "invalid", cert, key, ed, traditional, wrapped(key), wrapped(ed),
+        wrapped(traditional), wrapped(wrapped(key)), invalid, key + ed, ed + key, cert + ed + traditional,
+        wrapped(key + cert + ed), key.replace("\n", "\r\n"), der(key),
+        "-----BEGIN PRIVATE KEY-----\n***\n-----END PRIVATE KEY-----",
+        key + "-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----",
+    ]):
+        path.write_text(json.dumps(source))
+        for name in ("keys", "jwk"):
+            compare(binary, policy, f"data.keyparse.{name}", path, redact=f"key bundle {i}")
+            count += 1
+    for i, (chain, private) in enumerate([
+        (cert, key), (ed_cert, ed), (cert, traditional),
+        (wrapped(cert), wrapped(key)), (wrapped(ed_cert), wrapped(ed)),
+        (der(cert), der(key)), (der(cert), der(traditional)), (der(ed_cert), der(ed)),
+        (cert + ed_cert, key), (ed_cert + cert, ed), (cert, key + ed),
+        (cert.replace("\n", "\r\n"), key.replace("\n", "\r\n")),
+        (cert, invalid), (cert, other), (ed_cert, key), (cert, ed), (key, cert), (cert, cert),
+    ]):
+        path.write_text(json.dumps(dict(cert=chain, key=private)))
+        compare(binary, policy, "data.keyparse.pair", path, redact=f"key pair {i}")
+        count += 1
+    return count
 
 
 def glob_pattern(rng):
@@ -46,7 +108,7 @@ def glob_pattern(rng):
 
 def main(binary, root):
     path = root / "input.json"
-    count = 0
+    count = key_cases(binary, root / "keys.rego", path)
     for command in ("show", "compare", "delete", None):
         for roles in ([], ["reader"], ["unknown", "analyst"]):
             for disabled in (True, False):
@@ -795,6 +857,14 @@ nested.item := [rego.metadata.rule() | some x in [1, 2]; x == 2]
               ('json.match_schema({}, input)', {"type": "unknown"}),
               ('json.match_schema({}, input)', "not JSON"),
               ('json.match_schema(input, {})', "not JSON"),
+              ("crypto.parse_private_keys(input)", 1),
+              ("crypto.parse_private_keys(input)", "-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----"),
+              ("crypto.x509.parse_rsa_private_key(input)", ""),
+              ("crypto.x509.parse_rsa_private_key(input)", "invalid"),
+              ("crypto.x509.parse_rsa_private_key(input)", False),
+              ('crypto.x509.parse_keypair(input, "")', "invalid"),
+              ('crypto.x509.parse_keypair("", input)', 2),
+              ('crypto.x509.parse_keypair(input, input)', ""),
               ("crypto.x509.parse_certificates(input)", "YmFkc3RyaW5n"),
               ("crypto.x509.parse_certificates(input)", "foobar"),
               ("crypto.x509.parse_certificates(input)", rsa["pem"]),

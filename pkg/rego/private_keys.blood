@@ -1,0 +1,123 @@
+namespace rego
+
+// Parse caller-supplied key material only. Never include the input or
+// decoded components in diagnostics. No signing or decryption here.
+priv struct ParsedPrivate {
+    value: std.json.Value
+    public: std.json.Value
+}
+
+priv fn private_integer(n: std.bigint.BigInt) -> std.json.Value fails { Error } {
+    std.json.Value.parse(n.to_str()) ?? fail .Format
+}
+
+// PKCS #1 two-prime RSAPrivateKey. Check the supplied components for
+// consistency before exposing them. This is not a primality test.
+priv fn private_rsa(data: Vec<u8>, mut seq: DerRange, jwk: bool, mut remaining: u64) -> ParsedPrivate fails { Error } {
+    let fields: Vec<Vec<u8>> = []
+    for _ in 0..8 {
+        let field = der_integer(data, mut seq)?
+        if field.len() > 1024 { fail .Limit }
+        fields.push(field)
+    }
+    x509_end(seq)?
+    let size = fields[0].len()
+    let cost = 128 + size * size / 64
+    if remaining < cost { fail .Limit }
+    remaining -= cost
+    if fields[1].len() > 4 { fail .Format }
+    for i in 2..8 { if fields[i].len() > size { fail .Format } }
+    let n = unsigned_big(fields[0])?
+    let e = unsigned_big(fields[1])?
+    let d = unsigned_big(fields[2])?
+    let p = unsigned_big(fields[3])?
+    let q = unsigned_big(fields[4])?
+    let dp = unsigned_big(fields[5])?
+    let dq = unsigned_big(fields[6])?
+    let qi = unsigned_big(fields[7])?
+    let one = std.bigint.BigInt.one()
+    if e <= one || e.bit_len() > 31 || fields[1][fields[1].len() - 1] % 2 == 0 { fail .Format }
+    if p <= one || q <= one || p == q || n != p.mul(q) || fields[0][size - 1] % 2 == 0 || d >= n { fail .Format }
+    let pm = p.sub(one)
+    let qm = q.sub(one)
+    if (d.rem(pm) ?? fail .Format) != dp || (d.rem(qm) ?? fail .Format) != dq ||
+        (e.mul(dp).rem(pm) ?? fail .Format) != one || (e.mul(dq).rem(qm) ?? fail .Format) != one ||
+        qi >= p || (q.mul(qi).rem(p) ?? fail .Format) != one { fail .Format }
+
+    let out = std.json.object()
+    let key = std.json.object()
+    key.push("N", private_integer(n)?)
+    key.push("E", private_integer(e)?)
+    if jwk {
+        out.push("kty", string("RSA"))
+        let names = ["n", "e", "d", "p", "q", "dp", "dq", "qi"]
+        for i in 0..8 { out.push(names[i], string(std.enc.base64_str(fields[i].view_of(), .UrlNoPad))) }
+    } else {
+        out.push("N", private_integer(n)?)
+        out.push("E", private_integer(e)?)
+        out.push("D", private_integer(d)?)
+        out.push("Primes", array([private_integer(p)?, private_integer(q)?]))
+        let crt = std.json.object()
+        crt.push("Dp", private_integer(dp)?)
+        crt.push("Dq", private_integer(dq)?)
+        crt.push("Qinv", private_integer(qi)?)
+        crt.push("CRTValues", array([]))
+        out.push("Precomputed", crt.finish())
+    }
+    ParsedPrivate { value: out.finish(), public: key.finish() }
+}
+
+// RFC 8410 wraps the 32-byte Ed25519 seed in a second OCTET STRING.
+priv fn private_ed(data: Vec<u8>, mut octets: DerRange, jwk: bool, mut remaining: u64) -> ParsedPrivate fails { Error } {
+    let inner = der_take(data, mut octets, 4)?
+    x509_end(octets)?
+    if inner.end - inner.pos != 32 { fail .Format }
+    if remaining < 1024 { fail .Limit }
+    remaining -= 1024
+    let seed = data.slice(inner.pos, inner.end)
+    let public = std.crypto.ed25519_public_slice(seed.view_of())
+    let key = string(std.enc.base64_str(public, .Standard))
+    if jwk {
+        let out = std.json.object()
+        out.push("kty", string("OKP"))
+        out.push("crv", string("Ed25519"))
+        out.push("d", string(std.enc.base64_str(seed.view_of(), .UrlNoPad)))
+        out.push("x", string(std.enc.base64_str(public, .UrlNoPad)))
+        return ParsedPrivate { value: out.finish(), public: key }
+    }
+    for i in 0..32 { seed.push(public[i]) }
+    ParsedPrivate { value: string(std.enc.base64_str(seed.view_of(), .Standard)), public: key }
+}
+
+priv fn private_der(data: Vec<u8>, label: str, jwk: bool, mut remaining: u64) -> ParsedPrivate fails { Error } {
+    let root = DerRange { pos: 0, end: data.len() }
+    let seq = der_take(data, mut root, 0x30)?
+    x509_end(root)?
+    let version = x509_uint(data, mut seq)?
+    let tag = x509_tag(data, seq)?
+    if tag == 4 && version == 1 { fail .UnsupportedX509("EC private key") }
+    if tag == 2 {
+        if label == "PRIVATE KEY" { fail .Format }
+        if version == 1 { fail .UnsupportedX509("multi-prime RSA private key") }
+        if version != 0 { fail .Format }
+        return private_rsa(data, mut seq, jwk, mut remaining)?
+    }
+    if version != 0 || label == "RSA PRIVATE KEY" { fail .Format }
+    let alg = der_take(data, mut seq, 0x30)?
+    let oid = x509_oid(data, mut alg)?
+    let inner = der_take(data, mut seq, 4)?
+    x509_end(seq)?
+    if oid == "1.3.101.112" {
+        x509_end(alg)?
+        return private_ed(data, mut inner, jwk, mut remaining)?
+    }
+    if oid != "1.2.840.113549.1.1.1" { fail .UnsupportedX509("private key algorithm") }
+    if alg.pos < alg.end { x509_end(der_take(data, mut alg, 5)?)? }
+    x509_end(alg)?
+    let rsa = der_take(data, mut inner, 0x30)?
+    x509_end(inner)?
+    let rsa_version = x509_uint(data, mut rsa)?
+    if rsa_version == 1 { fail .UnsupportedX509("multi-prime RSA private key") }
+    if rsa_version != 0 { fail .Format }
+    private_rsa(data, mut rsa, jwk, mut remaining)?
+}

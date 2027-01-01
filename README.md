@@ -228,6 +228,7 @@ unsupported calls still return undefined or a library-specific error.
 | ECDSA verification | `io.jwt.verify_es256`, `io.jwt.verify_es384`, `io.jwt.verify_es512` |
 | RSA verification | `io.jwt.verify_rs256`, `io.jwt.verify_rs384`, `io.jwt.verify_rs512`, `io.jwt.verify_ps256`, `io.jwt.verify_ps384`, `io.jwt.verify_ps512` |
 | Tokens | `io.jwt.decode`, `io.jwt.decode_verify`, `io.jwt.verify_hs256`, `io.jwt.verify_hs384`, `io.jwt.verify_hs512`, `io.jwt.verify_eddsa`, `io.jwt.encode_sign`, `io.jwt.encode_sign_raw` |
+| Private keys | `crypto.parse_private_keys`, `crypto.x509.parse_rsa_private_key` and `crypto.x509.parse_keypair` |
 | X.509 | `crypto.x509.parse_certificates` and `crypto.x509.parse_certificate_request` |
 | Digests | `crypto.md5`, `crypto.sha1`, `crypto.sha256`, `crypto.hmac.md5`, `crypto.hmac.sha1`, `crypto.hmac.sha256`, `crypto.hmac.sha512`, `crypto.hmac.equal` |
 | Time | `time.now_ns`, `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns`, `time.parse_ns` and `time.format` |
@@ -387,6 +388,26 @@ diagnostics than OPA. Input is limited to 1 MiB, 64 certificates and
 65,535 bytes per DER field. Callers matching every `rego.Error` variant
 must handle both `UnsupportedTemplate` and `UnsupportedX509`.
 
+**Use disposable test keys only.** Private-key parsing exposes secret
+components in the result. Keep real keys out of policies, logs and the
+playground. Parsing is experimental and uses variable-time arithmetic.
+
+- `crypto.parse_private_keys(text)` reads a PEM or base64 PEM bundle.
+  It returns key records in input order, `[]` when no keys are present
+  and `null` for empty input.
+- `crypto.x509.parse_rsa_private_key(text)` returns the first private
+  key as a JWK. It also handles Ed25519. Empty input is a built-in error.
+- `crypto.x509.parse_keypair(cert, key)` also accepts base64 DER per
+  argument. It checks that the first private key matches the first
+  certificate and returns the encoded certificate list, parsed leaf,
+  private key and TLS metadata. A match does not establish trust.
+
+Supported inputs are unencrypted two-prime RSA (PKCS #1 and PKCS #8)
+and Ed25519 (PKCS #8). RSA parsing checks the supplied components for
+consistency and does not test primality. Each input is limited to 1 MiB
+and 64 PEM blocks. RSA components are limited to 1,024 bytes. EC private
+keys and multi-prime RSA raise `UnsupportedX509`.
+
 `io.jwt.decode` reads unverified data. The `verify_*` functions check signatures
 only. For claim checks use `io.jwt.decode_verify` and require a true first
 element. Pin `alg`, `iss` and `aud` using trusted policy data. Use `secret` for
@@ -480,8 +501,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,522 of 2,538 cases in OPA 1.23.0, including 2,256 decision cases and
-266 expected errors. The evaluator rejects the other 16 cases. The runner skips none.
+2,529 of 2,538 cases in OPA 1.23.0, including 2,262 decision cases and
+267 expected errors. The evaluator rejects the other 9 cases. The runner skips none.
 
 ## Website
 

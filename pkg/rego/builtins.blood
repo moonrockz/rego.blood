@@ -8,6 +8,8 @@ priv fn builtin_arity(name: str) -> Option<u64> {
         "io.jwt.decode" => .Some(1),
         "io.jwt.decode_verify" | "io.jwt.verify_hs256" | "io.jwt.verify_hs384" | "io.jwt.verify_hs512" | "io.jwt.verify_eddsa" => .Some(2),
         "providers.aws.sign_req" | "io.jwt.encode_sign" | "io.jwt.encode_sign_raw" => .Some(3),
+        "crypto.parse_private_keys" | "crypto.x509.parse_rsa_private_key" => .Some(1),
+        "crypto.x509.parse_keypair" => .Some(2),
         "crypto.x509.parse_certificates" | "crypto.x509.parse_certificate_request" => .Some(1),
         "crypto.md5" | "crypto.sha1" | "crypto.sha256" => .Some(1),
         "crypto.hmac.equal" | "crypto.hmac.md5" | "crypto.hmac.sha1" | "crypto.hmac.sha256" | "crypto.hmac.sha512" => .Some(2),

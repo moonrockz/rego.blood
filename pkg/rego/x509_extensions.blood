@@ -241,7 +241,7 @@ priv fn x509_attributes(data: Vec<u8>, mut attrs: DerRange, mut ext: X509Extensi
     }
 }
 
-priv fn x509_fields(mut obj: std.json.ObjectBuilder, move ext: X509Extensions, request: bool) {
+priv fn x509_fields(mut obj: std.json.ObjectBuilder, move ext: X509Extensions, request: bool, extended: bool) {
     obj.push("Extensions", x509_list(ext.raw))
     obj.push("ExtraExtensions", .Null)
     obj.push("DNSNames", x509_list(ext.dns))
@@ -252,7 +252,7 @@ priv fn x509_fields(mut obj: std.json.ObjectBuilder, move ext: X509Extensions, r
         obj.push("Attributes", x509_list(ext.attributes))
         return
     }
-    obj.push("URIStrings", x509_list(ext.uri_strings))
+    if extended { obj.push("URIStrings", x509_list(ext.uri_strings)) }
     obj.push("SubjectKeyId", ext.subject_key)
     obj.push("AuthorityKeyId", ext.authority_key)
     obj.push("KeyUsage", std.json.Value.from_u64(ext.usage))

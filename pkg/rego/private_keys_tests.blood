@@ -1,0 +1,62 @@
+namespace rego
+
+// An all-zero seed for tests only, wrapped in the RFC 8410 PKCS #8 envelope.
+priv fn zero_seed_pem() -> str {
+    let body = "MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "-----BEGIN PRIVATE KEY-----\n$body\n-----END PRIVATE KEY-----\n"
+}
+
+test "private key parsing distinguishes empty input, absent blocks and errors" {
+    let policy = compile(r#"package p
+        keys := crypto.parse_private_keys(input)
+        first := crypto.x509.parse_rsa_private_key(input)
+    "#)?
+    assert query(policy, "data.p.keys", string(""))? == .Some(.Null)
+    assert query(policy, "data.p.first", string(""))?.is_none()
+    assert (query(policy, "data.p.keys", string("invalid"))? ?? .Null).encode() == "[]"
+    assert query(policy, "data.p.first", string("nope"))? == .Some(.Null)
+    assert query(policy, "data.p.first", string("invalid"))?.is_none()
+    let data = std.json.object().finish()
+    let strict = Options { strict_builtin_errors: true }
+    assert (try evaluate_with_options(policy, "data.p.first", .Some(string("invalid")), data, strict)) is
+        .Err(.Evaluation { line: 3, code: "eval_builtin_error", .. })
+}
+
+test "PKCS 8 lists preserve key order and JWK conversion checks later blocks" {
+    let pem = zero_seed_pem()
+    let policy = compile(r#"package p
+        first := crypto.x509.parse_rsa_private_key(input)
+        keys := crypto.parse_private_keys(input)
+        summary := [first.kty, first.crv, first.x, count(keys), count(keys[0])]
+    "#)?
+    let bundle = string("${pem}${pem.replace("\n", "\r\n")}")
+    assert (query(policy, "data.p.summary", bundle)? ?? .Null).encode() ==
+        r#"["OKP","Ed25519","O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik",2,88]"#
+    let malformed = string("${pem}-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----")
+    assert query(policy, "data.p.first", malformed)?.is_none()
+    assert query(policy, "data.p.keys", malformed)?.is_none()
+    assert (try evaluate(policy, "data.p.first", bundle, std.json.object().finish(), 100)) is .Err(.Limit)
+    assert (try query(policy, "data.p.keys", string(std.text.repeat(pem, 65)))) is .Err(.Limit)
+}
+
+test "private key DER readers reject truncated or trailing input" {
+    let bytes = decode64(zero_seed_pem().split("\n")[1], false) ?? fail Error.Format
+    let remaining = 10000u64
+    for i in 0..bytes.len() {
+        assert (try private_der(bytes.slice(0, i), "PRIVATE KEY", false, mut remaining)) is .Err(.Format)
+    }
+    bytes.push(0)
+    assert (try private_der(bytes, "PRIVATE KEY", false, mut remaining)) is .Err(.Format)
+}
+
+test "TLS key pairs reject a private key in the certificate slot" {
+    let policy = compile(r#"package p
+        pair := crypto.x509.parse_keypair(input, input)
+    "#)?
+    let data = std.json.object().finish()
+    let strict = Options { strict_builtin_errors: true }
+    let pem = string(zero_seed_pem())
+    assert query(policy, "data.p.pair", pem)?.is_none()
+    assert (try evaluate_with_options(policy, "data.p.pair", .Some(pem), data, strict)) is
+        .Err(.Evaluation { line: 2, code: "eval_builtin_error", .. })
+}

@@ -83,7 +83,7 @@ priv fn x509_key(data: Vec<u8>, mut spki: DerRange, mut obj: std.json.ObjectBuil
     x509_end(alg)?
 }
 
-priv fn x509_record(data: Vec<u8>, mut parent: DerRange, request: bool, mut remaining: u64) -> std.json.Value fails { Error } {
+priv fn x509_record(data: Vec<u8>, mut parent: DerRange, request: bool, extended: bool, mut remaining: u64) -> std.json.Value fails { Error } {
     spend(mut remaining)?
     let obj = std.json.object()
     let start = parent.pos
@@ -151,8 +151,24 @@ priv fn x509_record(data: Vec<u8>, mut parent: DerRange, request: bool, mut rema
         }
     }
     x509_end(tbs)?
-    x509_fields(mut obj, ext, request)
+    x509_fields(mut obj, ext, request, extended)
     obj.finish()
+}
+
+priv fn x509_base64(op: str, source: str) -> Vec<u8> fails { Error } {
+    let .Some(decoded) = decode64(source, false) else {
+        let pos = 0u64
+        let digits = 0u64
+        while pos < source.len() {
+            let c = source.byte(pos)
+            if std.text.is_ascii_alnum(c) || c == '+' || c == '/' { digits += 1 }
+            else if c != '\r' && c != '\n' { break }
+            pos += 1
+        }
+        if pos == source.len() { pos -= digits % 4 }
+        fail bad_call(op, "illegal base64 data at input byte $pos")
+    }
+    decoded.clone()
 }
 
 priv fn x509_decode(op: str, source: str, request: bool, mut remaining: u64) -> Vec<u8> fails { Error } {
@@ -163,18 +179,7 @@ priv fn x509_decode(op: str, source: str, request: bool, mut remaining: u64) -> 
     let end = "-----END $label-----"
     let text = source.clone()
     if !source.starts_with(if request { begin } else { "-----BEGIN" }) {
-        let .Some(decoded) = decode64(source, false) else {
-            let pos = 0u64
-            let digits = 0u64
-            while pos < source.len() {
-                let c = source.byte(pos)
-                if std.text.is_ascii_alnum(c) || c == '+' || c == '/' { digits += 1 }
-                else if c != '\r' && c != '\n' { break }
-                pos += 1
-            }
-            if pos == source.len() { pos -= digits % 4 }
-            fail bad_call(op, "illegal base64 data at input byte $pos")
-        }
+        let decoded = x509_base64(op, source)?
         if decoded.len() < 10 || std.text.from_utf8_lossy(decoded.slice(0, 10).view_of()) != "-----BEGIN" {
             return decoded.clone()
         }
@@ -209,14 +214,14 @@ priv fn x509_parse(op: str, source: str, request: bool, mut remaining: u64) -> s
     let data = x509_decode(op, source, request, mut remaining)?
     let root = DerRange { pos: 0, end: data.len() }
     if request {
-        let result = x509_record(data, mut root, true, mut remaining)?
+        let result = x509_record(data, mut root, true, false, mut remaining)?
         x509_end(root)?
         return result
     }
     let certificates: Vec<std.json.Value> = []
     while root.pos < root.end {
         if certificates.len() >= 64 { fail .Limit }
-        certificates.push(x509_record(data, mut root, false, mut remaining)?)
+        certificates.push(x509_record(data, mut root, false, true, mut remaining)?)
     }
     array(certificates)
 }

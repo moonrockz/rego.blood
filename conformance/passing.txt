@@ -319,6 +319,9 @@ cryptohmacsha256/test-cryptohmacsha256.yaml#2
 cryptohmacsha512/test-cryptohmacsha512.yaml#1
 cryptohmacsha512/test-cryptohmacsha512.yaml#2
 cryptomd5/test-cryptomd5-0130.yaml#1
+cryptoparsersaprivatekeys/test-cryptoparsersaprivatekey-1.yaml#1
+cryptoparsersaprivatekeys/test-cryptoparsersaprivatekey-1.yaml#2
+cryptoparsersaprivatekeys/test-cryptoparsersaprivatekey-1.yaml#3
 cryptosha1/test-cryptosha1-0131.yaml#1
 cryptosha256/test-cryptosha256-0132.yaml#1
 cryptox509parsecertificaterequest/test-cryptox509parsecertificaterequest-0125.yaml#1
@@ -336,6 +339,10 @@ cryptox509parsecertificates/test-cryptox509parsecertificates-0123.yaml#1
 cryptox509parsecertificates/test-cryptox509parsecertificates-0124.yaml#1
 cryptox509parsecertificates/test-cryptox509parsecertificates-raw-uris.yaml#1
 cryptox509parsecertificates/test-cryptox509parsecertificates-raw-uris.yaml#2
+cryptox509parsekeypair/test-cryptox509parsekeypairs-0118.yaml#1
+cryptox509parsekeypair/test-cryptox509parsekeypairs-0119.yaml#1
+cryptox509parsersaprivatekey/test-cryptox509parsersaprivatekey-1.yaml#1
+cryptox509parsersaprivatekey/test-cryptox509parsersaprivatekey-1.yaml#2
 dataderef/test-data-derefs.yaml#1
 dataderef/test-data-derefs.yaml#2
 dataderef/test-data-derefs.yaml#3

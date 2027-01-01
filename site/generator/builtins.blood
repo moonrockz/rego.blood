@@ -181,6 +181,7 @@ result := [id | walk(doc, [["rows", _, "id"], id])]"#
                 ("regex.split(pattern, text)", "Split at pattern matches."),
                 ("regex.replace(text, pattern, replacement)", "Replace matches in text. Refer to numbered captures with $1, $2 and so on."),
                 ("regex.template_match(template, text, start, end)", "Match a template whose embedded expressions use the given delimiters."),
+                ("glob.quote_meta(text)", "Escape glob metacharacters before matching a literal user-supplied name."),
                 ("glob.match(pattern, delimiters, text)", "Match a glob. A single star respects delimiters and a double star can cross them. Use [] for a dot delimiter or null for none."),
                 ("semver.is_valid(version)", "Check semantic version syntax."),
                 ("semver.compare(a, b)", "Return −1, 0 or 1 according to semantic version precedence.")
@@ -210,6 +211,15 @@ result := [id | walk(doc, [["rows", _, "id"], id])]"#
             example: r#"doc := {"job": {"id": 42, "owner": "ops"}}
 result := json.filter(doc, ["/job/id"])"#
             result: r#"{"job": {"id": 42}}"#
+        },
+        Topic {
+            id: "identifiers", title: "UUIDs"
+            entries: [
+                ("uuid.parse(text)", "Read the variant and version from a canonical, compact, wrapped or URN UUID. Versions 1 and 2 also expose the timestamp, node and clock sequence. Malformed strings yield undefined.")
+            ]
+            example: r#"id := uuid.parse("00000000-0000-4000-8000-000000000000")
+result := [id.variant, id.version]"#
+            result: r#"["RFC4122", 4]"#
         },
         Topic {
             id: "urls", title: "URIs and queries"

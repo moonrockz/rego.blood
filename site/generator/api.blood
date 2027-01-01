@@ -45,7 +45,7 @@ priv fn reference(mut v: web.View<()>) {
         contents(mut v, "API reference", [
             ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"),
             ("query", "query"), ("evaluate", "evaluate"), ("evaluate_optional", "evaluate_optional"),
-            ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
+            ("evaluate_with_options", "evaluate_with_options"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
             ("collections", "Collections"), ("overrides", "Overrides"), ("limits", "Limits and coverage"),
             ("cli", "Example CLI")
         ], "Rego built-ins →", "$ROOT/reference/builtins/")
@@ -104,7 +104,7 @@ test "a gate can call a shared rule" {
                 v.text(". Supply a dotted path to a declared document or package. To evaluate an expression or call a function, expose its result through a rule.")
             }
             signature(mut v, "query", "policy: Policy, path: str, input: std.json.Value", "Option<std.json.Value>")
-            v.p { v => v.text("Use query for a supplied JSON input, empty base data and a budget of 100,000 steps. For the host.gate policy above, request data.host.gate.allow for the boolean or data.host.gate for the complete package. Package results omit functions and undefined documents.") }
+            v.p { v => v.text("Use query for a supplied JSON input, empty base data and a budget of 100,000 steps. For the host.gate policy above, request data.host.gate.allow for the boolean or data.host.gate for the complete package. Package results omit functions and undefined documents. You can also select a field under a declared object rule. A missing field yields undefined.") }
             snippet(mut v, "Blood", r##"let input = std.json.Value.parse(
     r#"{"action":"approve","roles":["reviewer"]}"#
 )?
@@ -150,6 +150,33 @@ test "absent input differs from null" {
     assert (try rego.query(policy, "data.echo.typo", .Null))
         is .Err(.UnknownRule(_))
 }"##)
+            signature(mut v, "evaluate_with_options", "policy: Policy, query: str,\n    input: Option<std.json.Value>, data: std.json.Value, options: Options", "Option<std.json.Value>")
+            v.p { v => v.text("Use rego.Options to select diagnostics for an individual evaluation. The input is optional, just as it is for evaluate_optional.") }
+            definitions(mut v, [
+                ("budget: u64", "Defaults to 100,000 steps. A fresh budget applies to each call."),
+                ("strict_builtin_errors: bool", "Defaults to false. Enable it to report supported built-in errors, such as dividing by zero, instead of returning undefined."),
+                ("detailed_conflicts: bool", "Defaults to false. Enable it for eval_conflict_error diagnostics instead of Conflict(name).")
+            ])
+            snippet(mut v, "strict_tests.blood", r##"namespace shipping
+
+test "distinguish bad operands from a missing field" {
+    let policy = rego.compile(r#"package release
+        size := count(input.files)
+    "#)?
+    let data = std.json.Value.parse("{}")?
+    let input = std.json.Value.parse(r#"{"files":42}"#)?
+    let path = "data.release.size"
+    let options = rego.Options { strict_builtin_errors: true }
+    assert rego.query(policy, path, input)?.is_none()
+    let result = try rego.evaluate_with_options(
+        policy, path, .Some(input), data, options
+    )
+    assert result is .Err(.Evaluation { code: "eval_type_error", .. })
+    assert rego.evaluate_with_options(
+        policy, path, .None, data, options
+    )?.is_none()
+}"##)
+            v.p { v => v.text("Strict checks run only when the operands are defined and the call is reached. A missing field remains undefined. Diagnostic coverage is partial. Some unsupported operations still return undefined or a library-specific error.") }
             v.h2(id: "results") { v => v.text("Decision values") }
             definitions(mut v, [
                 (".Some(.Bool { value: true })", "The rule explicitly returned true. Require this result to authorize a request."),
@@ -165,7 +192,7 @@ test "absent input differs from null" {
             v.p { v => v.text("Run from a checkout of rego.blood. Pass the first module, a query path and an input file, followed by optional base data and additional modules. For linked modules without external data, supply a file containing {}.") }
             snippet(mut v, "Shell", r#"blood run eval.main -- examples/gate.rego data.host.gate.allow \
   examples/request.json examples/permissions.json"#)
-            v.p { v => v.text("This prints true. Use --no-input in place of the request file to omit input. Exit 0 covers any successful evaluation, including false and the unquoted word undefined. Exit 1 reports an error on stderr. Exit 2 indicates incorrect usage.") }
+            v.p { v => v.text("This prints true. Place --strict-builtin-errors before the policy path for strict diagnostics. The CLI requests detailed conflicts by default. Use --no-input in place of the request file to omit input. Exit 0 covers any successful evaluation, including false and the unquoted word undefined. Exit 1 reports an error on stderr. Exit 2 indicates incorrect usage.") }
             v.link("$ROOT/#playground", class: "btn primary") { v => v.text("Try the playground →") }
         }
     }
@@ -178,6 +205,7 @@ priv fn errors(mut v: web.View<()>) {
         ("Invalid { line: u64, message: str }", "Check syntax, names and rule declarations. Source lines start at 1. A runtime diagnostic without a source location can use 0."),
         ("UnknownRule(str)", "Check the query path. A misspelled or undeclared document raises this error even when a nearby rule would return undefined."),
         ("Conflict(str)", "Check for competing complete results, conflicting object entries or duplicate document keys."),
+        ("Evaluation { code: str, message: str, module_index: u64, line: u64 }", "Inspect eval_type_error, eval_builtin_error or eval_conflict_error. The module index starts at 0. The line starts at 1, with 0 for an unavailable location."),
         ("InvalidData", "Supply an object for base data and remove keys that collide with a package root."),
         ("Limit", "Check source size, nesting, collection expansion and the remaining evaluation budget. Increasing the budget cannot lift a fixed engine limit."),
         ("Format", "Check the formatting verb, argument types and argument count in sprintf."),

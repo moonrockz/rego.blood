@@ -169,7 +169,7 @@ footer a:last-child { margin-left:auto }
 
 /* Keep the index in reach on long reference pages. */
 .manual {
-  display:grid; grid-template-columns:222px minmax(0,780px);
+  display:grid; grid-template-columns:240px minmax(0,780px);
   justify-content:center; gap:clamp(32px,5vw,72px); margin:64px auto;
 }
 .manual .prose { width:100%; margin:0; min-width:0; overflow-wrap:anywhere }
@@ -179,7 +179,7 @@ footer a:last-child { margin-left:auto }
   display:grid; align-items:stretch; gap:2px; padding-right:20px;
   border-right:1px solid var(--line); color:var(--muted); font-weight:600;
 }
-.contents a { padding:6px 10px; border-radius:7px }
+.contents a { overflow-wrap:anywhere; padding:6px 10px; border-radius:7px }
 .contents a:hover,.contents a:focus-visible { background:var(--tint); color:var(--red) }
 .contents .contents-title { font-weight:800; color:var(--ink); font-size:16px; margin-bottom:6px }
 .contents .contents-next { margin-top:8px; color:var(--red); font-weight:750 }

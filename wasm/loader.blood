@@ -107,11 +107,20 @@ priv fn load_plan(bytes: [u8]) -> (Program, Tables) fails { Error } {
     for _ in 0..rules { policy.rules.push(plan_rule(mut r)?) }
     let names = std.json.object()
     let entries: Vec<Expr> = []
+    let direct: Vec<Vec<std.json.Value>> = []
     let count = plan_count(mut r)?
     for i in 0..count {
         names.push(plan_text(mut r)?, std.json.Value.from_u64(i))
         entries.push(plan_expr(mut r, 0)?)
+        let pool: Vec<std.json.Value> = []
+        if r.bool() ?? fail .Format {
+            // Reserved handles for undefined, false, true and base data.
+            pool = [.Null, boolean(false), boolean(true), .Null]
+            let size = plan_count(mut r)?
+            for _ in 0..size { pool.push(std.json.Value.parse(plan_text(mut r)?) ?? fail .Format) }
+        }
+        direct.push(pool)
     }
     if count == 0 || !r.is_empty() { fail .Format }
-    (Program { policy, entries, budget }, Tables { builtins: builtins.finish(), names: names.finish() })
+    (Program { policy, entries, direct, budget }, Tables { builtins: builtins.finish(), names: names.finish() })
 }

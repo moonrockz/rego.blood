@@ -1,0 +1,69 @@
+namespace rego
+
+// A generated function works on i32 handles, not raw pointers. Handle 0
+// is undefined, 1 is false, 2 is true, and all other handles are truthy.
+// The box belongs to one request and is discarded even after a retry.
+priv struct DirectFrame {
+    values: Vec<std.json.Value>
+    retry: bool = false
+}
+
+priv fn slot(mut frame: DirectFrame, move v: std.json.Value) -> u32 {
+    if v.as_bool() is .Some(b) { return if b { 2 } else { 1 } }
+    if immediate(v) is .Some(n) { return n.to_u32() }
+    let id = frame.values.len().to_u32()
+    frame.values.push(v)
+    id
+}
+
+priv fn slot_value(frame: DirectFrame, id: u32) -> std.json.Value {
+    if id.to_u64() >= INT_TAG { return std.json.Value.from_i64(id.to_i64() - INT_ZERO.to_i64()) }
+    frame.values[id.to_u64()].clone()
+}
+
+priv fn operand(frame: DirectFrame, op: u32, a: u32, b: u32) -> Option<std.json.Value> fails { Error } {
+    if op == 1 || op == 2 {
+        if a.to_u64() >= INT_TAG { return .None }
+        let left = frame.values[a.to_u64()]
+        let key = slot_value(frame, b)
+        if op == 2 && left.is_object() && key.is_number() { return lookup(left, string(key.encode())) }
+        return lookup(left, key)
+    }
+    let args: Vec<std.json.Value> = [slot_value(frame, a), slot_value(frame, b)]
+    // Only pure built-ins with no additional budget charges are admitted.
+    let remaining = 0u64
+    builtin(DIRECT_OPS[op.to_u64()], args, mut remaining)?
+}
+
+// Private to the linked engine. The final module exposes only OPA's ABI.
+@export("direct_value")
+pub fn direct_value(handle: u64, op: u32, a: u32, b: u32) -> u32 {
+    if a == 0 || b == 0 { return 0 }
+    let frame = std.hot.box_take<DirectFrame>(handle)
+    let id = 0u32
+    if op == 0 {
+        id = match compare(slot_value(frame, a), slot_value(frame, b)) {
+            .Less => 1, .Equal => 2, .Greater => 3,
+        }
+    } else {
+        match try operand(frame, op, a, b) {
+            .Ok(.Some(v)) => id = slot(mut frame, v.clone()),
+            .Ok(.None) => (),
+            .Err(_) => frame.retry = true,
+        }
+    }
+    std.hot.box_put(handle, move frame)
+    id
+}
+
+priv fn run_direct(pool: Vec<std.json.Value>, index: u32, state: Evaluation) -> Option<Decision> needs { Abi } {
+    let frame = DirectFrame { values: pool.clone() }
+    frame.values[3] = state.data.clone()
+    let input = if state.input is .Some(v) { slot(mut frame, v.clone()) } else { 0u32 }
+    let handle = std.hot.box_new(move frame)
+    let id = Abi.execute(handle, input, index)
+    let done = std.hot.box_into_inner<DirectFrame>(handle)
+    if done.retry || id == std.u32.MAX { return .None }
+    let value: Option<std.json.Value> = if id == 0 { .None } else { .Some(slot_value(done, id)) }
+    .Some(Decision { value, typed: .None })
+}

@@ -2,9 +2,11 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { compile } from "./compile.mjs";
-import { link } from "./link.mjs";
+import { helperIndex, link } from "./link.mjs";
 
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
+  "plan-only": { type: "boolean" },
+  explain: { type: "boolean" },
   entrypoint: { type: "string", short: "e", multiple: true, default: [] },
   output: { type: "string", short: "o", default: "policy.wasm" },
   builtin: { type: "string", multiple: true, default: [] },
@@ -13,7 +15,7 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
 }});
 const entrypoints = values.entrypoint;
 if (!positionals.length || !entrypoints.length)
-  throw Error("usage: node wasm/bundle.mjs -e package/rule [-e ...] [--builtin name=arity] [--budget steps] [--heap-size MiB] [-o policy.wasm] file.rego ...");
+  throw Error("usage: node wasm/bundle.mjs -e package/rule [-e ...] [--builtin name=arity] [--budget steps] [--plan-only] [--explain] [--heap-size MiB] [-o policy.wasm] file.rego ...");
 if (new Set(entrypoints).size !== entrypoints.length || entrypoints.some(e => !/^[^./\s]+(\/[^./\s]+)*$/u.test(e)))
   throw Error("expected distinct slash-separated entrypoints");
 const budget = Number(values.budget);
@@ -31,9 +33,11 @@ const modules = positionals.map(path => decoder.decode(readFileSync(path)));
 const heapMiB = Number(values["heap-size"]);
 if (!Number.isInteger(heapMiB) || heapMiB < 1 || heapMiB > 256)
   throw Error("expected an SDK heap size of 1 to 256 MiB");
-const plan = compile({ modules, entrypoints, hosts, budget });
 const engine = readFileSync(new URL("target/engine.wasm", import.meta.url));
-const wasm = link(engine, plan, heapMiB * 1024 * 1024);
+const code = new Map();
+const helper = values["plan-only"] ? 0 : helperIndex(engine);
+const plan = compile({ modules, entrypoints, hosts, budget }, helper, code);
+const wasm = link(engine, plan, heapMiB * 1024 * 1024, code);
 
 // Check the final module and loader against the emitted plan
 // before writing, without ever evaluating a rule or invoking a host builtin.
@@ -45,3 +49,7 @@ const env = { memory, opa_abort(ptr) {
 for (let i = 0; i <= 4; i++) env["opa_builtin" + i] = () => { throw Error("unexpected host call"); };
 new WebAssembly.Instance(new WebAssembly.Module(wasm), { env });
 writeFileSync(values.output, wasm);
+if (values.explain) {
+  for (const [id, path] of entrypoints.entries())
+    console.log(path, code.has(id) ? "wasm" : "plan");
+}

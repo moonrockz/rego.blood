@@ -41,7 +41,7 @@ class Reader {
   rest() { return this.bytes.subarray(this.pos); }
 }
 
-export function link(engine, plan, heapSize) {
+function readSections(engine) {
   const file = new Reader(engine.subarray(8));
   const sections = new Map();
   while (file.rest().length) {
@@ -49,6 +49,49 @@ export function link(engine, plan, heapSize) {
     if (id) sections.set(id, bytes);
   }
   assert.deepEqual([...sections.keys()], [1,2,3,4,5,6,7,9,10,11], "unexpected Blood module layout");
+  return sections;
+}
+
+function readExports(sections) {
+  const r = new Reader(sections.get(7)), visible = [];
+  const functions = new Map();
+  for (let n = r.uint(); n; --n) {
+    const key = r.vector().toString(), kind = r.byte(), index = r.uint();
+    if (kind === 0) functions.set(key, index);
+    if (/^(memory|entrypoints|builtins|eval|opa_.*)$/.test(key))
+      visible.push(concat(name(key), [kind], leb(index)));
+  }
+  return { functions, visible };
+}
+
+export function helperIndex(engine) {
+  const { functions } = readExports(readSections(engine));
+  assert(functions.has("direct_value"), "rebuild the Wasm engine");
+  return functions.get("direct_value");
+}
+
+// Replace the private C stub in place so its caller and the SDK ABI keep
+// their existing indices. New (i64 frame, i32 input) -> i32 functions follow
+// start(). A miss returns -1 and lets the caller use the execution plan.
+function installCode(sections, append, stub, start, code) {
+  const type = append(1, [0x60, 2, 0x7e, 0x7f, 1, 0x7f]);
+  const r = new Reader(sections.get(10));
+  const bodies = Array.from({ length: r.uint() }, () => sized(r.vector()));
+  assert(stub >= 0 && stub < bodies.length - 1);
+  const dispatch = [[0]]; // no locals
+  let target = start + 1;
+  for (const [id, body] of code) {
+    dispatch.push([0x20, 2], constant(id), [0x46, 0x04, 0x40], // if id == entrypoint
+                  [0x20, 0, 0x20, 1, 0x10], leb(target++), [0x0f, 0x0b]);
+    bodies.push(sized(body));
+  }
+  bodies[stub] = sized(concat(...dispatch, [0x41, 0x7f, 0x0b]));
+  append(3, ...Array.from(code, () => leb(type)));
+  sections.set(10, Buffer.concat([leb(bodies.length), ...bodies]));
+}
+
+export function link(engine, plan, heapSize, code = new Map()) {
+  const sections = readSections(engine);
   function append(id, ...entries) {
     const section = new Reader(sections.get(id)), count = section.uint();
     sections.set(id, concat(leb(count + entries.length), section.rest(), ...entries));
@@ -66,14 +109,7 @@ export function link(engine, plan, heapSize) {
 
   const version = n => [0x7f, 0, 0x41, n, 0x0b];
   const global = append(6, version(1), version(3));
-  const exports = new Reader(sections.get(7)), visible = [];
-  const functions = new Map();
-  for (let n = exports.uint(); n; --n) {
-    const key = exports.vector().toString(), kind = exports.byte(), index = exports.uint();
-    if (kind === 0) functions.set(key, index);
-    if (/^(memory|entrypoints|builtins|eval|opa_.*)$/.test(key))
-      visible.push(concat(name(key), [kind], leb(index)));
-  }
+  const { functions, visible } = readExports(sections);
   assert.equal(visible.length, 24);
   function call(key) {
     assert(functions.has(key), "missing engine export " + key);
@@ -112,6 +148,7 @@ export function link(engine, plan, heapSize) {
   sections.set(12, leb(segments.length));
   sections.set(11, concat(leb(segments.length), ...segments));
   append(10, sized(concat(...body, [0x0b])));
+  if (code.size) installCode(sections, append, functions.get("policy_execute") - imports, start, code);
   const order = [1,2,3,4,6,7,8,9,12,10,11];
   return concat(engine.subarray(0, 8), ...order.map(id => concat([id], sized(sections.get(id)))));
 }

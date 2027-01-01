@@ -1,6 +1,6 @@
 # OPA Wasm policies
 
-Build a standalone `policy.wasm` that runs Rego with the Blood evaluator
+Build a standalone `policy.wasm` that runs Rego compiled by Blood
 and exposes the [OPA Wasm ABI 1.3](https://www.openpolicyagent.org/docs/wasm).
 The SDK supplies memory and any external built-ins. The module needs no
 filesystem, WASI, network access or OPA binary.
@@ -32,9 +32,9 @@ runtime can load the plan before writing the output. A rejected policy
 leaves the existing output file untouched.
 
 **Deploy only `policy.wasm`.** The start function [loads the plan](loader.blood)
-without parsing or compiling Rego source. The Blood evaluator executes
-the plan at query time. Policy rules still depend on the input, base data
-and host callbacks. The plan and discovery tables live outside the SDK heap.
+without parsing or compiling Rego source. Each entrypoint can run as a
+generated function or use the Blood evaluator. The plan and discovery
+tables live outside the SDK heap.
 Switching entrypoints, replacing data and resetting the heap reuse the
 plan. Every decision gets fresh bindings, rule caches and a step budget.
 
@@ -43,6 +43,36 @@ line numbers and metadata used by rules can still be visible in the
 artifact. Keep secrets out of policy source. The plan format is internal
 and versioned. Rebuild the compiler and runtime together with `wasm/build.sh`
 before bundling with a newer checkout.
+
+### Direct Wasm generation
+
+Use `--explain` to print the compilation choice for each entrypoint. For
+example, bundle two decisions from the [shipping fixture](tests/direct.rego).
+
+```sh
+node wasm/bundle.mjs --explain -e shipping/charge -e shipping/tags \
+  -o policy.wasm wasm/tests/direct.rego
+# shipping/charge wasm
+# shipping/tags plan
+```
+
+The [code generator](codegen.blood) emits a private Wasm function for
+each eligible decision. It uses locals for bindings, branches for guards,
+negation, `else` and `default`, and inlines simple rule and function calls.
+Signed integers from −16,384 to 16,383 use Wasm comparisons, addition,
+subtraction and multiplication. A result outside that range takes the
+exact-number path. [Blood helpers](direct.blood) handle dynamic lookups,
+membership, selected built-ins, decimals and structured values.
+
+Generation covers complete rules with a single chain of clauses. Iteration,
+comprehensions, independent clauses, partial rules, overrides and host calls
+use the plan. The compiler bounds inlining and code size and selects the
+metered plan when it cannot prove the decision fits the step budget.
+Typed Rego inputs or data that require collection metadata also use the
+plan at evaluation time. Entry IDs and SDK calls are the same either way.
+
+Use `--plan-only` to build a reference artifact for debugging. Both builds
+include the execution plan, so direct generation can increase file size.
 
 ### Using the SDKs
 
@@ -132,7 +162,10 @@ Additional Blood tests cover custom callback arities, undefined host results,
 overrides, invalid policies, conflicts and budget exhaustion. A second
 fixture compares compiled metadata, functions, comprehensions, nested
 entrypoints and overrides against OPA in fresh instances. The suite also
-checks deterministic output and rejection of malformed plans.
+checks deterministic output and rejection of malformed plans. The shipping
+fixture exercises generated and plan-backed entrypoints together. Its npm
+tests compare ten generated functions against OPA and a plan-only build
+and verify that small integer arithmetic executes without a runtime call.
 
 ## Measure startup and repeated evaluations
 

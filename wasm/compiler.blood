@@ -3,6 +3,7 @@ namespace rego
 // This export lives only in the bundler's compiler. The host copies the
 // borrowed output before the call returns and the compiler is discarded.
 priv extern service CompilerOutput {
+    fn code(index: u32, body: [u8]) = "code"
     fn emit(plan: [u8]) = "emit"
     fn reject(message: [u8]) = "reject"
 }
@@ -33,7 +34,7 @@ priv fn entry(policy: Policy, name: str) -> Expr fails { Error } {
     expr
 }
 
-priv fn compile_plan(config: std.json.Value) -> Vec<u8> fails { Error } {
+priv fn compile_plan(config: std.json.Value) -> Vec<u8> needs { CompilerOutput } fails { Error } {
     let sources: Vec<str> = []
     for source in members(config.get("modules") ?? fail .Format) {
         sources.push(source.as_str() ?? fail .Format)
@@ -70,10 +71,29 @@ priv fn compile_plan(config: std.json.Value) -> Vec<u8> fails { Error } {
     out.push_u32_le(policy.rules.len().to_u32())
     for rule in policy.rules { write_rule(mut out, rule) }
     out.push_u32_le(names.len().to_u32())
-    for name in names {
-        let path = name.as_str() ?? fail .Format
+    let helper = (whole_i64(config.get("helper") ?? fail .Format) ?? fail .Format).to_u64()
+    let total = 0u64
+    for i in 0..names.len() {
+        let path = names[i].as_str() ?? fail .Format
         write_text(mut out, path)
-        write_expr(mut out, entry(policy, path)?)
+        let expr = entry(policy, path)?
+        write_expr(mut out, expr)
+        if helper > 0 && total < 1048576 && i < 512 {
+            if (try generate(policy, expr, helper, budget)).ok() is .Some(c) {
+                let body: Vec<u8> = [1]
+                leb(mut body, c.locals - 2, false)
+                body.push(0x7f) // i32 locals
+                body.push_bytes(c.bytes)
+                CompilerOutput.code(i.to_u32(), body)
+                let start = out.len()
+                write_flag(mut out, true)
+                out.push_u32_le(c.literals.len().to_u32())
+                for v in c.literals { write_text(mut out, v.encode()) }
+                total += body.len() + out.len() - start
+                continue
+            }
+        }
+        write_flag(mut out, false)
     }
     out
 }

@@ -218,7 +218,7 @@ allow if {
     }
     v.h2(id: "wasm") { v => v.text("OPA Wasm policies") }
     v.p { v =>
-        v.text("Run wasm/build.sh once, then use node wasm/bundle.mjs -e workload/allow -o policy.wasm examples/workload.rego. Load the resulting module in an OPA Wasm SDK. The bundler compiles Rego ahead of time. The module loads the compiled plan and runs it with the Blood evaluator. Reuse the instance for repeated decisions. The SDK heap defaults to 2 MiB. Pass --heap-size 16 when bundling to keep the previous capacity. See the ")
+        v.text("Run wasm/build.sh once, then use node wasm/bundle.mjs -e workload/allow -o policy.wasm examples/workload.rego. Load the resulting module in an OPA Wasm SDK. The bundler compiles Rego ahead of time. Eligible entrypoints run as generated Wasm functions. Others run through the Blood evaluator using the compiled plan. Add --explain to see which path the compiler chose for each entrypoint. Use --plan-only to disable direct code generation. Reuse the instance for repeated decisions. The SDK heap defaults to 2 MiB. Pass --heap-size 16 when bundling to keep the previous capacity. See the ")
         v.link("$REPO/tree/main/wasm") { v => v.text("Wasm guide") }
         v.text(" for multiple entrypoints, SDK examples, host callbacks and ABI 1.3 limits.")
     }

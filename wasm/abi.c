@@ -25,6 +25,12 @@ extern Value *opa_builtin2(u32, u32, Value *, Value *);
 extern Value *opa_builtin3(u32, u32, Value *, Value *, Value *);
 extern Value *opa_builtin4(u32, u32, Value *, Value *, Value *, Value *);
 
+// The linker replaces this function body with the per-policy dispatch.
+// The sentinel requests plan evaluation if the stub is ever used directly.
+EXPORT(policy_execute) u32 policy_execute(uint64_t frame, u32 input, u32 id) {
+    return UINT32_MAX;
+}
+
 static void fatal(const char *message) {
     opa_abort(message);
     __builtin_trap();

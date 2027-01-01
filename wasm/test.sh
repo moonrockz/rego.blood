@@ -13,6 +13,10 @@ build_pair() {
 build_pair policy opa -e deploy/allow -e deploy/echo -e deploy/missing -e deploy/roles \
     -e deploy/response -e deploy/decision tests/policy.rego tests/helpers.rego
 build_pair plan plan-opa -e plan/summary -e plan/by_id/dev -e plan/level tests/plan.rego
+build_pair direct direct-opa -e shipping/allow -e shipping/class -e shipping/charge \
+    -e shipping/same -e shipping/different -e shipping/less -e shipping/ratio \
+    -e shipping/selected -e shipping/name -e shipping/size -e shipping/tags \
+    -e shipping/conflict tests/direct.rego
 node bundle.mjs -e host/calls -e host/fallback -e host/typed -e host/empty -e host/long -e host/redirected \
     --builtin test.redirect=1 --builtin test.zero=0 --builtin test.one=1 --builtin test.two=2 \
     --builtin test.three=3 --builtin test.four=4 --budget 1000 -o target/host.wasm tests/host.rego
@@ -26,4 +30,4 @@ while read -r hash path; do
     fi
     echo "$hash  $file" | sha256sum --check --status
 done < tests/jars.sha256
-java -Xss8m -cp 'target/jars/*' tests/PolicyTest.java target/policy.wasm target/opa.wasm
+java -Xss8m -cp 'target/jars/*' tests/PolicyTest.java target/policy.wasm target/opa.wasm target/direct.wasm target/direct-opa.wasm

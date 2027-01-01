@@ -4,4 +4,24 @@ namespace rego
 // RGB followed by a version byte. All integers are little-endian. Strings
 // and sequences have u32 byte and element counts, respectively. Only the
 // validated rules survive linking, without parser state or type-checker data.
-priv const PLAN_VERSION: u32 = 0x01424752
+priv const PLAN_VERSION: u32 = 0x02424752
+
+// The compiler emits direct comparisons against the order returned by
+// operation zero. The remaining operations consume one or two JSON values.
+priv const DIRECT_OPS: [str; 21] = [
+    "compare", "index", "data-index", "in", "startswith", "endswith", "contains",
+    "+", "-", "*", "/", "%", "count", "is_null", "is_boolean", "is_string",
+    "is_number", "is_array", "is_object", "type_name", "abs"
+]
+
+// Each function has at most 512 expression steps. Slot handles stay far
+// below bit 16. Encode signed 15-bit integers in 0x10000..0x17fff so even
+// a product fits exactly in an i32 before the result range check.
+priv const INT_TAG: u64 = 65536
+priv const INT_ZERO: u64 = 81920
+
+priv fn immediate(v: std.json.Value) -> Option<u64> {
+    let n = v.as_i64() ?? return .None
+    if n < -16384 || n > 16383 || v.encode() != "$n" { return .None }
+    .Some((n + INT_ZERO.to_i64()).to_u64())
+}

@@ -2,7 +2,7 @@ Package {
     name: "rego"
     caps: []
     ffi: Ffi {
-        symbols: ["compile_policy", "emit", "reject"]
+        symbols: ["compile_policy", "code", "emit", "reject"]
         common: Link { ld_flags: ["--allow-undefined"] }
     }
 }

@@ -10,8 +10,11 @@ both artifacts in the npm and Java SDKs. The [ABI tests](../wasm/tests/abi.test.
 also exercise host callbacks, heap resets and typed values directly.
 The [ahead-of-time compilation tests](../wasm/tests/plan.test.mjs) compare a
 second policy with OPA across fresh instances and check reproducible
-output, source removal, compile errors and malformed plans. These checks
-are separate from the native case totals below.
+output, source removal, compile errors and malformed plans. The
+[code generation tests](../wasm/tests/direct.test.mjs) compare generated
+functions with both the plan evaluator and OPA, verify mixed dispatch
+and run integer arithmetic in isolation with a trapping helper.
+These checks are separate from the native case totals below.
 
 - [compare.py](compare.py) runs 1,440 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,

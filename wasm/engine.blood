@@ -1,6 +1,7 @@
 namespace rego
 
 priv extern service Abi {
+    fn execute(frame: u64, input: u32, id: u32) -> u32 = "policy_execute"
     fn retain(handle: u64, tables: u64) = "retain"
     fn publish_text(text: [u8]) -> u32 = "publish_text"
     fn publish(json: [u8], term: [u8]) -> u32 = "publish"
@@ -95,6 +96,7 @@ priv fn edit_document(doc: Ground, path: Vec<Ground>, pos: u64, value: Option<Gr
 priv struct Program {
     policy: Policy
     entries: Vec<Expr>
+    direct: Vec<Vec<std.json.Value>>
     budget: u64
 }
 
@@ -122,7 +124,7 @@ priv struct Decision {
     typed: Option<Ground>
 }
 
-priv fn run_policy(program: Program, index: u32, input: str, data: str) -> Decision needs { RsaSigner, BuiltinHost } fails { Error } {
+priv fn run_policy(program: Program, index: u32, input: str, data: str) -> Decision needs { Abi, RsaSigner, BuiltinHost } fails { Error } {
     let budget = program.budget
     let state = Evaluation {
         input: .None, data: std.json.object().finish(), remaining: budget,
@@ -134,6 +136,10 @@ priv fn run_policy(program: Program, index: u32, input: str, data: str) -> Decis
     }
     if !data.is_empty() {
         state.data = load_document(data, mut state.data_term)?
+    }
+    let pool = program.direct[index.to_u64()]
+    if !pool.is_empty() && state.input_term.is_none() && state.data_term.is_none() && state.data.is_object() {
+        if run_direct(pool, index, state) is .Some(result) { return result.clone() }
     }
     let typed: Option<Ground> = .None
     let value = evaluate_term(program.policy, mut state, Bindings {}, program.entries[index.to_u64()], 0, mut typed)?

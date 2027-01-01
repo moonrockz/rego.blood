@@ -18,5 +18,5 @@ build_target() (
     BLOOD_CPU=-mno-simd128 blood build "rego.$entry" --emit cdylib --target wasm32-unknown-unknown \
         --opt z --wasm-stack-size 1048576 -o "$output"
 )
-build_target target/compiler compile_policy ../compiler.wasm compiler-package.blood compiler.blood
-build_target target bridge engine.wasm package.blood engine.blood loader.blood abi.c
+build_target target/compiler compile_policy ../compiler.wasm compiler-package.blood compiler.blood codegen.blood
+build_target target bridge engine.wasm package.blood engine.blood direct.blood loader.blood abi.c

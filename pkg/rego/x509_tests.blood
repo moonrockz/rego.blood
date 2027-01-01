@@ -1,0 +1,55 @@
+namespace rego
+
+// Public fixtures from conformance/x509.json, generated with a disposable key.
+test "certificate parsing preserves the order of a bundle and decodes alternative names" {
+    let pem = r#"-----BEGIN CERTIFICATE-----
+MIICdTCCAhugAwIBAgIBKjAKBggqhkjOPQQDAjBhMQswCQYDVQQGEwJHQjESMBAG
+A1UECgwJTW9vbnJvY2t6MQ8wDQYDVQQLDAZGbGlnaHQxEDAOBgNVBAsMB1Rlc3Rp
+bmcxGzAZBgNVBAMMEmxhbmRlci5leGFtcGxlLm9yZzAeFw0yNzAxMDExMDQ2NDZa
+Fw0yNzA0MDExMDQ2NDZaMGExCzAJBgNVBAYTAkdCMRIwEAYDVQQKDAlNb29ucm9j
+a3oxDzANBgNVBAsMBkZsaWdodDEQMA4GA1UECwwHVGVzdGluZzEbMBkGA1UEAwwS
+bGFuZGVyLmV4YW1wbGUub3JnMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEs01S
+wTvsF6AT8B0/WHvm/2caV0yV7JDhXCBCbQbe6pHT043nqOuF2/7f1OoI5COIHxiG
+rg3NP2XgQCLCfONq+aOBwzCBwDBiBgNVHREEWzBZghJsYW5kZXIuZXhhbXBsZS5v
+cmeHBMAAAgOHECABDbgAAAAAAAAAAAAAAAWBDnFhQGV4YW1wbGUub3JnhhtzcGlm
+ZmU6Ly9leGFtcGxlLm9yZy9sYW5kZXIwDgYDVR0PAQH/BAQDAgeAMAwGA1UdEwEB
+/wQCMAAwHQYDVR0lBBYwFAYIKwYBBQUHAwEGCCsGAQUFBwMCMB0GA1UdDgQWBBTD
+7HDphMW85rWSLbz+0ciSdsAHdTAKBggqhkjOPQQDAgNIADBFAiEA1rtMEYrO+EK4
+sEM5p73nc/+9DOz9qSDtsTkzmxq2VvcCIHMZ1OIe1MTgXNhJfcvMBnjMvVBxlziq
+3lz66K1iYV0P
+-----END CERTIFICATE-----
+"#
+    let policy = compile(r#"package p
+        certs := crypto.x509.parse_certificates(input)
+        leaf := certs[0]
+        names := [leaf.Subject.CommonName, leaf.Subject.OrganizationalUnit,
+                  leaf.DNSNames, leaf.EmailAddresses, leaf.IPAddresses, leaf.URIStrings]
+        flags := [leaf.Version, leaf.SerialNumber, leaf.KeyUsage, leaf.ExtKeyUsage, leaf.IsCA]
+        blocks := count(certs)
+    "#)?
+    let input = string(pem)
+    let names = query(policy, "data.p.names", input)? ?? .Null
+    assert names.encode() == r#"["lander.example.org",["Flight","Testing"],["lander.example.org"],["qa@example.org"],["192.0.2.3","2001:db8::5"],["spiffe://example.org/lander"]]"#
+    assert (query(policy, "data.p.flags", input)? ?? .Null).encode() == "[3,42,1,[1,2],false]"
+    assert (query(policy, "data.p.blocks", string("$pem$pem"))? ?? .Null).encode() == "2"
+    assert (try evaluate(policy, "data.p.names", input, std.json.Value.parse("{}")?, 12)) is .Err(.Limit)
+}
+
+test "certificate requests expose requested extensions and do not accept trailing DER" {
+    let der = "MIIBpTCCAUoCAQAwYTELMAkGA1UEBhMCR0IxEjAQBgNVBAoMCU1vb25yb2NrejEPMA0GA1UECwwGRmxpZ2h0MRAwDgYDVQQLDAdUZXN0aW5nMRswGQYDVQQDDBJsYW5kZXIuZXhhbXBsZS5vcmcwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASzTVLBO+wXoBPwHT9Ye+b/ZxpXTJXskOFcIEJtBt7qkdPTjeeo64Xb/t/U6gjkI4gfGIauDc0/ZeBAIsJ842r5oIGGMIGDBgkqhkiG9w0BCQ4xdjB0MGIGA1UdEQRbMFmCEmxhbmRlci5leGFtcGxlLm9yZ4cEwAACA4cQIAENuAAAAAAAAAAAAAAABYEOcWFAZXhhbXBsZS5vcmeGG3NwaWZmZTovL2V4YW1wbGUub3JnL2xhbmRlcjAOBgNVHQ8BAf8EBAMCB4AwCgYIKoZIzj0EAwIDSQAwRgIhAP7eBNCEWR98/GktasAN8bPtL3Ej6GGhvjaW2Wa3LSn7AiEAnvfirS+H1N8drOINpb82s/Typ4LngOuSpUEQrN9vaeg="
+    let policy = compile(r#"package p
+        csr := crypto.x509.parse_certificate_request(input)
+        summary := [csr.Subject.CommonName, csr.PublicKeyAlgorithm, csr.SignatureAlgorithm,
+                    csr.URIs[0].Path, csr.Extensions[1].Critical]
+        chain := crypto.x509.parse_certificates(input)
+    "#)?
+    assert (query(policy, "data.p.summary", string(der))? ?? .Null).encode() == r#"["lander.example.org",3,10,"/lander",true]"#
+    let bytes = decode64(der, false) ?? fail Error.Format
+    bytes.push(0)
+    let extra = string(std.enc.base64_str(bytes.view_of(), .Standard))
+    assert query(policy, "data.p.summary", extra)?.is_none()
+    for bad in ["foobar", "YmFkc3RyaW5n", "MIAAAA==", "MIIB", "MAMCAQA=", "MAA="] {
+        assert query(policy, "data.p.chain", string(bad))?.is_none()
+        assert query(policy, "data.p.csr", string(bad))?.is_none()
+    }
+}

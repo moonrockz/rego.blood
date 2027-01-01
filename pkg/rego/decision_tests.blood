@@ -196,3 +196,29 @@ test "JSON schema checks absent branches and returns nested field diagnostics" {
     assert (try query(policy, "data.p.verify", remote)) is .Err(.UnsupportedSchema(_))
     assert (try evaluate(policy, "data.p.checked", doc, std.json.Value.parse("{}")?, 12)) is .Err(.Limit)
 }
+
+test "lookup returns sets of normalized literals and confines hostname overrides to a statement" {
+    let policy = compile(r#"package p
+        ips := net.lookup_ip_addr(input)
+        loopback if { is_set(ips); "127.0.0.1" in ips; "::1" in ips }
+        mocked := addresses if { addresses := net.lookup_ip_addr(input) with net.lookup_ip_addr as {"192.0.2.4"} }
+    "#)?
+    assert query(policy, "data.p.loopback", string("LOCALHOST."))? == .Some(boolean(true))
+    assert (query(policy, "data.p.ips", string("::ffff:192.0.2.1"))? ?? .Null).encode() == r#"["192.0.2.1"]"#
+    assert (query(policy, "data.p.mocked", string("host.invalid"))? ?? .Null).encode() == r#"["192.0.2.4"]"#
+    assert (try query(policy, "data.p.ips", string("host.invalid"))) is .Err(.UnmockedBuiltin("net.lookup_ip_addr"))
+}
+
+test "template ranges scope variables and distinguish index zero from data zero" {
+    let policy = compile(r#"package p
+        vars := {"names": ["one", "two"], "items": [0, 1], "tag": "ok"}
+        result := strings.render_template(input, vars)
+    "#)?
+    let nested = string(r#"{{range $i, $name := .names}}{{if $i}},{{end}}{{range $name := $.items}}{{if $name}}{{$name}}{{end}}{{end}}:{{$name}}{{end}}"#)
+    assert (query(policy, "data.p.result", nested)? ?? .Null).as_str() == .Some("01:one,01:two")
+    let missing = string("{{with .unknown}}hidden{{else}}{{.tag}}:{{.unknown}}{{end}}")
+    assert (query(policy, "data.p.result", missing)? ?? .Null).as_str() == .Some("ok:<undefined>")
+    assert query(policy, "data.p.result", string("{{if .missing}}"))?.is_none()
+    assert (try query(policy, "data.p.result", string("{{.tag | printf}}"))) is .Err(.UnsupportedTemplate(_))
+    assert (try evaluate(policy, "data.p.result", nested, std.json.Value.parse("{}")?, 12)) is .Err(.Limit)
+}

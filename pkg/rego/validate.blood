@@ -16,7 +16,7 @@ priv fn set_operation(op: str) -> bool {
     op == "union" || op == "intersection" || op == "set-minus" || op == "&" || op == "|" ||
         op == "graph.reachable" || op == "graph.reachable_paths" || op == "set" ||
         op == "object.keys" || op == "net.cidr_merge" ||
-        op == "net.cidr_expand" || op.starts_with("net.cidr_contains_matches")
+        op == "net.lookup_ip_addr" || op == "net.cidr_expand" || op.starts_with("net.cidr_contains_matches")
 }
 
 // Track set results through output operands and simple aliases before
@@ -198,6 +198,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 }
                 let usage = if logical { Context.Predicate } else if op.starts_with("call:") || allow_set || !relation.is_empty() { Context.Collection } else { Context.Value }
                 if i == 0 && (op == "graph.reachable" || op == "graph.reachable_paths" || op == "json.marshal" || op == "json.marshal_with_options") { usage = .Json }
+                if op == "strings.render_template" && i == 1 { usage = .Json }
                 if op == "providers.aws.sign_req" { usage = .Json }
                 if op == "io.jwt.encode_sign" { usage = .Json }
                 let arg = resolve(args[i], mut scope, kinds, usage)?

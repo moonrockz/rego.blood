@@ -1,0 +1,162 @@
+namespace rego
+
+// Use the same bounded DER cursor as JWT public-key extraction. A range
+// contains only the payload. Raw* fields include the tag and length as well.
+priv fn x509_tag(data: Vec<u8>, r: DerRange) -> u8 fails { Error } {
+    if r.pos >= r.end { fail .Format }
+    data[r.pos]
+}
+
+priv fn x509_end(r: DerRange) fails { Error } {
+    if r.pos != r.end { fail .Format }
+}
+
+priv fn x509_bytes(data: Vec<u8>, r: DerRange) -> std.json.Value {
+    string(std.enc.base64_str(data.slice(r.pos, r.end).view_of(), .Standard))
+}
+
+priv fn x509_raw(data: Vec<u8>, start: u64, r: DerRange) -> std.json.Value {
+    x509_bytes(data, DerRange { pos: start, end: r.end })
+}
+
+priv fn x509_list(move items: Vec<std.json.Value>) -> std.json.Value {
+    if items.is_empty() { return .Null }
+    array(items)
+}
+
+priv fn x509_bool(data: Vec<u8>, mut r: DerRange) -> bool fails { Error } {
+    if r.pos == r.end || data[r.pos] != 1 { return false }
+    let flag = der_take(data, mut r, 1)?
+    if flag.end != flag.pos + 1 || (data[flag.pos] != 0 && data[flag.pos] != 255) { fail .Format }
+    data[flag.pos] == 255
+}
+
+priv fn x509_uint(data: Vec<u8>, mut r: DerRange) -> u64 fails { Error } {
+    let number = der_take(data, mut r, 2)?
+    x509_positive(data, number)?
+    if number.end - number.pos > 8 { fail .Format }
+    let result = 0u64
+    for i in number.pos..number.end { result = result * 256 + data[i].to_u64() }
+    result
+}
+
+priv fn x509_positive(data: Vec<u8>, r: DerRange) fails { Error } {
+    if r.pos >= r.end || data[r.pos] >= 128 { fail .Format }
+    if data[r.pos] == 0 && r.pos + 1 < r.end && data[r.pos + 1] < 128 { fail .Format }
+}
+
+priv fn x509_number(data: Vec<u8>, r: DerRange) -> std.json.Value fails { Error } {
+    if r.pos >= r.end { fail .Format }
+    if r.end - r.pos > 1025 { fail .Limit }
+    let n = rsa_number(data.slice(r.pos, r.end))?
+    std.json.Value.parse(n.to_str()) ?? fail .Format
+}
+
+// DER combines the first two arcs and uses base-128 groups for each value.
+priv fn x509_oid(data: Vec<u8>, mut parent: DerRange) -> str fails { Error } {
+    let r = der_take(data, mut parent, 6)?
+    if r.pos == r.end { fail .Format }
+    if r.end - r.pos > 128 { fail .Limit }
+    let oid = ""
+    while r.pos < r.end {
+        if data[r.pos] == 128 { fail .Format }
+        let n = 0u64
+        loop {
+            if r.pos == r.end || n > 16777215 { fail .Format }
+            let b = data[r.pos].to_u64()
+            r.pos += 1
+            n = 128 * n + b % 128
+            if b < 128 { break }
+        }
+        if oid.is_empty() {
+            let first = std.num.min(n / 40, 2)
+            oid = "$first.${n - first * 40}"
+        } else { oid.push(".$n") }
+    }
+    oid
+}
+
+priv fn x509_arcs(oid: str) -> std.json.Value fails { Error } {
+    let text = oid.replace(".", ",")
+    std.json.Value.parse("[$text]") ?? fail .Format
+}
+
+priv fn x509_text(data: Vec<u8>, r: DerRange, ascii: bool) -> str fails { Error } {
+    if ascii { for i in r.pos..r.end { if data[i] >= 128 { fail .Format } } }
+    std.text.from_utf8(data.slice(r.pos, r.end)) ?? fail .Format
+}
+
+priv fn x509_directory_string(data: Vec<u8>, mut parent: DerRange) -> str fails { Error } {
+    let tag = x509_tag(data, parent)?
+    let r = der_take(data, mut parent, tag)?
+    if tag == 30 {
+        if (r.end - r.pos) % 2 != 0 { fail .Format }
+        let text = ""
+        while r.pos < r.end {
+            let cp = data[r.pos].to_u32() * 256 + data[r.pos + 1].to_u32()
+            r.pos += 2
+            if cp >= 55296 && cp <= 57343 { fail .Format }
+            if cp != 0 || r.pos != r.end { std.text.push_scalar(mut text, cp) }
+        }
+        return text
+    }
+    if tag != 12 && tag != 18 && tag != 19 && tag != 20 && tag != 22 { fail .Format }
+    x509_text(data, r, tag != 12 && tag != 20)?
+}
+
+priv fn x509_pair(oid: str, value: std.json.Value) -> std.json.Value fails { Error } {
+    let pair = std.json.object()
+    pair.push("Type", x509_arcs(oid)?)
+    pair.push("Value", value)
+    pair.finish()
+}
+
+priv fn x509_name(data: Vec<u8>, mut name: DerRange, mut remaining: u64) -> std.json.Value fails { Error } {
+    let names: Vec<std.json.Value> = []
+    let groups: Map<str, Vec<std.json.Value>> = Map.new()
+    let common = ""
+    let serial = ""
+    while name.pos < name.end {
+        let rdn = der_take(data, mut name, 0x31)?
+        while rdn.pos < rdn.end {
+            spend(mut remaining)?
+            let attr = der_take(data, mut rdn, 0x30)?
+            let oid = x509_oid(data, mut attr)?
+            let text = x509_directory_string(data, mut attr)?
+            x509_end(attr)?
+            names.push(x509_pair(oid, string(text))?)
+            match oid {
+                "2.5.4.3" => common = text,
+                "2.5.4.5" => serial = text,
+                _ => groups.push_entry(oid, string(text)),
+            }
+        }
+    }
+    let obj = std.json.object()
+    obj.push("CommonName", string(common))
+    obj.push("SerialNumber", string(serial))
+    obj.push("Names", x509_list(names))
+    obj.push("ExtraNames", .Null)
+    for (id, field) in [("6", "Country"), ("7", "Locality"), ("8", "Province"), ("9", "StreetAddress"),
+                       ("10", "Organization"), ("11", "OrganizationalUnit"), ("17", "PostalCode")] {
+        obj.push(field, x509_list(groups.get("2.5.4.$id") ?? []))
+    }
+    obj.finish()
+}
+
+// Certificate validity dates can extend beyond the Unix nanosecond range.
+priv fn x509_time(data: Vec<u8>, mut parent: DerRange) -> std.json.Value fails { Error } {
+    let tag = x509_tag(data, parent)?
+    if tag != 23 && tag != 24 { fail .Format }
+    let value = x509_text(data, der_take(data, mut parent, tag)?, true)?
+    if tag == 23 {
+        if value.len() != 13 { fail .Format }
+        value = if value.byte(0) >= '5' { "19$value" } else { "20$value" }
+    }
+    if value.len() != 15 || !value.ends_with("Z") { fail .Format }
+    for i in 0..14 { if !std.text.is_ascii_digit(value.byte(i)) { fail .Format } }
+    let day = "${value[..4]}-${value[4..6]}-${value[6..8]}"
+    let _ = std.time.parse_date(day) ?? fail .Format
+    if std.text.cmp(value[8..10], "23") == .Greater || value.byte(10) > '5' || value.byte(12) > '5' { fail .Format }
+    string("${day}T${value[8..10]}:${value[10..12]}:${value[12..14]}Z")
+}

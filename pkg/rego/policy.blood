@@ -12,7 +12,9 @@ pub enum Error {
     UnsupportedNumber(str)
     UnsupportedRegex
     UnsupportedSchema(str)
+    UnsupportedTemplate(str)
     UnsupportedJwt(str)
+    UnsupportedX509(str)
     UnmockedBuiltin(str)
     UnsupportedTimeZone(str)
     UnsupportedTimeLayout(str)

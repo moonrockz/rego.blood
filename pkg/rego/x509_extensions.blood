@@ -1,0 +1,281 @@
+namespace rego
+
+priv struct X509Extensions {
+    raw: Vec<std.json.Value> = []
+    attributes: Vec<std.json.Value> = []
+    dns: Vec<std.json.Value> = []
+    emails: Vec<std.json.Value> = []
+    ips: Vec<std.json.Value> = []
+    uris: Vec<std.json.Value> = []
+    uri_strings: Vec<std.json.Value> = []
+    usages: Vec<std.json.Value> = []
+    unknown: Vec<std.json.Value> = []
+    critical: Vec<std.json.Value> = []
+    policies: Vec<std.json.Value> = []
+    identifiers: Vec<std.json.Value> = []
+    ocsp: Vec<std.json.Value> = []
+    issuers: Vec<std.json.Value> = []
+    crl: Vec<std.json.Value> = []
+    subject_key: std.json.Value = .Null
+    authority_key: std.json.Value = .Null
+    usage: u64 = 0
+    constraints: bool = false
+    ca: bool = false
+    path: i64 = 0
+}
+
+priv fn x509_ip(data: Vec<u8>, r: DerRange) -> str fails { Error } {
+    let width = r.end - r.pos
+    if width != 4 && width != 16 { fail .Format }
+    let bits = ""
+    for i in r.pos..r.end { bits.push(binary_digits(data[i].to_u64(), 8)) }
+    if width == 16 && bits.starts_with("${binary_digits(0, 80)}1111111111111111") { bits = bits[96..].clone() }
+    ip_text(if bits.len() == 32 { "4$bits" } else { "6$bits" }, 0)
+}
+
+priv fn x509_uri(text: str) -> std.json.Value fails { Error } {
+    let reason = ""
+    let parsed = parse_uri(text, mut reason) ?? fail .Format
+    let scheme = string_field(parsed, "scheme")
+    let path = string_field(parsed, "path")
+    let raw = string_field(parsed, "raw_path")
+    let host = string_field(parsed, "hostname")
+    let port = string_field(parsed, "port")
+    if host.contains(":") { host = "[$host]" }
+    if !port.is_empty() { host.push(":$port") }
+    let url = std.json.object()
+    let end = text.find("#") ?? text.len()
+    let start = if scheme.is_empty() { 0u64 } else { scheme.len() + 1 }
+    let rest = text[start..end]
+    let part = rest[..(rest.find("?") ?? rest.len())]
+    let authority = part.starts_with("//")
+    if authority && part[2..].clone().split("/")[0].contains("@") { fail .UnsupportedX509("URI user information") }
+    url.push("Scheme", string(scheme))
+    url.push("Opaque", string(if !scheme.is_empty() && !part.starts_with("/") { part.clone() } else { "" }))
+    url.push("User", .Null)
+    url.push("Host", string(host))
+    url.push("Path", string(path))
+    url.push("RawPath", string(if raw == path { "" } else { raw }))
+    url.push("OmitHost", boolean(!scheme.is_empty() && !authority && part.starts_with("/")))
+    url.push("ForceQuery", boolean(rest.ends_with("?") && string_field(parsed, "raw_query").is_empty()))
+    url.push("RawQuery", string(string_field(parsed, "raw_query")))
+    url.push("Fragment", string(string_field(parsed, "fragment")))
+    url.push("RawFragment", string(""))
+    url.finish()
+}
+
+priv fn x509_san(data: Vec<u8>, mut names: DerRange, mut ext: X509Extensions, mut remaining: u64) fails { Error } {
+    while names.pos < names.end {
+        spend(mut remaining)?
+        let kind = x509_tag(data, names)?
+        let r = der_take(data, mut names, kind)?
+        match kind {
+            0x81 => ext.emails.push(string(x509_text(data, r, true)?)),
+            0x82 => ext.dns.push(string(x509_text(data, r, true)?)),
+            0x86 => {
+                let text = x509_text(data, r, true)?
+                ext.uris.push(x509_uri(text)?)
+                ext.uri_strings.push(string(text))
+            },
+            0x87 => ext.ips.push(string(x509_ip(data, r)?)),
+            _ => (),
+        }
+    }
+}
+
+priv fn x509_usage(oid: str) -> Option<u64> {
+    match oid {
+        "2.5.29.37.0" => .Some(0),
+        "1.3.6.1.5.5.7.3.1" => .Some(1),
+        "1.3.6.1.5.5.7.3.2" => .Some(2),
+        "1.3.6.1.5.5.7.3.3" => .Some(3),
+        "1.3.6.1.5.5.7.3.4" => .Some(4),
+        "1.3.6.1.5.5.7.3.5" => .Some(5),
+        "1.3.6.1.5.5.7.3.6" => .Some(6),
+        "1.3.6.1.5.5.7.3.7" => .Some(7),
+        "1.3.6.1.5.5.7.3.8" => .Some(8),
+        "1.3.6.1.5.5.7.3.9" => .Some(9),
+        "1.3.6.1.4.1.311.10.3.3" => .Some(10),
+        "2.16.840.1.113730.4.1" => .Some(11),
+        "1.3.6.1.4.1.311.2.1.22" => .Some(12),
+        "1.3.6.1.4.1.311.61.1.1" => .Some(13),
+        _ => .None,
+    }
+}
+
+priv fn x509_extension(data: Vec<u8>, oid: str, mut value: DerRange, critical: bool, mut ext: X509Extensions, mut remaining: u64) fails { Error } {
+    match oid {
+        "2.5.29.14" => ext.subject_key = x509_bytes(data, der_take(data, mut value, 4)?),
+        "2.5.29.35" => {
+            let id = der_take(data, mut value, 0x30)?
+            if id.pos < id.end && data[id.pos] == 0x80 {
+                ext.authority_key = x509_bytes(data, der_take(data, mut id, 0x80)?)
+            }
+        },
+        "2.5.29.15" => {
+            let bits = der_take(data, mut value, 3)?
+            if bits.pos + 1 >= bits.end || data[bits.pos] > 7 { fail .Format }
+            // DER numbers the bits in each byte most-significant first.
+            let masks = [128u64, 64, 32, 16, 8, 4, 2, 1]
+            let width = (bits.end - bits.pos - 1) * 8 - data[bits.pos].to_u64()
+            let flag = 1u64
+            for i in 0..std.num.min(9u64, width) {
+                let octet = data[bits.pos + 1 + i / 8].to_u64()
+                if (octet & masks[i % 8]) != 0 { ext.usage += flag }
+                flag *= 2
+            }
+        },
+        "2.5.29.19" => {
+            let basic = der_take(data, mut value, 0x30)?
+            ext.ca = x509_bool(data, mut basic)?
+            ext.path = if basic.pos == basic.end { -1i64 } else { x509_uint(data, mut basic)?.to_i64() }
+            ext.constraints = true
+            x509_end(basic)?
+        },
+        "2.5.29.37" => {
+            let usages = der_take(data, mut value, 0x30)?
+            while usages.pos < usages.end {
+                spend(mut remaining)?
+                let usage = x509_oid(data, mut usages)?
+                if x509_usage(usage) is .Some(code) { ext.usages.push(std.json.Value.from_u64(code)) }
+                else { ext.unknown.push(x509_arcs(usage)?) }
+            }
+        },
+        "2.5.29.32" => {
+            let policies = der_take(data, mut value, 0x30)?
+            while policies.pos < policies.end {
+                spend(mut remaining)?
+                let policy = der_take(data, mut policies, 0x30)?
+                let id = x509_oid(data, mut policy)?
+                ext.policies.push(string(id))
+                ext.identifiers.push(x509_arcs(id)?)
+            }
+        },
+        "1.3.6.1.5.5.7.1.1" => {
+            let access = der_take(data, mut value, 0x30)?
+            while access.pos < access.end {
+                spend(mut remaining)?
+                let item = der_take(data, mut access, 0x30)?
+                let method = x509_oid(data, mut item)?
+                if x509_tag(data, item)? != 0x86 { continue }
+                let uri = string(x509_text(data, der_take(data, mut item, 0x86)?, true)?)
+                if method == "1.3.6.1.5.5.7.48.1" { ext.ocsp.push(uri) }
+                else if method == "1.3.6.1.5.5.7.48.2" { ext.issuers.push(uri) }
+            }
+        },
+        "2.5.29.31" => {
+            let points = der_take(data, mut value, 0x30)?
+            while points.pos < points.end {
+                spend(mut remaining)?
+                let point = der_take(data, mut points, 0x30)?
+                if point.pos == point.end || data[point.pos] != 0xa0 { continue }
+                let target = der_take(data, mut point, 0xa0)?
+                if x509_tag(data, target)? != 0xa0 { continue }
+                let names = der_take(data, mut target, 0xa0)?
+                while names.pos < names.end && data[names.pos] == 0x86 {
+                    spend(mut remaining)?
+                    ext.crl.push(string(x509_text(data, der_take(data, mut names, 0x86)?, true)?))
+                }
+            }
+        },
+        "2.5.29.30" | "2.5.29.33" | "2.5.29.36" | "2.5.29.54" => fail .UnsupportedX509(oid.clone()),
+        _ => {
+            if critical { ext.critical.push(x509_arcs(oid)?) }
+            return
+        },
+    }
+    x509_end(value)?
+}
+
+priv fn x509_extensions(data: Vec<u8>, mut wrapper: DerRange, request: bool, mut ext: X509Extensions, mut remaining: u64) fails { Error } {
+    let items = der_take(data, mut wrapper, 0x30)?
+    x509_end(wrapper)?
+    let seen: Set<str> = Set.new()
+    let pairs: Vec<std.json.Value> = []
+    while items.pos < items.end {
+        spend(mut remaining)?
+        let item = der_take(data, mut items, 0x30)?
+        let oid = x509_oid(data, mut item)?
+        if !seen.insert(oid.clone()) { fail .Format }
+        let critical = x509_bool(data, mut item)?
+        let bytes = der_take(data, mut item, 4)?
+        x509_end(item)?
+        let entry = std.json.object()
+        let encoded = x509_bytes(data, bytes)
+        entry.push("Id", x509_arcs(oid)?)
+        entry.push("Critical", boolean(critical))
+        entry.push("Value", encoded)
+        ext.raw.push(entry.finish())
+        if request {
+            // The Go AttributeTypeAndValue view exposes the second ASN.1
+            // element, which is the critical flag when present.
+            pairs.push(x509_pair(oid, if critical { boolean(true) } else { encoded })?)
+        }
+        if oid == "2.5.29.17" {
+            let names = der_take(data, mut bytes, 0x30)?
+            x509_end(bytes)?
+            x509_san(data, mut names, mut ext, mut remaining)?
+            if critical && ext.dns.is_empty() && ext.emails.is_empty() && ext.ips.is_empty() && ext.uris.is_empty() {
+                ext.critical.push(x509_arcs(oid)?)
+            }
+        } else if !request { x509_extension(data, oid, mut bytes, critical, mut ext, mut remaining)? }
+    }
+    if request && !pairs.is_empty() {
+        ext.attributes.push(x509_pair("1.2.840.113549.1.9.14", array([array(pairs)]))?)
+    }
+}
+
+priv fn x509_attributes(data: Vec<u8>, mut attrs: DerRange, mut ext: X509Extensions, mut remaining: u64) fails { Error } {
+    let requested = false
+    while attrs.pos < attrs.end {
+        spend(mut remaining)?
+        let attr = der_take(data, mut attrs, 0x30)?
+        let oid = x509_oid(data, mut attr)?
+        let values = der_take(data, mut attr, 0x31)?
+        x509_end(attr)?
+        if oid == "1.2.840.113549.1.9.14" {
+            if requested { fail .Format }
+            requested = true
+            x509_extensions(data, mut values, true, mut ext, mut remaining)?
+        }
+    }
+}
+
+priv fn x509_fields(mut obj: std.json.ObjectBuilder, move ext: X509Extensions, request: bool) {
+    obj.push("Extensions", x509_list(ext.raw))
+    obj.push("ExtraExtensions", .Null)
+    obj.push("DNSNames", x509_list(ext.dns))
+    obj.push("EmailAddresses", x509_list(ext.emails))
+    obj.push("IPAddresses", x509_list(ext.ips))
+    obj.push("URIs", x509_list(ext.uris))
+    if request {
+        obj.push("Attributes", x509_list(ext.attributes))
+        return
+    }
+    obj.push("URIStrings", x509_list(ext.uri_strings))
+    obj.push("SubjectKeyId", ext.subject_key)
+    obj.push("AuthorityKeyId", ext.authority_key)
+    obj.push("KeyUsage", std.json.Value.from_u64(ext.usage))
+    obj.push("ExtKeyUsage", x509_list(ext.usages))
+    obj.push("UnknownExtKeyUsage", x509_list(ext.unknown))
+    obj.push("UnhandledCriticalExtensions", x509_list(ext.critical))
+    obj.push("BasicConstraintsValid", boolean(ext.constraints))
+    obj.push("IsCA", boolean(ext.ca))
+    obj.push("MaxPathLen", std.json.Value.from_i64(ext.path))
+    obj.push("MaxPathLenZero", boolean(ext.constraints && ext.path == 0))
+    obj.push("OCSPServer", x509_list(ext.ocsp))
+    obj.push("IssuingCertificateURL", x509_list(ext.issuers))
+    obj.push("CRLDistributionPoints", x509_list(ext.crl))
+    obj.push("PolicyIdentifiers", x509_list(ext.identifiers))
+    obj.push("Policies", x509_list(ext.policies))
+    // Non-default constraints and policy mappings are rejected above.
+    obj.push("PermittedDNSDomainsCritical", boolean(false))
+    for field in ["PermittedDNSDomains", "ExcludedDNSDomains", "PermittedIPRanges", "ExcludedIPRanges",
+                  "PermittedEmailAddresses", "ExcludedEmailAddresses", "PermittedURIDomains", "ExcludedURIDomains", "PolicyMappings"] {
+        obj.push(field, .Null)
+    }
+    for field in ["InhibitAnyPolicy", "InhibitPolicyMapping", "RequireExplicitPolicy"] {
+        obj.push(field, std.json.Value.from_i64(0))
+        obj.push("${field}Zero", boolean(false))
+    }
+}

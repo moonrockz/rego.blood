@@ -46,6 +46,7 @@ priv fn crypto_digest(op: str, args: Vec<std.json.Value>, mut remaining: u64) ->
 }
 
 priv fn crypto_call(op: str, args: Vec<std.json.Value>, now_ns: Option<i64>, mut remaining: u64) -> std.json.Value fails { Error } {
+    if op.starts_with("crypto.x509.") { return x509_call(op, args, mut remaining)? }
     if op == "providers.aws.sign_req" { return aws_sign(op, args, mut remaining)? }
     if op.starts_with("io.jwt.") { return jwt_op(op, args, now_ns, mut remaining)? }
     crypto_digest(op, args, mut remaining)?

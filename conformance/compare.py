@@ -575,6 +575,56 @@ def main(binary, root):
         compare(binary, policy, "data.schemas.checked", path)
         count += 1
 
+    # Parse complete public records, not just names projected by the corpus.
+    fixtures = json.loads(Path(__file__).with_name("x509.json").read_text())
+    policy.write_text("""package records
+        certs := crypto.x509.parse_certificates(input)
+        csr := crypto.x509.parse_certificate_request(input)
+    """)
+    certs = [rsa["certificate"], fixtures["certificate"], fixtures["ed-certificate"]]
+    for rule, blocks in [("certs", certs), ("certs", [certs[0] + certs[1] + certs[2]]),
+                         ("csr", [fixtures["request"], fixtures["ed-request"]])]:
+        for pem in blocks:
+            der = b"".join(base64.b64decode("".join(part.splitlines()[1:-1]))
+                           for part in pem.split("-----BEGIN ") if part)
+            for source in (pem, pem.replace("\n", "\r\n"), base64.b64encode(pem.encode()).decode(),
+                           base64.b64encode(der).decode()):
+                path.write_text(json.dumps(source))
+                compare(binary, policy, f"data.records.{rule}", path)
+                count += 1
+
+    policy.write_text("""package addresses
+        result := [is_set(ips), sort(ips)] if { ips := net.lookup_ip_addr(input) }
+        mocked := ips if { ips := net.lookup_ip_addr(input) with net.lookup_ip_addr as {"192.0.2.4"} }
+    """)
+    for host in ["192.0.2.1", "127.0.0.1", "2001:0DB8::000a", "::", "::ffff:198.51.100.7", "::1"]:
+        path.write_text(json.dumps(host))
+        compare(binary, policy, "data.addresses.result", path)
+        count += 1
+    path.write_text(json.dumps("mock.invalid"))
+    compare(binary, policy, "data.addresses.mocked", path, partial=True)
+    count += 1
+
+    policy.write_text("""package messages
+        result := strings.render_template(input.pattern, input.vars)
+    """)
+    variables = dict(team="équipe", n=0, missing_value=None, empty=[], data={"z": 2, "a": True},
+                     names=["Ada", "Lin"], numbers=[0, 1], groups=[{"hosts": ["a", "b"]}, {"hosts": []}])
+    for pattern in [
+        "plain", "{{.team}} {{.n}}", "{{.missing}} / {{.missing_value}}", "{{.unknown.child}}",
+        "{{.data}} {{.names}}", "{{len .names}}/{{len .team}}", "{{.}}",
+        "{{if .n}}yes{{else}}no{{end}}", "{{if len .empty}}yes{{else}}no{{end}}",
+        "{{range $i, $n := .numbers}}{{if $i}};{{end}}{{if $n}}y{{end}}{{$n}}{{end}}",
+        "{{range $k, $v := .data}}{{$k}}={{$v}} {{end}}", "{{range .empty}}x{{else}}empty{{end}}",
+        "{{with .data}}{{.z}}/{{$.team}}{{end}}", "{{with .missing}}x{{else}}{{.team}}{{end}}",
+        "{{range $i, $v := .empty}}x{{else}}[{{$i}}] [{{$v}}]{{end}}",
+        "{{range $group := .groups}}{{range $group.hosts}}[{{.}}]{{else}}-{{end}}{{end}}",
+        "a \n {{- .team -}}\n b", "a{{/* hidden */}}b", "<no value>",
+    ]:
+        path.write_text(json.dumps(dict(pattern=pattern, vars=variables)))
+        compare(binary, policy, "data.messages.result", path)
+        count += 1
+
     # Each of these is undefined in default mode. Strict mode must identify
     # the same failure at the same source line in both evaluators.
     sign = "providers.aws.sign_req(input.request, input.config, 0)"
@@ -583,6 +633,18 @@ def main(binary, root):
               ('json.match_schema({}, input)', {"type": "unknown"}),
               ('json.match_schema({}, input)', "not JSON"),
               ('json.match_schema(input, {})', "not JSON"),
+              ("crypto.x509.parse_certificates(input)", "YmFkc3RyaW5n"),
+              ("crypto.x509.parse_certificates(input)", "foobar"),
+              ("crypto.x509.parse_certificates(input)", rsa["pem"]),
+              ("crypto.x509.parse_certificate_request(input)", "foobar"),
+              ("crypto.x509.parse_certificate_request(input)", 0),
+              ("net.lookup_ip_addr(input)", False),
+              ("strings.render_template(input, {})", "{{if .ok}}unfinished"),
+              ("strings.render_template(input, {})", "{{.value"),
+              ("strings.render_template(input, {})", "{{end}}"),
+              ("strings.render_template(input, {})", "{{if .no}}{{$other}}{{end}}"),
+              ("strings.render_template(input, {})", "{{range $v := .a}}{{end}}{{$v}}"),
+              ('strings.render_template("hello", input)', []),
               (sign, dict(request={}, config=config)),
               (sign, dict(request={"method": "GET", "url": "https://example.org"}, config={})),
               ("io.jwt.decode(input)", "bad"), ("io.jwt.decode(input)", "e30.e30"),

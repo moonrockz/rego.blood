@@ -223,3 +223,22 @@ priv fn cidr(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Option<s
     let .Some(b) = network(other, if intersects { IpMode.Network } else { IpMode.AddressOrNetwork }) else { return .None }
     .Some(boolean(b.starts_with(a) || intersects && a.starts_with(b)))
 }
+
+// A capability-free evaluator can resolve numeric literals and the reserved
+// loopback name offline. All other hosts need a policy-supplied replacement.
+priv fn lookup_address(args: Vec<std.json.Value>, mut remaining: u64) -> std.json.Value fails { Error } {
+    let op = "net.lookup_ip_addr"
+    require_type(op, args, 0, "string")?
+    let input = args[0].as_str() ?? fail .Format
+    charge_bytes(input.len(), mut remaining)?
+    if input.len() <= 10 {
+        let name = std.text.lower(input)
+        if name == "localhost" || name == "localhost." {
+            return array([string("127.0.0.1"), string("::1")])
+        }
+    }
+    if !input.contains("/") && network(input, .AddressOrNetwork) is .Some(prefix) {
+        return array([string(ip_text(prefix, 0))])
+    }
+    fail .UnmockedBuiltin(op)
+}

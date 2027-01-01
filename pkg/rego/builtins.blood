@@ -7,6 +7,7 @@ priv fn builtin_arity(name: str) -> Option<u64> {
         "io.jwt.decode" => .Some(1),
         "io.jwt.decode_verify" | "io.jwt.verify_hs256" | "io.jwt.verify_hs384" | "io.jwt.verify_hs512" | "io.jwt.verify_eddsa" => .Some(2),
         "providers.aws.sign_req" | "io.jwt.encode_sign" | "io.jwt.encode_sign_raw" => .Some(3),
+        "crypto.x509.parse_certificates" | "crypto.x509.parse_certificate_request" => .Some(1),
         "crypto.md5" | "crypto.sha1" | "crypto.sha256" => .Some(1),
         "crypto.hmac.equal" | "crypto.hmac.md5" | "crypto.hmac.sha1" | "crypto.hmac.sha256" | "crypto.hmac.sha512" => .Some(2),
         "graphql.parse_query" | "graphql.parse_schema" | "graphql.schema_is_valid" => .Some(1),
@@ -29,7 +30,7 @@ priv fn builtin_arity(name: str) -> Option<u64> {
         "time.diff" | "time.parse_ns" => .Some(2),
         "time.add_date" => .Some(4),
         "http.send" => .Some(1),
-        "net.cidr_is_valid" | "net.cidr_merge" | "net.cidr_expand" => .Some(1),
+        "net.lookup_ip_addr" | "net.cidr_is_valid" | "net.cidr_merge" | "net.cidr_expand" => .Some(1),
         "net.cidr_contains" | "net.cidr_intersects" | "net.cidr_contains_matches" => .Some(2),
         "glob.match" | "strings.split_n" | "numbers.range_step" | "object.get" | "array.slice" | "replace" | "substring" => .Some(3),
         "base64.encode" | "base64.decode" | "base64.is_valid" | "base64url.encode" | "base64url.encode_no_pad" |
@@ -39,7 +40,7 @@ priv fn builtin_arity(name: str) -> Option<u64> {
         "semver.is_valid" | "json.pointer_escape" | "object.keys" | "object.union_n" => .Some(1),
         "object.filter" | "object.remove" | "object.subset" | "object.union" => .Some(2),
         "startswith" | "endswith" | "contains" | "sprintf" | "concat" |
-        "strings.count" | "strings.any_prefix_match" | "strings.any_suffix_match" |
+        "strings.render_template" | "strings.count" | "strings.any_prefix_match" | "strings.any_suffix_match" |
         "numbers.range" | "array.concat" | "split" | "trim" | "trim_prefix" | "trim_suffix" |
         "trim_left" | "trim_right" | "indexof" => .Some(2),
         "count" | "is_string" | "is_number" | "is_boolean" | "is_array" | "is_object" |
@@ -56,12 +57,14 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
     // The evaluator has no clock or network capability.
     if op == "time.now_ns" || op == "http.send" { fail .UnmockedBuiltin(op.clone()) }
     if op.starts_with("time.") { return time_op(op, args, mut remaining)? }
+    if op == "strings.render_template" { return .Some(render_template(args, mut remaining)?) }
     if op == "regex.globs_match" { return .Some(globs_match(args, mut remaining)?) }
     if op.starts_with("regex.") { return regex_op(op, args, mut remaining)? }
     if op == "#entry" { return .Some(array(args.clone())) }
     if op == "set" { return .Some(unique(args, mut remaining)?) }
     if op == "json.match_schema" || op == "json.verify_schema" { return .Some(schema_builtin(op, args, mut remaining)?) }
     if op.starts_with("json.") && op != "json.pointer_escape" { return json_op(op, args, mut remaining)? }
+    if op == "net.lookup_ip_addr" { return .Some(lookup_address(args, mut remaining)?) }
     if op.starts_with("net.cidr_") { return cidr(op, args, mut remaining)? }
     let a = args[0]
     if op == "union" || op == "intersection" { return .Some(combine_sets(op, members(a), mut remaining)?) }

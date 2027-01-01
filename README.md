@@ -218,13 +218,14 @@ unsupported calls still return undefined or a library-specific error.
 | Traversal | `walk(document, [path, value])` over JSON documents and Rego sets, key-value membership with `key, value in collection` |
 | Collections | `count`, `sort`, `min`, `max`, `object.get` with a key or path, `array.concat`, `array.slice`, `array.reverse`, `array.flatten` |
 | Objects | `object.keys`, `object.union`, `object.union_n`, `object.filter`, `object.remove`, `object.subset` |
-| Networks | `net.cidr_is_valid`, `net.cidr_contains`, `net.cidr_intersects`, `net.cidr_contains_matches`, `net.cidr_merge` and `net.cidr_expand` for IPv4 and IPv6 |
+| Networks | `net.lookup_ip_addr`, `net.cidr_is_valid`, `net.cidr_contains`, `net.cidr_intersects`, `net.cidr_contains_matches`, `net.cidr_merge` and `net.cidr_expand` for IPv4 and IPv6 |
 | JSON | `json.match_schema`, `json.verify_schema`, `json.filter`, `json.remove`, `json.patch`, `json.is_valid`, `json.marshal`, `json.marshal_with_options`, `json.unmarshal` |
 | GraphQL | `graphql.parse_query`, `graphql.parse_schema`, `graphql.parse`, `graphql.is_valid`, `graphql.schema_is_valid` and `graphql.parse_and_verify` |
 | Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
 | AWS | `providers.aws.sign_req(request, config, time_ns)` for offline Signature Version 4 request signing |
 | RSA verification | `io.jwt.verify_rs256`, `io.jwt.verify_rs384`, `io.jwt.verify_rs512`, `io.jwt.verify_ps256`, `io.jwt.verify_ps384`, `io.jwt.verify_ps512` |
 | Tokens | `io.jwt.decode`, `io.jwt.decode_verify`, `io.jwt.verify_hs256`, `io.jwt.verify_hs384`, `io.jwt.verify_hs512`, `io.jwt.verify_eddsa`, `io.jwt.encode_sign`, `io.jwt.encode_sign_raw` |
+| X.509 | `crypto.x509.parse_certificates` and `crypto.x509.parse_certificate_request` |
 | Digests | `crypto.md5`, `crypto.sha1`, `crypto.sha256`, `crypto.hmac.md5`, `crypto.hmac.sha1`, `crypto.hmac.sha256`, `crypto.hmac.sha512`, `crypto.hmac.equal` |
 | Time | `time.now_ns`, `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns`, `time.parse_ns` and `time.format` |
 | Regular expressions | `regex.globs_match`, `regex.match`, `regex.is_valid`, `regex.find_n`, `regex.find_all_string_submatch_n`, `regex.split`, `regex.replace`, `regex.template_match` |
@@ -233,7 +234,7 @@ unsupported calls still return undefined or a library-specific error.
 | Matching | `glob.quote_meta`, `glob.match` with delimiters, wildcards, alternatives and character classes, `semver.is_valid`, `semver.compare` |
 | Encodings | `base64`, `base64url` and `hex` encode/decode, `base64.is_valid`, `base64url.encode_no_pad`, `json.pointer_escape`, `urlquery` string and object encode/decode |
 | Strings | `startswith`, `endswith`, `contains`, `concat`, `upper`, `lower`, `substring`, `indexof`, `indexof_n`, `replace`, `strings.replace_n`, `split`, trim functions, `strings.count`, `strings.reverse`, `strings.split_n`, `strings.any_prefix_match`, `strings.any_suffix_match` |
-| Formatting | Quoted and raw multiline strings, interpolation such as `$"Hello {input.name}"`, `format_int`, `sprintf` with %s, %d, %x, %X, %v, %f, %%, width and selected precision formats |
+| Formatting | `strings.render_template`, quoted and raw multiline strings, interpolation such as `$"Hello {input.name}"`, `format_int`, `sprintf` with %s, %d, %x, %X, %v, %f, %%, width and selected precision formats |
 | Types | `type_name`, `is_string`, `is_number`, `is_boolean`, `is_array`, `is_object`, `is_null`, `is_set` on JSON values |
 
 ### Nested reference heads
@@ -295,6 +296,20 @@ and schema combinators, raise `UnsupportedSchema`. No external schemas
 are fetched. Code that matches every `rego.Error` variant must handle
 this new case.
 
+`strings.render_template(pattern, variables)` supports a subset of Go text
+templates. Use field paths, `$` for the root, `range` with optional index
+and value variables, `if`, `with`, `else`, `len`, comments and whitespace
+trimming. Missing fields render as `<undefined>`. Pipelines, named templates
+and other unsupported actions raise `UnsupportedTemplate`. Templates have
+limits of 32 nested blocks, 4,096 instructions and 1 MiB each for source
+and output.
+
+`net.lookup_ip_addr(host)` returns a set of normalized IP literals.
+`localhost` resolves to both `127.0.0.1` and `::1` on every platform. Other
+hostnames raise `UnmockedBuiltin` unless the policy supplies a result,
+for example `with net.lookup_ip_addr as {"192.0.2.4"}`. No DNS requests
+leave the evaluator.
+
 Numeric comparisons and arithmetic use exact decimal digits and Blood big
 integers. For example, `0.1 + 0.2 == 0.3` succeeds. A value supports up to
 4,096 significant digits and a normalized decimal exponent from −32,768 to
@@ -321,6 +336,22 @@ invalid patterns generally yield undefined, or false for `regex.is_valid`.
 `regex.globs_match(a, b)` checks overlap between two restricted patterns.
 Use a dot for any scalar, bracketed sets and ranges, backslash escapes,
 and postfix `*` or `+`. A question mark is literal.
+
+`crypto.x509.parse_certificates(text)` returns certificates in input order.
+`crypto.x509.parse_certificate_request(text)` reads one PKCS #10 request.
+Supply PEM text, base64 PEM or base64 DER. Each object exposes the subject,
+public key, raw fields, extensions and alternative names. Certificates also
+include issuer, validity dates, key usages and `URIStrings`.
+
+**Parsing does not establish trust.** These functions decode untrusted
+metadata. They do not verify signatures, validate EC points, build trust
+chains or decide whether a certificate is valid. The supported key formats
+are RSA, uncompressed NIST EC and Ed25519. Name constraints, policy
+mappings and constraints, RSA-PSS parameters and unsupported key types
+raise `UnsupportedX509`. Some malformed inputs produce less specific
+diagnostics than OPA. Input is limited to 1 MiB, 64 certificates and
+65,535 bytes per DER field. Callers matching every `rego.Error` variant
+must handle both `UnsupportedTemplate` and `UnsupportedX509`.
 
 `io.jwt.decode` reads unverified data. The `verify_*` functions check signatures
 only. For claim checks use `io.jwt.decode_verify` and require a true first
@@ -407,8 +438,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,477 of 2,538 cases in OPA 1.23.0, including 2,216 decision cases and
-261 expected errors. The evaluator rejects the other 61 cases. The runner skips none.
+2,500 of 2,538 cases in OPA 1.23.0, including 2,235 decision cases and
+265 expected errors. The evaluator rejects the other 38 cases. The runner skips none.
 
 ## Website
 

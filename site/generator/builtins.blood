@@ -35,6 +35,10 @@ priv fn builtins(mut v: web.View<()>) {
                 if group.id == "jwt" || group.id == "ecdsa" || group.id == "rsa" || group.id == "crypto" || group.id == "aws" {
                     v.p { v => v.text("Experimental. Blood’s cryptography is unaudited. Use test data only. Keep real keys and tokens out of the playground and do not use these functions for production authentication.") }
                 }
+                if group.id == "modules" {
+                    v.p { v => v.text("Pass the filename and source as strings. The filename appears in comment locations and diagnostics. Each string can contain up to 64 KiB. The token and comment budget and document depth limit also apply.") }
+                    v.p { v => v.text("Parsing leaves imports unresolved and rules unevaluated. A syntax error yields undefined by default. Strict mode reports the error at the calling rule. Coverage of future keywords, chained rule bodies and parser diagnostics is partial.") }
+                }
                 if group.id == "random" {
                     v.p { v => v.text("The CLI supplies a fresh seed per query. Embedded hosts supply Options.random_seed or use a with replacement. The playground uses a fixed seed, so rerunning an example gives the same values.") }
                 }
@@ -227,6 +231,15 @@ result := strings.render_template(pattern, {"jobs": ["build", "deploy"]})"#
             example: r#"jobs := yaml.unmarshal("jobs:\n  - build\n  - test\n")
 result := jobs.jobs"#
             result: r#"["build", "test"]"#
+        },
+        Topic {
+            id: "modules", title: "Module inspection"
+            entries: [
+                ("rego.parse_module(filename, source)", "Return a Rego syntax tree with a package path and any imports, rules and comments. The first path element is data. Each rule has a head and a body.")
+            ]
+            example: r#"tree := rego.parse_module("gate.rego", "package shipping\nallow if input.ready")
+result := [tree["package"].path[1].value, tree.rules[0].head.name]"#
+            result: r#"["shipping", "allow"]"#
         },
         Topic {
             id: "metadata", title: "Rule metadata"

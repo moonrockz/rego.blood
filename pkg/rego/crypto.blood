@@ -1,13 +1,5 @@
 namespace rego
 
-// Bound the work even for calls with a single long operand. Charge one
-// step per 64-byte block before allocating or hashing the input.
-priv fn crypto_cost(size: u64, mut remaining: u64) fails { Error } {
-    let blocks = 1 + size / 64
-    if blocks > remaining { fail .Limit }
-    remaining -= blocks
-}
-
 // Legacy OPA compatibility only. Blood has a one-shot MD5 primitive but
 // no MD5 HMAC wrapper, so use the 64-byte RFC 2104 construction here.
 priv fn legacy_hmac_md5(message: Vec<u8>, key: Vec<u8>) -> str {
@@ -34,7 +26,7 @@ priv fn crypto_digest(op: str, args: Vec<std.json.Value>, mut remaining: u64) ->
     for i in 0..args.len() { require_type(op, args, i, "string")? }
     let text = args[0].as_str() ?? fail .Format
     let secret = if args.len() > 1 { args[1].as_str() ?? fail .Format } else { "" }
-    crypto_cost(text.len() + secret.len(), mut remaining)?
+    charge_bytes(text.len() + secret.len(), mut remaining)?
     let data = std.bytes.of_str(text)
     let key = std.bytes.of_str(secret)
     if op == "crypto.hmac.equal" {

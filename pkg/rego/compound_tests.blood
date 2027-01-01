@@ -1,0 +1,86 @@
+namespace rego
+
+test "computed sets retain identity through functions, collections and walk" {
+    let p = compile(r#"package check
+        ids := {i | some i in input}
+        wrap(x) := {"selected": [x]}
+        sets contains wrap(ids)
+        sets contains wrap(sort(ids))
+        roles := wrap(ids).selected[0]
+        report := [is_set(roles), count(sets), roles[7], is_array(sort(roles))]
+        at := [path | walk(roles, [path, v]); is_number(v)]
+        keys_are_values if every k, v in roles { k == v }
+        missing := roles[0]
+    "#)?
+    let input = std.json.Value.parse("[7,3,7]")?
+    assert (query(p, "data.check.report", input)? ?? .Null).encode() == "[true,2,7,true]"
+    assert (query(p, "data.check.at", input)? ?? .Null).encode() == "[[3],[7]]"
+    assert query(p, "data.check.keys_are_values", input)? is .Some(.Bool { value: true })
+    assert query(p, "data.check.missing", input)?.is_none()
+}
+
+test "computed object keys survive path lookup, enumeration, filtering and comparison" {
+    let p = compile(r#"package check
+        indexed := {n: {"value": n} | some n in input}
+        result := [object.get(indexed, [2, "value"], -1), object.get(indexed, ["2", "value"], -1),
+                   sort(object.keys(indexed)), indexed != {"2":{"value":2},"10":{"value":10}}]
+        numeric if every k, v in indexed { k == v.value }
+        filtered := object.filter(indexed, {2})[2].value
+        alias := object.remove(indexed, [10])
+        keep := alias[2].value
+        wrong := alias["2"]
+    "#)?
+    let input = std.json.Value.parse("[10,2]")?
+    assert (query(p, "data.check.result", input)? ?? .Null).encode() == "[2,-1,[2,10],true]"
+    assert query(p, "data.check.numeric", input)? is .Some(.Bool { value: true })
+    for rule in ["filtered", "keep"] { assert (query(p, "data.check.$rule", input)? ?? .Null).encode() == "2" }
+    assert query(p, "data.check.wrong", input)?.is_none()
+}
+
+test "with restores an overridden collection and keeps sibling documents" {
+    let p = compile_modules([r#"package app
+        names contains "qa"
+        inner := x if { x := data.catalog with data.catalog.tools.version as 2 }
+        nested := x if { x := inner with data.catalog.tools.id as 1 }
+        result := [a, b, c, d, e] if {
+            a := type_name(names)
+            b := type_name(names) with data.app.names as ["dev"]
+            c := names[0] with data.app.names as ["dev"]
+            d := data.roles["ops"] with data.roles as {"ops"}
+            e := names["qa"]
+        }
+    "#, "package catalog.tools\nlabel := \"tool\"", "package catalog\nready := true"])?
+    assert (query(p, "data.app.result", .Null)? ?? .Null).encode() == r#"["set","array","dev","ops","qa"]"#
+    let doc = query(p, "data.app.nested", .Null)? ?? .Null
+    assert compare(doc, std.json.Value.parse(r#"{"tools":{"version":2,"id":1,"label":"tool"},"ready":true}"#)?) == .Equal
+    assert (query(p, "data.catalog.tools", .Null)? ?? .Null).get_view("id").is_none()
+}
+
+test "mock implementations use original builtins and functions can return different types" {
+    let p = compile(r#"package example
+        fake(x) := 99
+        original_count(xs) := count(xs)
+        sizes := n if { n := object.union_n([{}, {}]) with count as fake with object.union_n as original_count }
+        choose(x) := {1, 2} if x else := [1, 2]
+        types := [is_set(choose(true)), is_array(choose(false))]
+        default selected := {x | some x in [1,2]}
+        selected := 4 if input
+        runtime := opa.runtime()
+    "#)?
+    assert (query(p, "data.example.sizes", .Null)? ?? .Null).encode() == "2"
+    assert (query(p, "data.example.types", .Null)? ?? .Null).encode() == "[true,true]"
+    assert (query(p, "data.example.selected", boolean(false))? ?? .Null).encode() == "[1,2]"
+    assert (query(p, "data.example.selected", boolean(true))? ?? .Null).encode() == "4"
+    assert (query(p, "data.example.runtime", .Null)? ?? .Null).encode() == "{}"
+}
+
+test "HTTP diagnostics validate request keys without granting network access" {
+    let p = compile("package check\nanswer := http.send(input)")?
+    let data = std.json.Value.parse("{}")?
+    let opts = Options { strict_builtin_errors: true }
+    assert (try evaluate_with_options(p, "data.check.answer", .Some(data.clone()), data, opts)) is .Err(.Evaluation {
+        code: "eval_type_error", line: 2, message: "http.send: operand 1 missing required request parameters(s): {\"method\", \"url\"}", ..
+    })
+    let request = std.json.Value.parse(r#"{"method":"GET","url":"https://example.org"}"#)?
+    assert (try evaluate_with_options(p, "data.check.answer", .Some(request), data, opts)) is .Err(.UnmockedBuiltin("http.send"))
+}

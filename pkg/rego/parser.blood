@@ -478,7 +478,24 @@ priv fn rule(mut p: Parser, mut rules: Vec<Rule>) fails { Error } {
         else if keyed { head = .Array([path[0].clone(), head]) }
         let steps: Vec<Step> = []
         if !fallback && keyword(mut p, "if") {
-            if take(mut p, "{") { steps = body(mut p, "}", 0)? }
+            if take(mut p, "{") {
+                // A top-level colon distinguishes a braced object condition
+                // (including an object comprehension) from a statement body.
+                let nesting = 0u64
+                let object = false
+                for i in p.pos..p.tokens.len() {
+                    let text = p.tokens[i].text
+                    if text == "}" && nesting == 0 { break }
+                    if text == ":" && nesting == 0 { object = true; break }
+                    if text == "{" || text == "[" || text == "(" { nesting += 1 }
+                    if text == "}" || text == "]" || text == ")" {
+                        if nesting == 0 { break }
+                        nesting -= 1
+                    }
+                }
+                if object { steps = [.At(p.tokens[p.pos].line), .Check(false, braced(mut p, 0)?)] }
+                else { steps = body(mut p, "}", 0)? }
+            }
             else { steps.push(.At(p.tokens[p.pos].line)); steps.push(statement(mut p, 0)?) }
         } else if (!explicit && !alternative) || (fallback && partial) {
             fail invalid(line, "Expected a rule value or an 'if' body")

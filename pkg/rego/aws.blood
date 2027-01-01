@@ -32,7 +32,7 @@ priv fn aws_request_key(key: str) -> bool {
 }
 
 priv fn aws_hash(text: str, mut remaining: u64) -> str fails { Error } {
-    crypto_cost(text.len(), mut remaining)?
+    charge_bytes(text.len(), mut remaining)?
     std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text).view_of()))
 }
 
@@ -41,7 +41,7 @@ priv fn aws_signature(config: std.json.Value, date: str, message: str, mut remai
     let secret = string_field(config, "aws_secret_access_key")
     let aws_region = string_field(config, "aws_region")
     let service = string_field(config, "aws_service")
-    crypto_cost(secret.len() + aws_region.len() + service.len() + message.len() + 640, mut remaining)?
+    charge_bytes(secret.len() + aws_region.len() + service.len() + message.len() + 640, mut remaining)?
     let key = std.crypto.hmac_sha256(std.bytes.of_str("AWS4$secret").view_of(), std.bytes.of_str(date).view_of())
     for part in [aws_region.clone(), service.clone(), "aws4_request", message.clone()] {
         key = std.crypto.hmac_sha256(key, std.bytes.of_str(part).view_of())
@@ -94,7 +94,7 @@ priv fn aws_sign(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> std.
     let headers = request.get("headers") ?? object_pairs([])?
     if !headers.is_object() { fail type_error(op, "operand 0 must be object but got ${type_name(headers)}") }
     let url = string_field(request, "url")
-    crypto_cost(url.len(), mut remaining)?
+    charge_bytes(url.len(), mut remaining)?
     let reason = "invalid URI"
     let uri = parse_uri(url, mut reason) ?? fail bad_call(op, "parse ${string(url).encode()}: $reason")
     let disable = config.get("disable_payload_signing") ?? boolean(false)

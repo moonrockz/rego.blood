@@ -5,6 +5,7 @@ namespace rego
 // reach this boundary. Internal operations can also legitimately be undefined.
 priv fn apply_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation) -> Option<std.json.Value> fails { Error } {
     let strict = state.options.strict_builtin_errors
+    if op == "http.send" && strict { check_http_request(args)? }
     if op == "time.now_ns" && state.options.now_ns is .Some(now) {
         return .Some(std.json.Value.from_i64(now))
     }
@@ -242,4 +243,29 @@ priv fn timestamp_overflow(s: str) -> bool {
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
     let reference = if leap { "2000" } else { "2001" }
     (try std.time.parse_rfc3339("$reference${s[4..]}".replace(",", "."))).ok().is_some()
+}
+
+// Match OPA's field checks before reporting that the host has no HTTP
+// capability. A with replacement bypasses this check like any other mock.
+priv fn check_http_request(args: Vec<std.json.Value>) fails { Error } {
+    let op = "http.send"
+    require_type(op, args, 0, "object")?
+    let unknown: Vec<std.json.Value> = []
+    for field in sorted_keys(args[0]) {
+        match field {
+            "method" | "url" | "body" | "enable_redirect" | "force_json_decode" | "force_yaml_decode" |
+            "headers" | "raw_body" | "tls_use_system_certs" | "tls_ca_cert" | "tls_ca_cert_file" |
+            "tls_ca_cert_env_variable" | "tls_client_cert" | "tls_client_cert_file" | "tls_client_cert_env_variable" |
+            "tls_client_key" | "tls_client_key_file" | "tls_client_key_env_variable" | "tls_insecure_skip_verify" |
+            "tls_server_name" | "timeout" | "cache" | "force_cache" | "force_cache_duration_seconds" |
+            "raise_error" | "caching_mode" | "max_retry_attempts" | "cache_ignored_headers" => (),
+            _ => unknown.push(string(field)),
+        }
+    }
+    if !unknown.is_empty() { fail type_error(op, "operand 1 invalid request parameters(s): ${display_set(array(unknown))?}") }
+    let missing: Vec<std.json.Value> = []
+    for field in ["method", "url"] {
+        if args[0].get_view(field).is_none() { missing.push(string(field)) }
+    }
+    if !missing.is_empty() { fail type_error(op, "operand 1 missing required request parameters(s): ${display_set(array(missing))?}") }
 }

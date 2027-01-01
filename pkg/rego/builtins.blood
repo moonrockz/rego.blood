@@ -23,8 +23,8 @@ priv fn builtin_arity(name: str) -> Option<u64> {
         "to_number" => .Some(1),
         "graph.reachable" | "graph.reachable_paths" => .Some(2),
         "json.is_valid" | "json.unmarshal" | "json.marshal" => .Some(1),
-        "json.filter" | "json.remove" | "json.marshal_with_options" => .Some(2),
-        "time.now_ns" => .Some(0),
+        "json.filter" | "json.remove" | "json.patch" | "json.marshal_with_options" => .Some(2),
+        "time.now_ns" | "opa.runtime" => .Some(0),
         "time.date" | "time.clock" | "time.weekday" | "time.parse_duration_ns" | "time.parse_rfc3339_ns" => .Some(1),
         "time.diff" | "time.parse_ns" => .Some(2),
         "time.add_date" => .Some(4),
@@ -51,6 +51,8 @@ priv fn builtin_arity(name: str) -> Option<u64> {
 }
 
 priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Option<std.json.Value> fails { Error } {
+    // The embedded evaluator has no host runtime document.
+    if op == "opa.runtime" { return .Some(.Object { keys: Vec.new<str>().items, values: Vec.new<std.json.Value>().items }) }
     // The evaluator has no clock or network capability.
     if op == "time.now_ns" || op == "http.send" { fail .UnmockedBuiltin(op.clone()) }
     if op.starts_with("time.") { return time_op(op, args)? }
@@ -67,9 +69,6 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
         let rows: Vec<std.json.Value> = []
         walk(a, mut path, mut rows, mut remaining)?
         return .Some(array(rows))
-    }
-    if op == "#set-member" {
-        return .Some(boolean(compare(a, args[1]) == .Equal && has_member(members(args[2]), a, mut remaining)?))
     }
     if op == "#member" {
         let .Some(v) = lookup(args[2], a) else { return .Some(boolean(false)) }
@@ -115,15 +114,6 @@ priv fn builtin(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Optio
         "strings.count" | "strings.split_n" | "lower" | "upper" | "trim_space" | "trim" | "trim_left" | "trim_right" |
         "trim_prefix" | "trim_suffix" | "strings.reverse" | "indexof" | "split" |
         "substring" | "replace" => return text_op(op, args),
-        "set-keys" => return .Some(a.clone()),
-        "set-type" => return .Some(string("set")),
-        "set-test" => return .Some(boolean(true)),
-        "set-array" => return .Some(boolean(false)),
-        "sets==" | "sets!=" | "sets<" | "sets<=" | "sets>" | "sets>=" => {
-            let left = array_op("sort", [a.clone()]) ?? fail .Format
-            let right = array_op("sort", [args[1].clone()]) ?? fail .Format
-            return builtin(op[4..].clone(), [left, right], mut remaining)?
-        },
         "set-index" => {
             for item in members(a) {
                 if compare(item, args[1]) == .Equal { return .Some(item.clone()) }

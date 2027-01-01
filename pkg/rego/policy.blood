@@ -59,7 +59,6 @@ priv struct Rule {
     fallback: bool
     partial: bool
     set_result: bool = false
-    set_member: bool = false
     keyed: bool = false
     tree: bool = false
     branch: bool = false

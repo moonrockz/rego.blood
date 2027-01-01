@@ -1,0 +1,155 @@
+namespace rego
+
+// A pointer is decoded once. Array-form paths retain Rego keys, including
+// array and set members, without converting them to strings.
+priv fn patch_path(operation: Ground, name: str, mut remaining: u64) -> Vec<Ground> fails { Error } {
+    let path = ground_lookup(operation, string(name), false, mut remaining)? ??
+        fail bad_call("json.patch", "missing required attribute '$name'")
+    if path.value.is_array() && !path.as_set {
+        if path.children.len() > 64 { fail .Limit }
+        return path.children
+    }
+    let s = path.value.as_str() ?? fail type_error("json.patch", "operand 2 must be one of {set, array} containing string paths or array of path segments but got ${type_name(path.value)}")
+    let parts: Vec<Ground> = []
+    if s.is_empty() { return parts }
+    let start = 0u64
+    while start < s.len() && s.byte(start) == '/' { start += 1 }
+    for piece in s[start..].clone().split("/") {
+        spend(mut remaining)?
+        if parts.len() == 64 { fail .Limit }
+        parts.push(Ground { value: string(piece.replace("~1", "/").replace("~0", "~")) })
+    }
+    parts
+}
+
+priv fn patch_index(node: Ground, key: Ground, mut remaining: u64) -> u64 fails { Error } {
+    let n = node.children.len()
+    if node.value.is_array() && !node.as_set {
+        let text = key.value.as_str() ?? key.value.encode()
+        if text == "-" { return n }
+        if text.len() > 1 && text.starts_with("0") { fail bad_call("json.patch", "leading zeros are not allowed in JSON paths") }
+        if text.is_empty() { fail bad_call("json.patch", "invalid array index") }
+        let index = 0u64
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if !std.text.is_ascii_digit(b) || index > n { fail bad_call("json.patch", "invalid array index") }
+            index = index * 10 + (b - '0').to_u64()
+        }
+        return index
+    }
+    if !node.as_set && !node.value.is_object() { fail bad_call("json.patch", "cannot index a scalar") }
+    for i in 0..n {
+        spend(mut remaining)?
+        if node.as_set {
+            if ground_order(node.children[i], key) == .Equal { return i }
+        } else if !key.as_set && compare(field_key(node, i), key.value) == .Equal { return i }
+    }
+    n
+}
+
+priv fn patch_read(doc: Ground, path: Vec<Ground>, mut remaining: u64) -> Ground fails { Error } {
+    let current = doc.clone()
+    for key in path {
+        let i = patch_index(current, key, mut remaining)?
+        current = current.children.get_cloned(i) ?? fail bad_call("json.patch", "path does not exist")
+    }
+    current
+}
+
+// Rebuild only after the child edit has succeeded. Array add inserts,
+// object add upserts, and a set member is its own key.
+priv fn patch_edit(node: Ground, path: Vec<Ground>, pos: u64, op: str, item: Ground, mut state: Evaluation) -> Ground fails { Error } {
+    if pos == path.len() {
+        if op == "remove" { fail bad_call("json.patch", "cannot remove the document root") }
+        return item.clone()
+    }
+    let key = path[pos]
+    let i = patch_index(node, key, mut state.remaining)?
+    let n = node.children.len()
+    let last = pos + 1 == path.len()
+    let insert = last && op == "add"
+    if i > n || (i == n && !insert) {
+        if node.value.is_object() && last { fail bad_call("json.patch", "cannot delete child key ${key.value.encode()} that does not exist") }
+        if node.value.is_array() && !node.as_set && last {
+            let kind = if insert { "insert" } else { "delete" }
+            fail bad_call("json.patch", "index for array $kind out of bounds")
+        }
+        fail bad_call("json.patch", "path does not exist")
+    }
+    let remove = last && op == "remove"
+    let child = if last { item.clone() } else { patch_edit(node.children[i], path, pos + 1, op, item, mut state)? }
+    if node.value.is_object() {
+        let rows: Vec<std.json.Value> = []
+        let types: Map<u64, Ground> = Map.new()
+        for j in 0..n + 1 {
+            if (j == n && i != n) || (j == i && remove) { continue }
+            let label = if j == i { key.value.clone() } else { field_key(node, j) }
+            let value = if j == i { child.clone() } else { node.children[j].clone() }
+            let pair = sequence_term([Ground { value: label }, value], false)
+            types.insert(rows.len(), pair.clone())
+            rows.push(pair.value)
+        }
+        let updated: Option<Ground> = .None
+        let value = pair_result(rows, types, mut state, mut updated)?
+        return updated ?? Ground { value }
+    }
+    if node.as_set && last && !remove && ground_order(key, child) != .Equal {
+        fail bad_call("json.patch", "set element must be equal to its key")
+    }
+    let items = node.children.clone()
+    if remove { let _ = items.remove(i) ?? fail .Format }
+    else if insert { items.insert(i, child) ?? fail .Format }
+    else { items[i] = child }
+    sequence_term(items, node.as_set)
+}
+
+// A copy can double the document on each step. Charge the entire new tree
+// and its strings before another edit can grow it again.
+priv fn patch_cost(value: Ground, depth: u64, mut remaining: u64) fails { Error } {
+    if depth > 64 { fail .Limit }
+    spend(mut remaining)?
+    if value.value.as_str() is .Some(text) { charge_bytes(text.len(), mut remaining)? }
+    for field in value.fields { charge_bytes(field.len(), mut remaining)? }
+    for child in value.children { patch_cost(child, depth + 1, mut remaining)? }
+}
+
+priv fn json_patch(values: Vec<std.json.Value>, types: Map<u64, Ground>, mut state: Evaluation) -> Ground fails { Error } {
+    let name = "json.patch"
+    if types.lookup(1) is .Some(t) && t.as_set { fail type_error(name, "operand 2 must be array but got set") }
+    require_type(name, values, 1, "array")?
+    let doc = types.get(0) ?? json_ground(values[0], mut state.remaining, 0)?
+    let operations = types.get(1) ?? json_ground(values[1], mut state.remaining, 0)?
+    for operation in operations.children {
+        spend(mut state.remaining)?
+        if !operation.value.is_object() { fail bad_call(name, "must be an array of JSON-Patch objects, but at least one element is not an object") }
+        let path = patch_path(operation, "path", mut state.remaining)?
+        let method = operation.value.get("op") ?? fail bad_call(name, "missing required attribute 'op'")
+        let op = method.as_str() ?? fail bad_call(name, "attribute 'op' must be a string but found: ${type_name(method)}")
+        let item = Ground { value: .Null }
+        let action = op.clone()
+        match op {
+            "copy" | "move" => {
+                let source = patch_path(operation, "from", mut state.remaining)?
+                item = patch_read(doc, source, mut state.remaining)?
+                if op == "move" && !source.is_empty() { doc = patch_edit(doc, source, 0, "remove", Ground { value: .Null }, mut state)? }
+                if op == "move" && source.is_empty() && !path.is_empty() { fail bad_call(name, "cannot move root into itself") }
+                action = "add"
+            },
+            "add" | "replace" | "test" => {
+                item = ground_lookup(operation, string("value"), false, mut state.remaining)? ?? fail bad_call(name, "missing required attribute 'value'")
+                if op == "test" {
+                    let found = patch_read(doc, path, mut state.remaining)?
+                    if ground_order(found, item) != .Equal {
+                        fail bad_call(name, "value from EditTree != patch value.\n\nExpected: ${display_term(item.value, true, 0)?}\n\nFound: ${display_term(found.value, true, 0)?}")
+                    }
+                    continue
+                }
+            },
+            "remove" => (),
+            _ => fail bad_call(name, "unrecognized op: '$op'"),
+        }
+        doc = patch_edit(doc, path, 0, action, item, mut state)?
+        patch_cost(doc, 0, mut state.remaining)?
+    }
+    doc
+}

@@ -66,14 +66,14 @@ priv fn jwt_verify_ed(op: str, key: str, kid: str, data: Vec<u8>, tag: Vec<u8>, 
         if string_field(candidate, "kty") != "OKP" || string_field(candidate, "crv") != "Ed25519" { continue }
         let public = jwt_ed_key(op, candidate)?
         jwt_ed_cost(mut remaining)?
-        crypto_cost(data.len(), mut remaining)?
+        charge_bytes(data.len(), mut remaining)?
         if std.crypto.ed25519_verify_bytes(public, data.view_of(), tag.view_of()) == .Valid { return true }
     }
     false
 }
 
 priv fn jwt_verify(op: str, parts: Vec<str>, key: str, alg: str, header: std.json.Value, mut remaining: u64) -> bool fails { Error } {
-    crypto_cost(key.len(), mut remaining)?
+    charge_bytes(key.len(), mut remaining)?
     let data = std.bytes.of_str("${parts[0]}.${parts[1]}")
     let tag = jwt_part(op, parts[2], "signature")?
     if rsa_algorithm(alg) { return rsa_verify(op, key, alg, header, data, tag, mut remaining)? }
@@ -120,11 +120,11 @@ priv fn jwt_encode(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> st
     for i in 0..3 { require_type(op, args, i, if raw { "string" } else { "object" })? }
     let header = if raw { args[0].as_str() ?? fail .Format } else { jwt_serialize(args[0], mut remaining)? }
     let payload = if raw { args[1].as_str() ?? fail .Format } else { jwt_serialize(args[1], mut remaining)? }
-    crypto_cost(header.len() + payload.len(), mut remaining)?
+    charge_bytes(header.len() + payload.len(), mut remaining)?
     let key = args[2].clone()
     if raw {
         let source = args[2].as_str() ?? fail .Format
-        crypto_cost(source.len(), mut remaining)?
+        charge_bytes(source.len(), mut remaining)?
         key = jwt_json(op, source)?
     }
     if (try key.get("keys")).ok() is .Some(keys) {
@@ -148,7 +148,7 @@ priv fn jwt_encode(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> st
     let right = std.enc.base64_str(std.bytes.of_str(payload).view_of(), .UrlNoPad)
     let body = "$left.$right"
     if alg == "EdDSA" { jwt_ed_cost(mut remaining)? }
-    crypto_cost(string_field(key, "k").len(), mut remaining)?
+    charge_bytes(string_field(key, "k").len(), mut remaining)?
     let signature = jwt_sign(op, alg, key, body)?
     string("$body.$signature")
 }

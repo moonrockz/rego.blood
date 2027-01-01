@@ -207,19 +207,19 @@ unsupported calls still return undefined or a library-specific error.
 | Rules | Complete values, dotted and nested reference heads, defaults, multiple clauses, `if`, ordered `else`, `contains` partial sets, keyed object rules, functions with named, wildcard, literal or structural parameters |
 | Bodies | Ordered `:=` bindings, `=` with name, array and object patterns, function output operands, `some i` declarations, `some` and `every` over values or key/value pairs, `not`, comparisons and `in` |
 | Logic | Import `future.keywords.and` or `future.keywords.or` for logical conditions. Blocks have local bindings. `and` binds more tightly than `or` |
-| Comprehensions | Arrays, sets and objects with string keys, including nested queries over outer variables |
-| Values | JSON null, booleans, strings, integers and decimals with optional exponents, arrays, objects with quoted or computed string keys, set literals and `set()` |
+| Comprehensions | Arrays, sets and objects with computed keys, including nested queries over outer variables |
+| Values | JSON null, booleans, strings, integers and decimals with optional exponents, arrays, objects with quoted or computed keys, set literals and `set()` |
 | References | `input`, external `data.name`, sibling rules by name or dotted path, field and bracket access, composite key patterns such as `items[[id, 2]]`, `input.items[i]` and `input.items[_]` iteration in positive body expressions |
-| Overrides | `with input as value`, dotted input and base-data fields, matching leaf documents, and scoped function replacements with a value or a function of matching arity |
+| Overrides | `with input as value`, dotted input and base-data fields, leaf documents and set replacements, and scoped function replacements with a value or a function of matching arity |
 | Arithmetic | `to_number`, `round`, `ceil`, `floor`, checked `+`, `-`, `*`, exact `/`, `%`, `abs`, `sum`, `product`, `numbers.range`, `numbers.range_step` |
 | Quantities | `units.parse` and `units.parse_bytes` for decimal and binary prefixes, including fractional amounts |
 | Bitwise operations | `bits.and`, `bits.or`, `bits.xor`, `bits.negate`, `bits.lsh`, `bits.rsh` |
 | Sets | Difference (`-`), intersection (`&`), union (`&#124;`), `intersection` and `union` on literal sets of sets |
-| Traversal | `walk(document, [path, value])` over JSON documents, key-value membership with `key, value in collection` |
+| Traversal | `walk(document, [path, value])` over JSON documents and Rego sets, key-value membership with `key, value in collection` |
 | Collections | `count`, `sort`, `min`, `max`, `object.get` with a key or path, `array.concat`, `array.slice`, `array.reverse`, `array.flatten` |
 | Objects | `object.keys`, `object.union`, `object.union_n`, `object.filter`, `object.remove`, `object.subset` |
 | Networks | `net.cidr_is_valid`, `net.cidr_contains`, `net.cidr_intersects`, `net.cidr_contains_matches`, `net.cidr_merge` and `net.cidr_expand` for IPv4 and IPv6 |
-| JSON | `json.filter`, `json.remove`, `json.is_valid`, `json.marshal`, `json.marshal_with_options`, `json.unmarshal` |
+| JSON | `json.filter`, `json.remove`, `json.patch`, `json.is_valid`, `json.marshal`, `json.marshal_with_options`, `json.unmarshal` |
 | GraphQL | `graphql.parse_query`, `graphql.parse_schema`, `graphql.parse`, `graphql.is_valid`, `graphql.schema_is_valid` and `graphql.parse_and_verify` |
 | Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
 | AWS | `providers.aws.sign_req(request, config, time_ns)` for offline Signature Version 4 request signing |
@@ -259,8 +259,10 @@ membership. Aliasing a whole parent can lose the types of its nested fields.
 Free indexes in a rule head enumerate results. For example, `answer := input[_]`
 returns undefined for an empty array and raises a conflict for different answers.
 Direct indexing and key enumeration of keyed rules preserve numeric and boolean
-keys. JSON export converts these keys to strings and rejects collisions. General
-non-string keys through aliases, nested objects and comprehensions remain limited.
+keys. JSON export converts these keys to strings and rejects collisions. You can
+store computed keys in locals and comprehensions, pass them to `object.get`,
+`object.filter` and `object.remove`, and enumerate them with `object.keys`.
+Aliases of objects whose keys collide in JSON remain limited.
 A query can select a field below a declared document. Missing fields give
 undefined and an unknown top-level rule still raises `UnknownRule`.
 
@@ -268,9 +270,19 @@ A single fresh name on either side of `=` binds to the other expression.
 Two bound operands are compared. Reusing an index name joins on the same key.
 Each `[_]` scans independently. Use sets for membership, indexing by value,
 equality, iteration and aggregates. Sets are distinct from arrays during
-evaluation and become arrays on JSON export. Functions accept JSON values.
+evaluation and become arrays on JSON export. Functions accept JSON values
+and sets. A set member appears as its own key in `walk` paths. Functions
+used as mocks call the original built-ins within their bodies.
 Missing references and most built-in type
 mismatches yield undefined. Metadata comments are ignored.
+
+`json.patch(document, operations)` applies `add`, `remove`, `replace`,
+`move`, `copy` and `test` in order, leaving the original document intact.
+Supply JSON Pointer strings or arrays of path segments. Use `-` to append
+to an array. When adding a set member, the key must equal the new value.
+An invalid operation makes the call undefined by default. Strict mode
+reports an error. See the [known differences](conformance/#known-json-patch-differences)
+for root removal and testing after an array deletion.
 
 Numeric comparisons and arithmetic use exact decimal digits and Blood big
 integers. For example, `0.1 + 0.2 == 0.3` succeeds. A value supports up to
@@ -328,8 +340,10 @@ Calendar operations use UTC. The library reads `time.now_ns()` from
 `Options.now_ns` unless a scoped `with` replaces the call. JWT validation
 uses the explicit `time` constraint or the same host timestamp for `exp`
 and `nbf`. These claims are in seconds, both time sources in nanoseconds.
-Missing required time and unmocked calls to `http.send` raise
-`UnmockedBuiltin`. The example CLI provides the current timestamp.
+The embedded runtime exposes no host metadata, so `opa.runtime()` returns
+`{}`. It can be replaced with `with`. Missing required time and unmocked
+HTTP requests raise `UnmockedBuiltin`. Strict mode checks for missing or
+unknown request keys before reporting unavailable HTTP access. The example CLI provides the current timestamp.
 Unsupported zones and layouts raise `UnsupportedTimeZone` and `UnsupportedTimeLayout`. Network
 expansion is limited to 65,536 addresses and the remaining evaluation budget.
 
@@ -362,8 +376,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,416 of 2,538 cases in OPA 1.23.0, including 2,161 decision cases and
-255 expected errors. The evaluator rejects the other 122 cases. The runner skips none.
+2,454 of 2,538 cases in OPA 1.23.0, including 2,196 decision cases and
+258 expected errors. The evaluator rejects the other 84 cases. The runner skips none.
 
 ## Website
 

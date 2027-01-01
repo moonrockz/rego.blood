@@ -1,0 +1,36 @@
+namespace rego
+
+test "JSON Patch preserves the original and applies changes in order" {
+    let p = compile(r#"package edit
+        doc := {"names": ["a", "b", "c"], "a/b~c": true}
+        changed := json.patch(doc, [
+            {"op": "test", "path": "/a~1b~0c", "value": true},
+            {"op": "remove", "path": "/names/0"},
+            {"op": "test", "path": "/names/0", "value": "b"},
+            {"op": "move", "from": ["names", 0], "path": "/names/-"},
+            {"op": "copy", "from": "/names/1", "path": "/names/0"},
+            {"op": "add", "path": "/names/0", "value": null},
+            {"op": "replace", "path": "/names/1", "value": false}
+        ])
+        result := [doc.names, changed.names]
+        failed := json.patch(doc, [{"op":"remove", "path":"/names"}, {"op":"test","path":"/names","value":[]}])
+    "#)?
+    assert (query(p, "data.edit.result", .Null)? ?? .Null).encode() == r#"[["a","b","c"],[null,false,"c","b"]]"#
+    assert query(p, "data.edit.failed", .Null)?.is_none()
+}
+
+test "JSON Patch distinguishes sets from arrays and budgets repeated copies" {
+    let p = compile(r#"package edit
+        groups := {"qa": {"a", "b"}, "ops": {"c"}}
+        updated := json.patch(groups, [{"op":"move","from":"/qa/a","path":"/ops/a"}])
+        result := [is_set(updated.qa), updated.ops["a"], count(updated.qa)]
+        mismatch := json.patch(groups, [{"op":"add", "path":"qa/b", "value":"x"}])
+        nested := json.patch({[1]}, [{"op":"add", "path":[[1],1], "value":2}])
+        copied := json.patch({"rows":[1]}, [{"op":"copy","from":"","path":"/copy"} | some i in numbers.range(1,10)])
+    "#)?
+    assert (query(p, "data.edit.result", .Null)? ?? .Null).encode() == r#"[true,"a",1]"#
+    assert query(p, "data.edit.mismatch", .Null)?.is_none()
+    assert (query(p, "data.edit.nested", .Null)? ?? .Null).encode() == "[[1,2]]"
+    let data = std.json.Value.parse("{}")?
+    assert (try evaluate(p, "data.edit.copied", .Null, data, 500)) is .Err(.Limit)
+}

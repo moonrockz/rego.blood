@@ -220,6 +220,7 @@ comparisonexpr/test-comparisonexpr-0618.yaml#1
 comparisonexpr/test-comparisonexpr-0619.yaml#1
 comparisonexpr/test-comparisonexpr-0620.yaml#1
 comparisonexpr/test-comparisonexpr-0620.yaml#2
+comparisonexpr/test-comparisonexpr-0620.yaml#3
 comparisonexpr/test-comparisonexpr-0620.yaml#4
 comparisonexpr/test-comparisonexpr-decimals.yaml#1
 comparisonexpr/test-comparisonexpr-decimals.yaml#2
@@ -250,6 +251,7 @@ completedoc/test-completedoc-0503.yaml#1
 completedoc/test-completedoc-0504.yaml#1
 completedoc/test-completedoc-0505.yaml#1
 completedoc/test-completedoc-0506.yaml#1
+completedoc/test-completedoc-0507.yaml#1
 completedoc/test-completedoc-0508.yaml#1
 completedoc/test-completedoc-0509.yaml#1
 completedoc/test-completedoc-0510.yaml#1
@@ -279,6 +281,7 @@ comprehensions/test-comprehensions-0785.yaml#1
 comprehensions/test-comprehensions-0786.yaml#1
 comprehensions/test-comprehensions-0787.yaml#1
 comprehensions/test-comprehensions-0788.yaml#1
+comprehensions/test-comprehensions-0789.yaml#1
 comprehensions/test-comprehensions-0790.yaml#1
 comprehensions/test-comprehensions-0791.yaml#1
 comprehensions/test-comprehensions-0792.yaml#1
@@ -288,7 +291,11 @@ comprehensions/test-comprehensions-0795.yaml#1
 comprehensions/test-comprehensions-0796.yaml#1
 comprehensions/test-comprehensions-0797.yaml#1
 comprehensions/test-comprehensions-0798.yaml#1
+comprehensions/test-comprehensions-0799.yaml#1
+comprehensions/test-comprehensions-0800.yaml#1
+comprehensions/test-comprehensions-0801.yaml#1
 comprehensions/test-comprehensions-0802.yaml#1
+comprehensions/test-comprehensions-0803.yaml#1
 comprehensions/test-comprehensions-and-vars.yaml#1
 comprehensions/test-comprehensions-indexed-object-conflict.yaml#1
 comprehensions/test-comprehensions-indexed-object-conflict.yaml#2
@@ -324,6 +331,7 @@ defaultkeyword/test-defaultkeyword-0805.yaml#1
 defaultkeyword/test-defaultkeyword-0806.yaml#1
 defaultkeyword/test-defaultkeyword-0807.yaml#1
 defaultkeyword/test-defaultkeyword-0808.yaml#1
+defaultkeyword/test-defaultkeyword-0809.yaml#1
 disjunction/test-disjunction-0763.yaml#1
 disjunction/test-disjunction-0764.yaml#1
 disjunction/test-disjunction-0765.yaml#1
@@ -728,6 +736,8 @@ indexing/data-collection-membership.yaml#3
 indexing/data-collection-membership.yaml#4
 indexing/data-collection-membership.yaml#5
 indexing/data-collection-membership.yaml#6
+indexing/data-collection-membership.yaml#7
+indexing/data-collection-membership.yaml#8
 indexing/data-collection-membership.yaml#9
 indexing/iterated-literal.yaml#1
 indexing/iterated-literal.yaml#2
@@ -758,6 +768,8 @@ intersection/test-intersection-0353.yaml#1
 intersection/test-intersection-0354.yaml#1
 intersection/test-intersection-0355.yaml#1
 intersection/test-intersection-0356.yaml#1
+invalidkeyerror/test-invalidkeyerror-0176.yaml#1
+invalidkeyerror/test-invalidkeyerror-0177.yaml#1
 jsonbuiltins/test-is-valid-empty.yaml#1
 jsonbuiltins/test-is-valid-empty.yaml#2
 jsonbuiltins/test-is-valid.yaml#1
@@ -795,6 +807,13 @@ jsonfilter/test-jsonfilter-0226.yaml#1
 jsonfilter/test-jsonfilter-0227.yaml#1
 jsonfilter/test-jsonfilter-0228.yaml#1
 jsonfilteridempotent/test-jsonfilteridempotent-0229.yaml#1
+jsonpatch/coverage.yaml#1
+jsonpatch/json-patch-tests.yaml#1
+jsonpatch/set.yaml#1
+jsonpatch/set.yaml#2
+jsonpatch/set.yaml#3
+jsonpatch/set.yaml#4
+jsonpatch/set.yaml#5
 jsonpointerescape/test-jsonpointerescape-0001.yaml#1
 jsonpointerescape/test-jsonpointerescape-0001.yaml#2
 jsonpointerescape/test-jsonpointerescape-0001.yaml#3
@@ -803,6 +822,7 @@ jsonpointerescape/test-jsonpointerescape-0001.yaml#5
 jsonpointerescape/test-jsonpointerescape-0001.yaml#6
 jsonpointerescape/test-jsonpointerescape-0001.yaml#7
 jsonpointerescape/test-jsonpointerescape-0001.yaml#8
+jsonpointerescape/test-jsonpointerescape-0001.yaml#9
 jsonremove/test-jsonremove-0230.yaml#1
 jsonremove/test-jsonremove-0231.yaml#1
 jsonremove/test-jsonremove-0232.yaml#1
@@ -1368,6 +1388,7 @@ objectfilter/test-objectfilter-0315.yaml#1
 objectfilter/test-objectfilter-0316.yaml#1
 objectfilter/test-objectfilter-0317.yaml#1
 objectfilteridempotent/test-objectfilteridempotent-0319.yaml#1
+objectfilternonstringkey/test-objectfilternonstringkey-0318.yaml#1
 objectget/test-objectget-0262.yaml#1
 objectget/test-objectget-0263.yaml#1
 objectget/test-objectget-0264.yaml#1
@@ -1383,6 +1404,7 @@ objectget/test-objectget-path.yaml#4
 objectget/test-objectget-path.yaml#5
 objectget/test-objectget-path.yaml#6
 objectget/test-objectget-path.yaml#7
+objectget/test-objectget-path.yaml#8
 objectget/test-objectget-path.yaml#9
 objectkeys/test-objectkeys.yaml#1
 objectkeys/test-objectkeys.yaml#2
@@ -1411,6 +1433,7 @@ objectremove/test-objectremove-0295.yaml#1
 objectremove/test-objectremove-0296.yaml#1
 objectremove/test-objectremove-0297.yaml#1
 objectremoveidempotent/test-objectremoveidempotent-0298.yaml#1
+objectremovenonstringkey/test-objectremovenonstringkey-0299.yaml#1
 objectunion/test-objectunion-0268.yaml#1
 objectunion/test-objectunion-0269.yaml#1
 objectunion/test-objectunion-0270.yaml#1
@@ -1614,6 +1637,7 @@ replacen/test-replacen-0374.yaml#1
 replacen/test-replacen-0374.yaml#2
 replacen/test-replacen-0374.yaml#3
 replacen/test-replacen-0375.yaml#1
+replacen/test-replacen-bad-operands.yaml#1
 replacen/test-replacen-bad-operands.yaml#2
 replacen/test-replacen-bad-operands.yaml#3
 replacen/test-replacen-semantics.yaml#1
@@ -1980,6 +2004,7 @@ trimsuffix/test-trimsuffix-0370.yaml#1
 trimsuffix/test-trimsuffix-0371.yaml#1
 type/test-regressions.yaml#1
 type/test-regressions.yaml#2
+type/test-regressions.yaml#3
 typebuiltin/test-typebuiltin-0828.yaml#1
 typebuiltin/test-typebuiltin-0829.yaml#1
 typebuiltin/test-typebuiltin-0830.yaml#1
@@ -2259,6 +2284,7 @@ virtualdocs/test-virtualdocs-0637.yaml#1
 virtualdocs/test-virtualdocs-0638.yaml#1
 virtualdocs/test-virtualdocs-0639.yaml#1
 virtualdocs/test-virtualdocs-0640.yaml#1
+virtualdocs/test-virtualdocs-0641.yaml#1
 virtualdocs/test-virtualdocs-0642.yaml#1
 virtualdocs/test-virtualdocs-0643.yaml#1
 virtualdocs/test-virtualdocs-0644.yaml#1
@@ -2322,8 +2348,11 @@ walkbuiltin/test-walkbuiltin-0971.yaml#1
 walkbuiltin/test-walkbuiltin-0971.yaml#2
 walkbuiltin/test-walkbuiltin-0972.yaml#1
 walkbuiltin/test-walkbuiltin-0972.yaml#2
+walkbuiltin/test-walkbuiltin-0973.yaml#1
+walkbuiltin/test-walkbuiltin-0973.yaml#2
 walkbuiltin/test-walkbuiltin-0974.yaml#1
 walkbuiltin/test-walkbuiltin-0975.yaml#1
+walkbuiltin/test-walkbuiltin-issue-7656.yaml#1
 walkbuiltin/test-walkbuiltin-wildcard-path.yaml#1
 withkeyword/test-with-and-ndbcache-issue.yaml#1
 withkeyword/test-with-builtin-mock.yaml#1
@@ -2333,6 +2362,7 @@ withkeyword/test-with-builtin-mock.yaml#12
 withkeyword/test-with-builtin-mock.yaml#13
 withkeyword/test-with-builtin-mock.yaml#14
 withkeyword/test-with-builtin-mock.yaml#15
+withkeyword/test-with-builtin-mock.yaml#16
 withkeyword/test-with-builtin-mock.yaml#17
 withkeyword/test-with-builtin-mock.yaml#18
 withkeyword/test-with-builtin-mock.yaml#19
@@ -2342,6 +2372,7 @@ withkeyword/test-with-builtin-mock.yaml#21
 withkeyword/test-with-builtin-mock.yaml#22
 withkeyword/test-with-builtin-mock.yaml#23
 withkeyword/test-with-builtin-mock.yaml#24
+withkeyword/test-with-builtin-mock.yaml#25
 withkeyword/test-with-builtin-mock.yaml#26
 withkeyword/test-with-builtin-mock.yaml#27
 withkeyword/test-with-builtin-mock.yaml#28
@@ -2353,6 +2384,7 @@ withkeyword/test-with-builtin-mock.yaml#4
 withkeyword/test-with-builtin-mock.yaml#5
 withkeyword/test-with-builtin-mock.yaml#6
 withkeyword/test-with-builtin-mock.yaml#7
+withkeyword/test-with-builtin-mock.yaml#8
 withkeyword/test-with-builtin-mock.yaml#9
 withkeyword/test-with-function-mock.yaml#1
 withkeyword/test-with-function-mock.yaml#10
@@ -2383,6 +2415,8 @@ withkeyword/test-withkeyword-1018.yaml#1
 withkeyword/test-withkeyword-1019.yaml#1
 withkeyword/test-withkeyword-1020.yaml#1
 withkeyword/test-withkeyword-1021.yaml#1
+withkeyword/test-withkeyword-1022.yaml#1
+withkeyword/test-withkeyword-1023.yaml#1
 withkeyword/test-withkeyword-1024.yaml#1
 withkeyword/test-withkeyword-1025.yaml#1
 withkeyword/test-withkeyword-1026.yaml#1
@@ -2390,6 +2424,7 @@ withkeyword/test-withkeyword-1027.yaml#1
 withkeyword/test-withkeyword-1028.yaml#1
 withkeyword/test-withkeyword-1029.yaml#1
 withkeyword/test-withkeyword-1030.yaml#1
+withkeyword/test-withkeyword-1031.yaml#1
 withkeyword/test-withkeyword-1032.yaml#1
 withkeyword/test-withkeyword-1033.yaml#1
 withkeyword/test-withkeyword-1034.yaml#1
@@ -2407,8 +2442,11 @@ withkeyword/test-withkeyword-1045.yaml#1
 withkeyword/test-withkeyword-1046.yaml#1
 withkeyword/test-withkeyword-1047.yaml#1
 withkeyword/test-withkeyword-1048.yaml#1
+withkeyword/test-withkeyword-1049.yaml#1
 withkeyword/test-withkeyword-1050.yaml#1
 withkeyword/test-withkeyword-1051.yaml#1
+withkeyword/test-withkeyword-1052.yaml#1
+withkeyword/test-withkeyword-1053.yaml#1
 withkeyword/test-withkeyword-1054.yaml#1
 withkeyword/test-withkeyword-1054.yaml#2
 withkeyword/test-withkeyword-1054.yaml#3

@@ -50,10 +50,17 @@ priv fn resolve_changes(changes: Vec<Expr>, mut scope: Scope, kinds: Map<str, bo
             for other in kinds.keys_view() {
                 if other.starts_with(prefix) { fail invalid(scope.line, "Override a leaf document directly") }
             }
-            if scope.functions.contains(name) || !kinds.contains(name) || (kinds.get(name) ?? false) != as_set {
-                fail invalid(scope.line, "Expected a matching document override")
+            if !kinds.contains(name) && name.starts_with("@") {
+                let parent = name.split(".")
+                if parent.len() > 1 && scope.branches.contains(std.text.join(parent.slice(0, parent.len() - 1), ".")) {
+                    out.push(.Literal(string("data.${name[1..]}")))
+                    out.push(resolve(replacement, mut scope, kinds, .Collection)?)
+                    i += 2
+                    continue
+                }
             }
-        } else if as_set { fail invalid(scope.line, "Base documents require JSON values") }
+            if scope.functions.contains(name) || !kinds.contains(name) { fail invalid(scope.line, "Expected a document override") }
+        }
         out.push(changes[i].clone())
         out.push(resolve(replacement, mut scope, kinds, .Collection)?)
         i += 2
@@ -92,54 +99,75 @@ priv fn put_path(root: std.json.Value, parts: Vec<str>, i: u64, value: std.json.
     .Object { keys: fields.items, values: values.items }
 }
 
-priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args: Vec<Expr>, depth: u64) -> Option<std.json.Value> fails { Error } {
+priv fn overridden(policy: Policy, mut state: Evaluation, locals: Bindings, args: Vec<Expr>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
     // Memoized documents depend on input and data. Use a fresh cache while
     // retaining outer overrides, then charge the parent for all nested work.
     let nested = Evaluation {
-        input: state.input.clone(), input_term: state.input_term.clone(), data: state.data.clone(), options: state.options,
+        input: state.input.clone(), input_term: state.input_term.clone(), data: state.data.clone(), data_term: state.data_term.clone(), options: state.options,
         mocks: state.mocks.clone(), overrides: state.overrides.clone(), remaining: 0
     }
+    copy_override_terms(state, mut nested)
     let i = 0u64
     while i + 1 < args.len() {
         let .Literal(target) = args[i] else { fail .Format }
         let path = target.as_str() ?? fail .Format
-        let .Some(value) = evaluate_expr(policy, mut state, locals, args[i + 1], depth)? else { return .None }
+        let term: Option<Ground> = .None
+        let .Some(value) = evaluate_term(policy, mut state, locals, args[i + 1], depth, mut term)? else { return .None }
         if path.starts_with("#redirect:") {
             let target_op = value.as_str() ?? fail .Format
             nested.mocks.insert(path[10..].clone(), .Function(target_op.clone()))
         } else if path.starts_with("#constant:") {
             nested.mocks.insert(path[10..].clone(), .Constant(value.clone()))
-        } else if path.starts_with("@") { nested.overrides.insert(path[1..].clone(), value.clone()) }
-        else if path.starts_with("data.") { nested.data = put_path(nested.data, path.split("."), 1, value)? }
-        else {
+        } else if path.starts_with("@") {
+            let name = path[1..].clone()
+            nested.overrides.insert(name.clone(), value.clone())
+            nested.terms.insert(name.clone(), term ?? json_ground(value, mut state.remaining, 0)?)
+        } else {
+            let base = path.starts_with("data.")
             let parts = path.split(".")
-            let updated = put_path(nested.input ?? .Null, parts, 1, value)?
-            if nested.input_term is .Some(original) {
-                nested.input_term = .Some(update_ground(original, updated, parts, 1, mut state.remaining)?)
+            let original = if base { nested.data_term.clone() } else { nested.input_term.clone() }
+            let root = if base { nested.data.clone() } else { nested.input ?? .Null }
+            let updated = put_path(root, parts, 1, value)?
+            let typed: Option<Ground> = .None
+            if original.is_some() || term.is_some() {
+                typed = .Some(update_ground(original ?? Ground { value: .Null }, updated, parts, 1, mut state.remaining, term)?)
             }
-            nested.input = .Some(updated)
+            if base {
+                nested.data = updated
+                nested.data_term = typed
+                nested.options.merge_base_data = true
+            } else {
+                nested.input = .Some(updated)
+                nested.input_term = typed
+            }
         }
         i += 2
     }
     nested.remaining = state.remaining
-    let result = evaluate_expr(policy, mut nested, locals, args[i], depth)?
+    let result = evaluate_term(policy, mut nested, locals, args[i], depth, mut output)?
     state.remaining = nested.remaining
     result
 }
 
-// A replacement may delegate to the original. Hide this binding for the
-// duration of the call, and isolate any documents read in that environment.
-priv fn mocked(policy: Policy, mut state: Evaluation, op: str, args: Vec<std.json.Value>, depth: u64) -> Option<std.json.Value> fails { Error } {
+// Replacement functions see the original functions, including other
+// mocked built-ins. Preserve document overrides and isolate their caches.
+priv fn mocked(policy: Policy, mut state: Evaluation, op: str, args: Vec<std.json.Value>, types: Map<u64, Ground>, depth: u64, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
     let mock = state.mocks.get(op) ?? fail .Format
     if mock is .Constant(value) { return .Some(value.clone()) }
     let .Function(other) = mock else { fail .Format }
-    if !other.starts_with("call:") { return apply_builtin(other, args, mut state)? }
+    if !other.starts_with("call:") { return apply_values(other, args, types, mut state, mut output)? }
     let nested = Evaluation {
-        input: state.input.clone(), input_term: state.input_term.clone(), data: state.data.clone(), options: state.options, overrides: state.overrides.clone(),
-        mocks: state.mocks.clone(), remaining: state.remaining
+        input: state.input.clone(), input_term: state.input_term.clone(), data: state.data.clone(), data_term: state.data_term.clone(), options: state.options, overrides: state.overrides.clone(),
+        remaining: state.remaining
     }
-    let _ = nested.mocks.remove(op)
-    let result = invoke(policy, mut nested, other[5..].clone(), args, depth)?
+    copy_override_terms(state, mut nested)
+    let result = invoke(policy, mut nested, other[5..].clone(), args, types, depth, mut output)?
     state.remaining = nested.remaining
     result
+}
+
+priv fn copy_override_terms(state: Evaluation, mut nested: Evaluation) {
+    for name in state.overrides.keys_view() {
+        if state.terms.lookup(name) is .Some(term) { nested.terms.insert(name.clone(), term.clone()) }
+    }
 }

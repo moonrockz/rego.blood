@@ -59,7 +59,7 @@ priv fn jwt_object(op: str, source: str, header: bool, mut remaining: u64) -> st
 }
 
 priv fn jwt_parts(op: str, token: str, mut remaining: u64) -> Vec<str> fails { Error } {
-    crypto_cost(token.len(), mut remaining)?
+    charge_bytes(token.len(), mut remaining)?
     let count = 1u64
     for i in 0..token.len() { if token.byte(i) == '.' { count += 1 } }
     if count == 1 { fail bad_call(op, "encoded JWT had no period separators") }

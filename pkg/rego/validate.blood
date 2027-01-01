@@ -101,11 +101,9 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             // A closed comprehension is legal in a default. Its local scope
             // can read input and base data when the fallback is evaluated.
             let nested = Scope { line: scope.line, fallback: false, functions: scope.functions.clone(), branches: scope.branches.clone(), constants: scope.constants.clone(), locals: scope.locals.clone(), sets: scope.sets.clone() }
-            let mode = kind.clone()
             let head = Expr.Literal(boolean(true))
             if kind == "every" {
                 head = resolve(args[0], mut scope, kinds, .Collection)?
-                if set_expr(args[0], scope, kinds) { mode = "every-set" }
                 for name in names {
                     if name == "input" || name == "data" || kinds.contains(name) || !nested.bound.insert(name.clone()) {
                         fail invalid(scope.line, "Invalid every binding")
@@ -116,9 +114,9 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 }
             }
             let compiled = check_body(steps, mut nested, kinds)?
-            if kind != "every" { head = resolve(args[0], mut nested, kinds, .Value)? }
+            if kind != "every" { head = resolve(args[0], mut nested, kinds, .Collection)? }
             for name in nested.dependencies.items_view() { let _ = scope.dependencies.insert(name.clone()) }
-            return .Query(mode, [head], compiled, names.clone())
+            return .Query(kind.clone(), [head], compiled, names.clone())
         },
         .Apply(op, args) => {
             if scope.fallback { fail invalid(scope.line, "Expected a constant default") }
@@ -163,8 +161,6 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             let compiled: Vec<Expr> = []
             let method = op.clone()
             let is_set = !args.is_empty() && set_expr(args[0], scope, kinds)
-            if op == "in" && is_set { method = "#in-set-key" }
-            if op == "#member" && set_expr(args[2], scope, kinds) { method = "#set-member" }
             if op == "&" || op == "|" {
                 if !is_set || !set_expr(args[1], scope, kinds) { fail invalid(scope.line, "Expected two sets") }
             }
@@ -182,22 +178,10 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 if set_expr(args[1], scope, kinds) { method = "set-subset" }
                 else if is_set { method = "invalid-subset" }
             }
-            if is_set && op == "index" { method = "set-index" }
-            if is_set && op == "keys" { method = "set-keys" }
-            if is_set && op == "is_set" { method = "set-test" }
-            if is_set && op == "type_name" { method = "set-type" }
-            if is_set && op == "is_array" { method = "set-array" }
             let relation = match op {
                 "equal" => "==", "neq" => "!=", "lt" => "<", "gt" => ">", "lte" => "<=", "gte" => ">=",
                 "==" | "!=" | "<" | ">" | "<=" | ">=" => op.clone(),
                 _ => "",
-            }
-            if !relation.is_empty() {
-                let right_set = set_expr(args[1], scope, kinds)
-                if is_set && right_set { method = "sets$relation" }
-                else if is_set || right_set {
-                    method = if is_set { "#left$relation" } else { "#right$relation" }
-                }
             }
             for i in 0..args.len() {
                 let allow_set = match op {
@@ -205,21 +189,19 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                     "count" | "sum" | "product" | "min" | "max" | "sort" | "is_set" | "type_name" |
                     "is_array" | "is_number" | "is_boolean" | "is_string" | "is_object" | "is_null" |
                     "==" | "!=" | "keys" => true,
-                    "#member" => i == 2,
+                    "#member" => true,
                     "&" | "|" => true,
                     "-" => true,
-                    "index" | "in" => true,
+                    "index" | "in" | "set" | "#walk" | "json.patch" => true,
                     "graph.reachable" | "graph.reachable_paths" | "json.filter" | "json.remove" | "concat" | "object.filter" | "object.remove" | "#entry" => i == 1,
                     _ => false,
                 }
-                let usage = if logical { Context.Predicate } else if allow_set || !relation.is_empty() { Context.Collection } else { Context.Value }
+                let usage = if logical { Context.Predicate } else if op.starts_with("call:") || allow_set || !relation.is_empty() { Context.Collection } else { Context.Value }
                 if i == 0 && (op == "graph.reachable" || op == "graph.reachable_paths" || op == "json.marshal" || op == "json.marshal_with_options") { usage = .Json }
                 if op == "providers.aws.sign_req" { usage = .Json }
                 if op == "io.jwt.encode_sign" { usage = .Json }
                 let arg = resolve(args[i], mut scope, kinds, usage)?
-                if op == "index" && i == 1 && set_expr(args[i], scope, kinds) {
-                    compiled.push(.Apply("#set-key", [arg]))
-                } else if op == "#interpolate" && set_expr(args[i], scope, kinds) {
+                if op == "#interpolate" && set_expr(args[i], scope, kinds) {
                     compiled.push(.Apply("#format-set", [arg]))
                 } else { compiled.push(arg) }
             }
@@ -227,7 +209,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
         },
         .Object(_, args) | .Array(args) => {
             let values: Vec<Expr> = []
-            let child = if context is .Json { Context.Json } else { Context.Value }
+            let child = if context is .Json { Context.Json } else { Context.Collection }
             for arg in args { values.push(resolve(arg, mut scope, kinds, child)?) }
             if expr is .Object(keys, _) { return .Object(keys.clone(), values) }
             return .Array(values)
@@ -485,9 +467,15 @@ priv fn validate(mut policy: Policy) fails { Error } {
     // fields must still be looked up in the rule before consulting data.
     for name in declared.items_view() { let _ = policy.branches.remove(name) }
     loop {
+        // Specialize only when all definitions (including defaults and
+        // alternatives) agree. Other rules carry their type at runtime.
         let changed = false
+        let values: Set<str> = Set.new()
         for rule in policy.rules {
-            if !(kinds.get(rule.name) ?? false) && returns_set(rule, kinds) {
+            if !returns_set(rule, kinds) { let _ = values.insert(rule.name.clone()) }
+        }
+        for rule in policy.rules {
+            if !values.contains(rule.name) && !(kinds.get(rule.name) ?? false) {
                 kinds.insert(rule.name.clone(), true)
                 changed = true
             }
@@ -496,7 +484,6 @@ priv fn validate(mut policy: Policy) fails { Error } {
     }
     for rule in mut policy.rules {
         rule.set_result = kinds.get(rule.name) ?? false
-        if rule.set_result && !rule.params.is_empty() { fail invalid(rule.line, "Unsupported set-valued function") }
         if rule.set_result { let _ = policy.sets.insert(rule.name.clone()) }
         if (rule.set_result || rule.tree) && rule.name.contains(".") {
             let parts = rule.name.split(".")
@@ -523,10 +510,6 @@ priv fn validate(mut policy: Policy) fails { Error } {
             if evaluated > 128 { fail .Limit }
         }
         rule.head = resolve(rule.head, mut scope, kinds, .Collection)?
-        rule.set_member = rule.partial && set_expr(rule.head, scope, kinds)
-        if !rule.partial && set_expr(rule.head, scope, kinds) != rule.set_result {
-            fail invalid(rule.line, "Mixed set and value results")
-        }
         for name in scope.dependencies.items_view() {
             edges.push_entry(rule.name.clone(), name.clone())
         }

@@ -1,5 +1,12 @@
 namespace rego
 
+// Charge one step per 64-byte block before processing a long operand.
+priv fn charge_bytes(size: u64, mut remaining: u64) fails { Error } {
+    let blocks = 1 + size / 64
+    if blocks > remaining { fail .Limit }
+    remaining -= blocks
+}
+
 priv fn spend(mut remaining: u64) fails { Error } {
     if remaining == 0 { fail .Limit }
     remaining -= 1

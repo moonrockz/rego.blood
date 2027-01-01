@@ -1,0 +1,175 @@
+namespace rego
+
+// An ordinary JSON operand needs no parallel tree. Build one only when
+// a sibling carries a set or an object with non-string keys.
+priv fn term_children(values: Vec<std.json.Value>, types: Map<u64, Ground>, mut remaining: u64) -> Vec<Ground> fails { Error } {
+    let children: Vec<Ground> = []
+    for i in 0..values.len() {
+        children.push(types.get(i) ?? json_ground(values[i], mut remaining, 0)?)
+    }
+    children
+}
+
+priv fn sequence_term(move items: Vec<Ground>, as_set: bool) -> Ground {
+    if as_set { items.sort_by { a, b => ground_order(a, b) } }
+    let children: Vec<Ground> = []
+    let values: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if as_set && i > 0 && ground_order(items[i - 1], items[i]) == .Equal { continue }
+        values.push(items[i].value.clone())
+        children.push(items[i].clone())
+    }
+    Ground { value: array(values), children, as_set }
+}
+
+priv fn field_key(term: Ground, i: u64) -> std.json.Value {
+    if term.labels.is_empty() { string(term.fields[i]) } else { term.labels[i].clone() }
+}
+
+priv fn emit_term(move term: Ground, mut output: Option<Ground>) -> Option<std.json.Value> {
+    let value = term.value.clone()
+    output = .Some(term)
+    .Some(value)
+}
+
+// Keep the original key next to its JSON spelling. In particular a lookup
+// of 1 must not start matching "1" after an object is assigned to a local.
+priv fn pair_result(rows: Vec<std.json.Value>, types: Map<u64, Ground>, mut state: Evaluation, mut output: Option<Ground>) -> std.json.Value fails { Error } {
+    let value = object_pairs(rows, state.options.detailed_conflicts, true)?
+    let labels: Vec<std.json.Value> = []
+    let order: Vec<u64> = []
+    let typed = !types.is_empty()
+    for i in 0..rows.len() {
+        let key = rows[i].at(0) ?? fail .Format
+        if !key.is_str() { typed = true }
+        labels.push(key)
+        order.push(i)
+    }
+    if !typed { return value }
+    order.sort_by { a, b => compare(labels[a], labels[b]) }
+    let sorted: Vec<std.json.Value> = []
+    let fields: Vec<str> = []
+    let children: Vec<Ground> = []
+    for i in order {
+        spend(mut state.remaining)?
+        sorted.push(labels[i].clone())
+        fields.push(labels[i].as_str() ?? labels[i].encode())
+        if types.lookup(i) is .Some(row) { children.push(row.children[1].clone()) }
+        else { children.push(json_ground(rows[i].at(1) ?? fail .Format, mut state.remaining, 0)?) }
+    }
+    output = .Some(Ground { value: value.clone(), fields, children, labels: sorted })
+    value
+}
+
+priv fn typed_filter(op: str, term: Ground, selection: std.json.Value, mut state: Evaluation, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
+    let wanted = if selection.is_object() { members(keys(selection)) } else { members(selection) }
+    let rows: Vec<std.json.Value> = []
+    let types: Map<u64, Ground> = Map.new()
+    for i in 0..term.children.len() {
+        let key = field_key(term, i)
+        if has_member(wanted, key, mut state.remaining)? == (op == "object.filter") {
+            let pair = sequence_term([json_ground(key, mut state.remaining, 0)?, term.children[i].clone()], false)
+            types.insert(rows.len(), pair.clone())
+            rows.push(pair.value)
+        }
+    }
+    .Some(pair_result(rows, types, mut state, mut output)?)
+}
+
+priv fn walk_term(term: Ground, mut path: Vec<Ground>, mut rows: Vec<Ground>, mut remaining: u64) fails { Error } {
+    spend(mut remaining)?
+    if path.len() > 64 { fail .Limit }
+    rows.push(sequence_term([sequence_term(path.clone(), false), term.clone()], false))
+    for i in 0..term.children.len() {
+        let child = term.children[i]
+        if term.as_set { path.push(child.clone()) }
+        else if term.value.is_object() { path.push(json_ground(field_key(term, i), mut remaining, 0)?) }
+        else { path.push(Ground { value: std.json.Value.from_u64(i) }) }
+        walk_term(child, mut path, mut rows, mut remaining)?
+        let _ = path.pop() ?? fail .Format
+    }
+}
+
+priv fn ground_path(term: Ground, path: Vec<std.json.Value>, start: u64, fallback: Option<std.json.Value>, mut state: Evaluation, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
+    let current = term.clone()
+    for i in start..path.len() {
+        current = ground_lookup(current, path[i], false, mut state.remaining)? ?? return fallback.clone()
+    }
+    emit_term(current, mut output)
+}
+
+priv fn apply_values(op: str, values: Vec<std.json.Value>, types: Map<u64, Ground>, mut state: Evaluation, mut output: Option<Ground>) -> Option<std.json.Value> fails { Error } {
+    if op == "json.patch" {
+        let patched = json_patch(values, types, mut state) catch {
+            Error.Evaluation { code, message, module_index, line } => {
+                if !state.options.strict_builtin_errors { return .None }
+                fail .Evaluation { code, message, module_index, line }
+            },
+            error => fail error,
+        }
+        return emit_term(patched, mut output)
+    }
+    if op == "#member" && types.lookup(2) is .Some(container) {
+        let key = types.get(0) ?? json_ground(values[0], mut state.remaining, 0)?
+        let value = types.get(1) ?? json_ground(values[1], mut state.remaining, 0)?
+        if container.as_set && ground_order(key, value) != .Equal { return .Some(boolean(false)) }
+        let item = ground_lookup(container, key.value, key.as_set, mut state.remaining)? ?? return .Some(boolean(false))
+        return .Some(boolean(ground_order(item, value) == .Equal))
+    }
+    if !types.is_empty() {
+        if op == "set" || op == "#entry" {
+            return emit_term(sequence_term(term_children(values, types, mut state.remaining)?, op == "set"), mut output)
+        }
+        if types.lookup(0) is .Some(t) {
+            if op == "#walk" {
+                let rows: Vec<Ground> = []
+                let path: Vec<Ground> = []
+                walk_term(t, mut path, mut rows, mut state.remaining)?
+                return emit_term(sequence_term(rows, false), mut output)
+            }
+            if op == "object.get" && t.value.is_object() {
+                let path: Vec<std.json.Value> = [values[1].clone()]
+                if values[1].is_array() { path = members(values[1]) }
+                return ground_path(t, path, 0, .Some(values[2].clone()), mut state, mut output)?
+            }
+            if op == "index" || op == "data-index" {
+                if t.as_set {
+                    let needle = types.get(1) ?? json_ground(values[1], mut state.remaining, 0)?
+                    for member in t.children {
+                        spend(mut state.remaining)?
+                        if ground_order(member, needle) == .Equal { return emit_term(member.clone(), mut output) }
+                    }
+                    return .None
+                }
+                let set_key = types.lookup(1) is .Some(key) && key.as_set
+                let segment = if op == "data-index" && t.value.is_object() && t.labels.is_empty() && values[1].is_number() {
+                    string(values[1].encode())
+                } else { values[1].clone() }
+                let item = ground_lookup(t, segment, set_key, mut state.remaining)? ?? return .None
+                return emit_term(item, mut output)
+            }
+            if op == "keys" && t.as_set { return emit_term(sequence_term(t.children.clone(), false), mut output) }
+            if op == "is_set" || op == "is_array" || op == "type_name" || op == "keys" || op == "object.keys" {
+                if (op == "keys" || op == "object.keys") && !t.labels.is_empty() { return .Some(array(t.labels.clone())) }
+                return select_leaf(mut state, t.value.clone(), t.as_set, [], 0, op, 0)?
+            }
+            if t.value.is_object() && (op == "object.remove" || op == "object.filter") && (values[1].is_object() || values[1].is_array()) {
+                return typed_filter(op, t, values[1], mut state, mut output)?
+            }
+            if op == "strings.replace_n" {
+                for key in t.labels {
+                    if !key.is_str() {
+                        if state.options.strict_builtin_errors { fail type_error(op, "operand 1 non-string key found in pattern object") }
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    if typed_builtin(op, values, types, mut state, mut output)? is .Some(result) { return .Some(result.clone()) }
+    let result = apply_builtin(op, values, mut state)?
+    if op == "providers.aws.sign_req" && types.lookup(0) is .Some(original) && result is .Some(signed) {
+        output = .Some(update_ground(original, signed, ["headers"], 0, mut state.remaining)?)
+    }
+    result
+}

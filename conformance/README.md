@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 541 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 586 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -16,7 +16,7 @@ neither OPA nor Python.
   limits, URIs and label sets. The suite also compares mixed-family CIDR
   merging and 28 regex patterns applied to 11 texts each, checking captures,
   splitting and replacement. It checks UUID parsing, glob escaping, virtual
-  documents, nested reference heads, merged package data and 16 invalid operations in both default and strict modes.
+  documents, nested reference heads, merged package data and 22 invalid operations in both default and strict modes.
   The [GraphQL gateway](../examples/graphql.rego) checks read-only requests,
   including documents with mixed operations. The suite compares complete
   query and schema trees, validation from text and parsed objects, fragment
@@ -34,7 +34,9 @@ neither OPA nor Python.
   The signing checks compare complete requests for S3, Glacier and API Gateway
   with example credentials, escaped URLs, signed and unsigned payloads,
   raw bodies and session tokens. They run offline. Collection cases exercise
-  mixed arrays and sets, structural key patterns and nested subsets.
+  mixed arrays and sets, computed object keys, nested subsets, function
+  arguments, scoped overrides and set traversal. JSON Patch checks include
+  all six operations, escaped pointers, array paths and set members.
   The strict checks compare the full error code, source line and message.
 - [upstream.py](upstream.py) checks the original modules and expected results
   from the [OPA v1.23.0 corpus](https://github.com/open-policy-agent/opa/tree/7c0ba9de299900febb624e46c8255fdf97847b12/v1/test/cases/testdata/v1).
@@ -44,9 +46,9 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,416 | 2,161 decisions and 255 expected errors matched. |
+| Pass | 2,454 | 2,196 decisions and 258 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 122 | 109 decision cases and 13 error cases stopped at an unsupported operation or other rejection. |
+| Rejected | 84 | 74 decision cases and 10 error cases stopped at an unsupported operation or other rejection. |
 | Outside the adapter | 0 | CI fails if any case is skipped. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 
@@ -99,6 +101,17 @@ through a binary float. Array order matters. When a case requests
 Each CI run saves the per-case status and diagnostic in the
 `opa-conformance` artifact. IDs in [passing.txt](passing.txt) are relative
 YAML paths followed by a one-based case number.
+
+## Known JSON Patch differences
+
+The pinned fixture suite does not cover every sequence of edits. For
+example, start with `["a","b","c"]`, remove index 0 and test index 0.
+Blood tests the updated value `"b"`. In an independent check OPA 1.23.0
+tested `"a"` and returned `["a","c"]` when that test succeeded. The Blood
+regression test in [patch_tests.blood](../pkg/rego/patch_tests.blood)
+requires sequential edits. Removing the root yields undefined in Blood
+or a diagnostic in strict mode. The pinned OPA CLI panicked when tested
+with this operation.
 
 ## Run locally
 

@@ -102,7 +102,7 @@ priv fn reference_root(expr: Expr, mut indices: Vec<Expr>) -> str {
         .Name(name) | .Qualified(name) => name.clone(),
         .Grounded(_) => "#literal",
         .Apply(op, args) => {
-            if op != "index" && op != "set-index" { return "" }
+            if op != "index" { return "" }
             let root = reference_root(args[0], mut indices)
             if !root.is_empty() { indices.push(args[1].clone()) }
             root

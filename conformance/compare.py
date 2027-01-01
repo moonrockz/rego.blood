@@ -408,6 +408,64 @@ def main(binary, root):
         compare(binary, policy, f"data.collections.{rule}", path)
         count += 1
 
+    policy.write_text("""package typed
+        ids := {n | some n in input}
+        boxed := {"items": [ids, sort(ids)]}
+        wrapped(x) := {"group": x}
+        shapes := [is_set(boxed.items[0]), is_array(boxed.items[1]),
+                   type_name(wrapped(ids).group), count({ids, sort(ids)})]
+        subset := [n | boxed.items[0][n]]
+        paths := [path | walk({"members": ids}, [path, value]); is_number(value)]
+        keyed := {n: {"id": n} | some n in input}
+        selected := [object.get(keyed, [2, "id"], false), object.get(keyed, ["2", "id"], false)]
+        filtered := object.filter(keyed, {2})
+        removed := object.remove(keyed, [2])
+        scoped := [before, during, after] if {
+            before := is_set(ids)
+            during := is_set(ids) with data.typed.ids as [1, 2]
+            after := is_set(ids)
+        }
+        substituted := s if {
+            s := [type_name(input.names), input.names["qa"]] with input.names as {"ops", "qa"}
+        }
+    """)
+    for numbers in ([], [1, 2, 1], [3, 2, 1]):
+        path.write_text(json.dumps(numbers))
+        for rule in ("shapes", "subset", "paths", "selected", "filtered", "removed", "scoped"):
+            compare(binary, policy, f"data.typed.{rule}", path)
+            count += 1
+    path.write_text("{}")
+    compare(binary, policy, "data.typed.substituted", path)
+    count += 1
+
+    policy.write_text("""package changes
+        result := json.patch(input.doc, input.ops)
+        members := json.patch({"roles": {"qa", "ops"}}, input.ops)
+        types := [is_set(members.roles), members.roles]
+    """)
+    doc = {"items": ["a", "b", "c"], "a/b~c": True}
+    for ops in [
+        [], [dict(op="test", path="/a~1b~0c", value=True)],
+        [dict(op="add", path="/items/-", value=None)],
+        [dict(op="replace", path=["items", 1], value=False)],
+        [dict(op="remove", path="items/0"), dict(op="add", path="/items/1", value=0)],
+        [{"op": "copy", "from": "/items/0", "path": "/copy"}],
+        [{"op": "move", "from": "/items/0", "path": "/items/2"}],
+        [dict(op="replace", path="", value=42)], [dict(op="add", path="/", value="empty")],
+        [dict(op="add", path="/missing/sub", value=0)],
+        [dict(op="remove", path="/items/0"), dict(op="test", path="/items/0", value="missing")],
+        [dict(op="add", path="/items/15", value=False)],
+        [{"op": "move", "from": "/items", "path": "/items/0"}],
+    ]:
+        path.write_text(json.dumps(dict(doc=doc, ops=ops)))
+        compare(binary, policy, "data.changes.result", path)
+        count += 1
+    for ops in ([], [dict(op="remove", path="roles/qa")], [dict(op="add", path="roles/dev", value="dev")],
+                [dict(op="add", path="roles/dev", value="admin")]):
+        path.write_text(json.dumps(dict(ops=ops)))
+        compare(binary, policy, "data.changes.types", path)
+        count += 1
+
     # Each of these is undefined in default mode. Strict mode must identify
     # the same failure at the same source line in both evaluators.
     sign = "providers.aws.sign_req(input.request, input.config, 0)"
@@ -416,6 +474,12 @@ def main(binary, root):
               ("io.jwt.decode(input)", "bad"), ("io.jwt.decode(input)", "e30.e30"),
               ("io.jwt.decode_verify(input, {})", "e30.e30."),
               ('io.jwt.verify_hs256(input, "demo")', "one.two"),
+              ("json.patch({}, input)", [{"op": "add", "path": "/x"}]),
+              ("json.patch({}, input)", [{"op": "remove", "path": "/missing"}]),
+              ("json.patch({}, input)", [{"op": "unknown", "path": ""}]),
+              ("json.patch([], input)", [{"op": "remove", "path": "/1"}]),
+              ("json.patch([1], input)", [{"op": "test", "path": "/00", "value": 1}]),
+              ("json.patch([1], input)", [{"op": "test", "path": "/0", "value": 2}]),
               ("crypto.sha256(input)", 0), ("count(input)", 12), ("array.reverse(input)", {}),
               ("object.keys(input)", "bad"), ("1 / input", 0),
               ("substring(input, -1, 1)", "é"), ("numbers.range(input, 5)", 1.2),

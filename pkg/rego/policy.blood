@@ -39,6 +39,9 @@ pub struct Options {
     pub merge_base_data: bool = false
     // Return every query solution, including its expression values and bindings.
     pub query_results: bool = false
+    // Return OPA expression objects with source text and one-based locations.
+    // Implies query_results and omits empty bindings.
+    pub query_metadata: bool = false
 }
 
 priv enum Expr {

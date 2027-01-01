@@ -68,3 +68,40 @@ test "queries enforce syntax, safety, static types, source locations and budgets
     assert (try evaluate_optional(policy, "1 + 2", .None, data, 0)) is .Err(.Limit)
     assert (try evaluate_optional(policy, "numbers.range(1,1000)[i]", .None, data, 30)) is .Err(.Limit)
 }
+
+test "source metadata follows reordered expressions and skips declarations" {
+    let policy = compile("package p")?
+    let source = "some x; x + 1 # deferred\n  x = 2; (x + 2)"
+    let rows = evaluate_with_options(policy, source, .None, std.json.object().finish(), Options { query_metadata: true })? ?? .Null
+    let expected = std.json.Value.parse(r#"[{"expressions":[
+        {"value":true,"text":"x = 2","location":{"row":2,"col":3}},
+        {"value":4,"text":"(x + 2)","location":{"row":2,"col":10}},
+        {"value":3,"text":"x + 1","location":{"row":1,"col":9}}
+    ],"bindings":{"x":2}}]"#)?
+    assert compare(rows, expected) == .Equal
+}
+
+test "source text retains raw strings, comments and Unicode columns" {
+    let policy = compile("package p")?
+    let source = "  `é🚀`;\t[1,\r\n# inside\r\n  2] # outside"
+    let rows = evaluate_with_options(policy, source, .None, std.json.object().finish(), Options { query_metadata: true })? ?? .Null
+    let expected = std.json.Value.parse(r#"[{"expressions":[
+        {"value":"é🚀","text":"`é🚀`","location":{"row":1,"col":3}},
+        {"value":[1,2],"text":"[1,\r\n# inside\r\n  2]","location":{"row":1,"col":9}}
+    ]}]"#)?
+    assert compare(rows, expected) == .Equal
+}
+
+test "metadata preserves scalar false, missing results, typed values and duplicate matches" {
+    let policy = compile("package p\ndeny := false")?
+    let data = std.json.object().finish()
+    let options = Options { query_metadata: true, query_results: true }
+    let denied = evaluate_with_options(policy, "data.p.deny", .None, data, options)? ?? .Null
+    assert compare(denied, std.json.Value.parse(r#"[{"expressions":[{"value":false,"text":"data.p.deny","location":{"row":1,"col":1}}]}]"#)?) == .Equal
+    assert evaluate_with_options(policy, "data.p.absent", .None, data, options)? == .Some(array([]))
+    assert evaluate_with_options(policy, "false; true", .None, data, options)? == .Some(array([]))
+    let rows = evaluate_with_input_term(policy, "input[_]", "[{1},false,{1}]", data, options)? ?? .Null
+    let row = std.json.Value.parse(r#"{"expressions":[{"value":[1],"text":"input[_]","location":{"row":1,"col":1}}]}"#)?
+    assert compare(rows, array([row.clone(), row])) == .Equal
+    assert query(policy, "data.p.deny", .Null)? == .Some(boolean(false))
+}

@@ -1,6 +1,17 @@
 namespace rego
 
-priv struct Token { text: str, line: u64 }
+// Byte ranges refer to the original source, even for decoded literals
+// and the synthetic tokens delimiting an interpolated string.
+priv struct Token { text: str, line: u64, start: u64 = 0, end: u64 = 0 }
+
+@derive(Copy)
+priv struct SourceSpan { line: u64, start: u64, end: u64 }
+
+priv fn source_column(source: str, offset: u64) -> u64 {
+    let start = offset
+    while start > 0 && source.byte(start - 1) != '\n' { start -= 1 }
+    1 + std.text.char_count(source[start..offset])
+}
 
 priv fn letter(b: u8) -> bool { b == '_' || std.text.is_ascii_alpha(b) }
 
@@ -23,7 +34,7 @@ priv fn quoted(source: str, mut s: Scanner, interpolate: bool, depth: u64) fails
     s.pos += 1
     let start = s.pos
     let line = s.line
-    if interpolate { s.tokens.push(Token { text: if raw && s.preserve_syntax { "@raw" } else { "@start" }, line }) }
+    if interpolate { s.tokens.push(Token { text: if raw && s.preserve_syntax { "@raw" } else { "@start" }, line, start: start - 2, end: start }) }
     while s.pos < source.len() {
         let c = source.byte(s.pos)
         if c == delimiter || (interpolate && c == '{') {
@@ -31,13 +42,13 @@ priv fn quoted(source: str, mut s: Scanner, interpolate: bool, depth: u64) fails
             if raw && interpolate { chunk = chunk.replace("\\{", "{") }
             let token = if raw { string(chunk).encode() } else { "\"$chunk\"" }
             if interpolate && !raw { token = token.replace("\\{", "{") }
-            s.tokens.push(Token { text: token, line })
+            s.tokens.push(Token { text: token, line, start: if interpolate { start } else { start - 1 }, end: if interpolate { s.pos } else { s.pos + 1 } })
             s.pos += 1
             if c == delimiter {
-                if interpolate { s.tokens.push(Token { text: "@end", line: s.line }) }
+                if interpolate { s.tokens.push(Token { text: "@end", line: s.line, start: s.pos - 1, end: s.pos }) }
                 return
             }
-            s.tokens.push(Token { text: "{", line: s.line })
+            s.tokens.push(Token { text: "{", line: s.line, start: s.pos - 1, end: s.pos })
             scan_code(source, mut s, depth + 1)?
             start = s.pos
             line = s.line
@@ -97,7 +108,7 @@ priv fn scan_code(source: str, mut s: Scanner, depth: u64) fails { Error } {
         } else if b >= 128 || !"(){}[],.;+-*/%|&".contains(source[start..s.pos]) {
             fail invalid(s.line, "Unsupported character")
         }
-        s.tokens.push(Token { text: source[start..s.pos].clone(), line: s.line })
+        s.tokens.push(Token { text: source[start..s.pos].clone(), line: s.line, start, end: s.pos })
         if b == '{' { braces += 1 }
         if b == '}' {
             if braces == 0 && depth > 0 { return }
@@ -124,6 +135,7 @@ priv struct Parser {
     metadata_calls: u64 = 0
     preserve_syntax: bool = false
     query: bool = false
+    query_spans: Map<u64, SourceSpan> = Map.new()
     wildcard: u64 = 0
     pos: u64 = 0
     package_path: Vec<str> = []

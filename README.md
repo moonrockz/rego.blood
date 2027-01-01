@@ -151,9 +151,34 @@ including `[]` when a document is missing.
   false expression filters out the row.
 - `bindings` contains the variables bound by that solution. Wildcards and
   comprehension locals are private. Duplicate solutions are preserved.
-- The compact rows omit OPA's expression source text and locations. A strict
-  error in the query itself uses `query:LINE` in the CLI and module index
-  64 in the library. Module errors keep their original file and line.
+- A strict error in the query itself uses `query:LINE` in the CLI and module
+  index 64 in the library. Module errors keep their original file and line.
+
+### Source locations
+
+Use `--query-metadata`, `rego.Options { query_metadata: true }` or the
+playground's **Source locations** button to see which expression produced
+each value. This mode returns the array from OPA's `result` field and uses
+`[]` for no matches. It takes precedence over `query_results`.
+
+```sh
+blood run eval.main -- --query-metadata examples/gate.rego \
+  '  input.roles[1]' examples/request.json
+```
+
+```json
+[{
+  "expressions": [
+    {"value": "analyst", "text": "input.roles[1]", "location": {"row": 1, "col": 3}}
+  ]
+}]
+```
+
+Rows and columns start at 1 in the original query. Columns count Unicode
+code points, including one per tab. Each expression keeps its own location
+even if a later binding must run first. The text spans the first through
+last token, preserving internal whitespace and comments. Empty `bindings`
+are omitted in this mode. The default formats stay unchanged.
 
 ## Use from another Blood package
 
@@ -738,8 +763,8 @@ checks 73 structural matches, 38 grammar decisions, 10 complete syntax
 trees and 24 rejected policies. The [nested collection suite](conformance/nested_sets.py)
 compares 159 decisions, 10 strict diagnostics and 15 rejected policies for
 computed keys and set algebra. The [query suite](conformance/queries.py)
-compares 265 result sets, 147 scalar decisions, 8 strict diagnostics and
-42 rejections. Passing these cases establishes compatibility for the
+compares 315 result sets in both compact and metadata formats, 147 scalar
+decisions, 8 strict diagnostics and 42 rejections. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 using the original query text and fails on lost passes or unexpected decisions. The native CLI matches
 all 2,538 pinned cases in OPA 1.23.0, including 2,270 decisions and

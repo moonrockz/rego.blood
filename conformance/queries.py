@@ -1,4 +1,4 @@
-"""Compare complete Rego query results, including duplicates and bindings."""
+"""Compare compact and source-located queries with every OPA result row."""
 
 import json
 from pathlib import Path
@@ -84,6 +84,36 @@ ROWS = [
     'input.nums[i] = input.nums[j]; i < j', 'input.nums[_]; input.rows[_].name',
 ]
 
+# Compare original spans, not regenerated text. Include Unicode before a
+# later statement, multiline literals, nested comments and reordered terms.
+LOCATIONS = [
+    '  # first\n\t x := "café 🚀";   x  # trailing',
+    '  "🧑‍🚀";    "two";  3',
+    'x := "e\\u0301";\ty := "é"; [x, y]',
+    'a := `line one\nline two`; a',
+    '   `raw # ; "quotes"` ; true  ',
+    '  $"hello {input.name}"; 4',
+    '   $`hello {input.name}`; 4',
+    'name := "Ada"; $"{name}: {count(input.rows)}" # end',
+    ' # lead\r\n  a := 1\r\n\ta + 2  \r\n',
+    '  [1,\n  # inside\n  2] ; 4',
+    '\n  [x | some x in input.nums\n   x > 0] # end',
+    'some i;   input.nums[i];  input.nums[i]',
+    '   x + 1; x = 2; (x + 2)  ',
+    'x + 10 # deferred\n  x = input.nums[_]\n  x > 0',
+    '   not input.missing  with input as {"name": "Lin"}',
+    'every n in input.nums {\n  n >= 0\n}  ; true',
+    ' ((1 + 2))   ;  (true)  ',
+    'x := 1    y := 2    [x, y]',
+    'x := "semi; # text"; x # tail\n ; x',
+    '  1.00e+2; 0.25; -5',
+    'a := [1,2]; a [0]; a[0]',
+    'data.app.auth.obj ["name"]; data.app.auth.obj["name"]',
+    'data.config.limit (2); input.nums (3)',
+    'x := input.name; x   (42)',
+    'x := 1; x  +   1; (x+1)',
+]
+
 STRICT = ['false; 1/0', 'true\n1 % 0', '1 / 0 with input as 1', 'n := input.nums[_]\n10 / n']
 
 REJECT = [
@@ -125,9 +155,14 @@ def compare(binary, module, request, data, extra, query, *, scalar=False, reject
         return
     assert ref.returncode == 0, (query, ref.stdout, ref.stderr)
     assert actual.returncode == 0, (query, actual.stderr)
+    rows = decode(ref.stdout).get('result', [])
+    located = command(binary, '--query-metadata', *blood)
+    assert located.returncode == 0, (query, located.stderr)
+    assert canonical(rows, True) == canonical(decode(located.stdout), True), (
+        query, canonical(rows), located.stdout)
     expected = [{'expressions': [e['value'] for e in row['expressions']],
                  'bindings': row.get('bindings', {})}
-                for row in decode(ref.stdout).get('result', [])]
+                for row in rows]
     # Solutions are unordered. Expression order, array order and multiplicity matter.
     assert canonical(expected, True) == canonical(decode(actual.stdout), True), (
         query, canonical(expected), actual.stdout)
@@ -149,7 +184,7 @@ def main(binary, root):
     data = root / 'data.json'
     data.write_text('{"config":{"limit":1}}')
     for linked in [None, extra]:
-        for query in VALUES + ROWS:
+        for query in VALUES + ROWS + LOCATIONS:
             compare(binary, module, request, data, linked, query, scalar=query in VALUES)
         for query in STRICT:
             compare(binary, module, request, data, linked, query, strict=True)
@@ -158,7 +193,7 @@ def main(binary, root):
         for query in ['input', 'not input', 'input with input as null']:
             compare(binary, module, None, data, linked, query, scalar=True)
     compare(binary, module, request, data, extra, 'data.other.limit + 1', scalar=True)
-    print(f'{2 * (len(VALUES) + len(ROWS) + 3) + 1} OPA query result sets, '
+    print(f'{2 * (len(VALUES) + len(ROWS) + len(LOCATIONS) + 3) + 1} OPA query result sets in both formats, '
           f'{2 * (len(VALUES) + 3) + 1} scalar decisions, '
           f'{2 * len(STRICT)} strict diagnostics and {2 * len(REJECT)} rejections matched')
 

@@ -3,12 +3,10 @@ namespace rego
 priv struct SourceComment { offset: u64, row: u64, text: str }
 
 priv fn syntax_comment(c: SourceComment, source: str, filename: str) -> std.json.Value {
-    let start = c.offset
-    while start > 0 && source.byte(start - 1) != '\n' { start -= 1 }
     let location = std.json.object()
     location.push("file", string(filename))
     location.push("row", std.json.Value.from_u64(c.row))
-    location.push("col", std.json.Value.from_u64(1 + std.text.char_count(source[start..c.offset])))
+    location.push("col", std.json.Value.from_u64(source_column(source, c.offset)))
     let comment = std.json.object()
     comment.push("Location", location.finish())
     comment.push("Text", string(std.enc.base64_str(std.bytes.of_str(c.text).view_of(), .Standard)))

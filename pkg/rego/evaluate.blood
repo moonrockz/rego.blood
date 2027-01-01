@@ -448,7 +448,7 @@ priv fn query_value(policy: Policy, query: str, input: Option<std.json.Value>, d
     if input_term.is_none() && input is .Some(doc) { check_document(doc, 0)? }
     check_document(data, 0)?
     let state = Evaluation { input: input.clone(), input_term, data: data.clone(), remaining: options.budget, options }
-    if options.query_results || !document_path(query) { return expression_query(policy, mut state, query)? }
+    if options.query_results || options.query_metadata || !document_path(query) { return expression_query(policy, mut state, query)? }
     let prefix = if policy.roots.is_empty() { "data.${policy.package_name}." } else { "data." }
     let package_query = policy.roots.is_empty() && query != "data" && prefix.starts_with("$query.")
     if query != "data" && !package_query {

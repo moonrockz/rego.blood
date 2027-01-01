@@ -11,7 +11,7 @@ priv fn query_seed() -> Option<[u8; 16]> needs { std.sys.Random } {
     .Some(seed)
 }
 
-priv fn run(args: Vec<str>, strict: bool, merge: bool, term: bool, test_sleep: bool, rows: bool) -> str needs { rego.RsaSigner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rego.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn run(args: Vec<str>, strict: bool, merge: bool, term: bool, test_sleep: bool, rows: bool, metadata: bool) -> str needs { rego.RsaSigner, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { rego.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
     let policy = if args.len() > 4 || merge {
         let sources: Vec<str> = [read(args[0])?]
         if args.len() > 4 { for i in 4..args.len() { sources.push(read(args[i])?) } }
@@ -24,7 +24,8 @@ priv fn run(args: Vec<str>, strict: bool, merge: bool, term: bool, test_sleep: b
     let ground = if term { read(args[2])? } else { "" }
     let options = rego.Options {
         random_seed: query_seed(), now_ns: .Some(std.time.wall_ns()),
-        strict_builtin_errors: strict, detailed_conflicts: true, merge_base_data: merge, query_results: rows
+        strict_builtin_errors: strict, detailed_conflicts: true, merge_base_data: merge,
+        query_results: rows, query_metadata: metadata
     }
     // OPA registers test.sleep only in its test runner. Replay the pure
     // evaluation after each requested delay with identical host inputs.
@@ -56,9 +57,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     let merge = false
     let term = false
     let rows = false
+    let metadata = false
     let test_sleep = false
     while !args.is_empty() {
         if args[0] == "--strict-builtin-errors" { strict = true }
+        else if args[0] == "--query-metadata" { metadata = true }
         else if args[0] == "--query-results" { rows = true }
         else if args[0] == "--test-sleep" { test_sleep = true }
         else if args[0] == "--input-term" { term = true }
@@ -67,11 +70,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         args = args.slice(1, args.len())
     }
     if args.len() < 3 || (term && args[2] == "--no-input") {
-        std.sys.Stdio.eprintln("Usage: eval [--query-results] [--strict-builtin-errors] [--merge-base-data] [--input-term] [--test-sleep] POLICY.rego QUERY (INPUT_FILE|--no-input) [DATA.json [MORE.rego ...]]")
+        std.sys.Stdio.eprintln("Usage: eval [--query-results] [--query-metadata] [--strict-builtin-errors] [--merge-base-data] [--input-term] [--test-sleep] POLICY.rego QUERY (INPUT_FILE|--no-input) [DATA.json [MORE.rego ...]]")
         return 2
     }
     let output = provide { rego_openssl.Crypto, rego_openssl.Live } {
-        run(args, strict, merge, term, test_sleep, rows)?
+        run(args, strict, merge, term, test_sleep, rows, metadata)?
     } catch {
         rego.Error.Evaluation { code, message, module_index, line } => {
             if module_index == 64 {

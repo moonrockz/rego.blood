@@ -16,8 +16,17 @@ priv fn body(mut p: Parser, end: str, depth: u64) -> Vec<Step> fails { Error } {
     loop {
         if steps.len() / 2 >= 64 { fail invalid(line(p), "Rule body too long") }
         // Location markers are metadata, not evaluated statements.
+        let first = p.pos
         steps.push(.At(line(p)))
         steps.push(statement(mut p, depth)?)
+        if end.is_empty() {
+            // Index by the original step, before safety reorders statements
+            // and removes declarations. Nested bodies have their own end token.
+            let token = p.tokens[first]
+            p.query_spans.insert(steps.len() - 1, SourceSpan {
+                line: token.line, start: token.start, end: p.tokens[p.pos - 1].end
+            })
+        }
         if take(mut p, end) { break }
         // Top-level queries also accept whitespace between expressions.
         if end.is_empty() { let _ = take(mut p, ";") }
@@ -100,11 +109,17 @@ priv fn braced(mut p: Parser, depth: u64) -> Expr fails { Error } {
     .Apply("#object", entries)
 }
 
+// A space can start the next query expression, e.g. x := 1 [x].
+// A subscript or argument list must touch the term it belongs to.
+priv fn query_gap(p: Parser) -> bool {
+    p.query && p.tokens[p.pos - 1].end != p.tokens[p.pos].start
+}
+
 // A string subscript can select a package or document just like a dotted
 // field. Leave computed keys and keys containing dots for ordinary indexing
 // once a virtual document has been identified.
 priv fn static_field(mut p: Parser, joined: bool = false) -> Option<str> fails { Error } {
-    if line(p) != p.tokens[p.pos - 1].line { return .None }
+    if query_gap(p) || line(p) != p.tokens[p.pos - 1].line { return .None }
     if take(mut p, ".") { return .Some(field_name(mut p)?) }
     if peek(p) != "[" || !p.tokens[p.pos + 1].text.starts_with("\"") || p.tokens[p.pos + 2].text != "]" { return .None }
     let value = std.json.Value.parse(p.tokens[p.pos + 1].text) catch {
@@ -197,7 +212,7 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
         let .Some(root) = static_field(mut p)? else { return .Qualified("@") }
         if !p.roots.contains(root) { return .Apply("data-index", [.Name("data"), .Literal(string(root))]) }
         name = static_suffix(mut p, "@$root")?
-        if peek(p) != "(" { return .Qualified(name) }
+        if query_gap(p) || peek(p) != "(" { return .Qualified(name) }
     } else if name == "data" {
         let .Some(root) = static_field(mut p)? else {
             expect(mut p, "[")?
@@ -231,7 +246,7 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
             if peek(p) != "(" { return .Qualified(name) }
         }
     }
-    if !take(mut p, "(") { return .Name(name) }
+    if query_gap(p) || !take(mut p, "(") { return .Name(name) }
     let args = arguments(mut p, ")", depth)?
     if name == "set" && args.is_empty() { return .Apply("set", []) }
     if name == "rego.metadata.rule" || name == "rego.metadata.chain" { p.metadata_calls += 1 }
@@ -250,7 +265,7 @@ priv fn term(mut p: Parser, depth: u64) -> Expr fails { Error } {
     let expr = atom(mut p, depth)?
     let external = expr is .Apply(op, _) && op == "data-index"
     let level = depth
-    while line(p) == p.tokens[p.pos - 1].line && (peek(p) == "." || peek(p) == "[") {
+    while !query_gap(p) && line(p) == p.tokens[p.pos - 1].line && (peek(p) == "." || peek(p) == "[") {
         level += 1
         if level > 48 { fail invalid(line(p), "Reference too deep") }
         let key = if take(mut p, ".") {
@@ -264,7 +279,7 @@ priv fn term(mut p: Parser, depth: u64) -> Expr fails { Error } {
         }
         expr = .Apply(if external { "data-index" } else { "index" }, [expr, key])
     }
-    if p.query && external && peek(p) == "(" { fail invalid(line(p), "Unknown function in base data") }
+    if p.query && external && !query_gap(p) && peek(p) == "(" { fail invalid(line(p), "Unknown function in base data") }
     expr
 }
 

@@ -113,8 +113,11 @@ neither OPA nor Python.
   JSON output of both `{1}` and `[1]` is `[1]`. The runner reports each
   failing case with its policy. [Blood tests](../pkg/rego/typed_collections_tests.blood)
   independently pin the access decisions and type checks without OPA.
-- [queries.py](queries.py) compares 265 complete result sets with `opa eval`.
-  It checks expression values, variable bindings and duplicate solutions
+- [queries.py](queries.py) compares 315 complete result sets with `opa eval`.
+  Each runs in both compact and metadata modes. The latter compares every
+  expression object, including its original text and one-based row and column,
+  directly against OPA. Cases cover Unicode, tabs, CRLF, raw and interpolated
+  strings, comments inside expressions, reordered expressions and duplicate solutions
   across single and linked modules. A further 147 calls check the default
   scalar decision interface. Eight strict errors must match by query line,
   code and message. Both parsers or compilers must reject 42 invalid queries.

@@ -80,7 +80,18 @@ priv fn capture_query(step: Step, slot: str, scope: Scope) -> Step {
     step.clone()
 }
 
-priv fn query_rule(policy: Policy, source: str, rows: bool) -> Rule fails { Error } {
+// Slice the input once per expression. Values and bindings may vary across
+// solutions, while the text and coordinates always refer to the same query.
+priv fn located_expression(move value: Expr, source: str, span: SourceSpan) -> Expr {
+    let location = std.json.object()
+    location.push("row", std.json.Value.from_u64(span.line))
+    location.push("col", std.json.Value.from_u64(source_column(source, span.start)))
+    .Object(["value", "text", "location"], [
+        value, .Literal(string(source[span.start..span.end].clone())), .Literal(location.finish())
+    ])
+}
+
+priv fn query_rule(policy: Policy, source: str, options: Options) -> Rule fails { Error } {
     let p = module_parser(source)?
     p.query = true
     p.package_path = policy.package_name.split(".")
@@ -137,17 +148,27 @@ priv fn query_rule(policy: Policy, source: str, rows: bool) -> Rule fails { Erro
         }
     }
     let head = expressions[0].clone()
-    if rows || sequence {
+    let rows = options.query_results || options.query_metadata || sequence
+    if options.query_metadata {
+        // Keep the filters above on the original values, including false.
+        for i in 0..expressions.len() {
+            let span = p.query_spans.get(scope.query_order[i]) ?? fail .Format
+            expressions[i] = located_expression(expressions[i].clone(), source, span)
+        }
+    }
+    if options.query_metadata && names.is_empty() {
+        head = .Object(["expressions"], [.Array(expressions)])
+    } else if rows {
         let bindings: Vec<Expr> = []
         for name in names { bindings.push(.Name(name.clone())) }
         head = .Object(["expressions", "bindings"], [.Array(expressions), .Object(names, bindings)])
     }
     // 0..63 are module indices. A query has its own source line numbers.
-    Rule { name: "#query", module_index: 64, line: scope.line, partial: rows || sequence, fallback: false, head, body: compiled }
+    Rule { name: "#query", module_index: 64, line: scope.line, partial: rows, fallback: false, head, body: compiled }
 }
 
 priv fn expression_query(policy: Policy, mut state: Evaluation, source: str) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
-    let rule = query_rule(policy, source, state.options.query_results)?
+    let rule = query_rule(policy, source, state.options)?
     let answers = Answers { name: rule.name.clone(), partial: rule.partial, sequence: true }
     solve(policy, mut state, rule, 0, Bindings {}, mut answers, 0)?
     if rule.partial { return .Some(array(answers.values)) }

@@ -2,7 +2,7 @@ Package {
     name: "rego_openssl"
     version: "0.1.0"
     caps: []
-    deps: [Dep { name: "rego", source: .Path { path: "../rego" } }]
+    deps: [Dep { name: "rego" }]
     ffi: Ffi {
         symbols: ["rego_openssl_sign"]
         common: Link { c_sources: ["sign.c"], libs: ["crypto"] }

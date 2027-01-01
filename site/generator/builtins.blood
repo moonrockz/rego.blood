@@ -140,7 +140,7 @@ result := sort(required - {"team"})"#
                 ("object.union(a, b)", "Merge recursively. A conflicting leaf in b wins."),
                 ("object.union_n(objects)", "Merge an array of objects from left to right."),
                 ("object.subset(a, b)", "Test whether a contains b. For arrays, b must occur as a contiguous sequence."),
-                ("walk(doc, [path, value])", "Bind each path and value, including the root at []. Use a pattern to select just the nodes you need.")
+                ("walk(doc, [path, value])", "Bind each path and value, including the root at []. A set member is its own path segment. Use a pattern to select just the nodes you need.")
             ]
             example: r#"doc := {"rows": [{"id": 7}, {"id": 8}]}
 result := [id | walk(doc, [["rows", _, "id"], id])]"#
@@ -218,6 +218,20 @@ result := [id | walk(doc, [["rows", _, "id"], id])]"#
             example: r#"doc := {"job": {"id": 42, "owner": "ops"}}
 result := json.filter(doc, ["/job/id"])"#
             result: r#"{"job": {"id": 42}}"#
+        },
+        Topic {
+            id: "patch", title: "JSON Patch"
+            entries: [
+                ("json.patch(doc, operations)", "Apply add, remove, replace, move, copy and test in order to a copy of doc. Use JSON Pointer strings or arrays of path segments. A dash appends to an array. A set member must equal its key. Invalid edits yield undefined or a strict diagnostic. Blood tests the updated array after removal, which can differ from OPA 1.23.0. Removing the root is unsupported.")
+            ]
+            example: r#"doc := {"roles": {"ops", "qa"}, "log": []}
+changed := json.patch(doc, [
+    {"op": "test", "path": "/roles/qa", "value": "qa"},
+    {"op": "remove", "path": "/roles/qa"},
+    {"op": "add", "path": ["log", "-"], "value": "revoked"}
+])
+result := [is_set(changed.roles), changed.roles, changed.log]"#
+            result: r#"[true, ["ops"], ["revoked"]]"#
         },
         Topic {
             id: "graphql", title: "GraphQL"
@@ -377,7 +391,8 @@ result := "reader" in graph.reachable(roles, ["admin"])"#
                 ("time.add_date(ns, years, months, days)", "Shift a UTC calendar date and return nanoseconds."),
                 ("time.diff(a, b)", "Return the difference in years, months, days, hours, minutes and seconds."),
                 ("time.now_ns()", "Return the Unix timestamp in nanoseconds supplied by Options.now_ns or the example CLI. In the playground, use a with replacement."),
-                ("http.send(request)", "Requires a with replacement. The evaluator makes no HTTP requests.")
+                ("opa.runtime()", "Return an empty object in this embedded evaluator. Use with to provide a runtime document. The engine never reads environment variables."),
+                ("http.send(request)", "Requires a with replacement. The evaluator makes no HTTP requests. Strict mode checks unmocked requests for unknown or missing fields.")
             ]
             example: r#"result := time.date(now) if {
     now := time.now_ns() with time.now_ns as 0

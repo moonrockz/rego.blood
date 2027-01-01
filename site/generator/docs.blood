@@ -44,7 +44,7 @@ priv fn start(mut v: web.View<()>) {
             v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
             v.text(" and Git. Create a library package or skip the first two lines in an existing project. The revision below includes the Rego features in the reference.")
         }
-        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev 21c66edd4977896a4709198058dd49b834bc9cd6 --path pkg/rego")
+        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev 2df6d1e986ee1d796d6f0f8c344a9d6a220dfedd --path pkg/rego")
         v.p { v => v.text("Commit package.blood and package.lock together. The evaluator needs no host capabilities. Your app decides where the policy and JSON come from.") }
         v.h2 { v => v.text("2. Test a decision") }
         v.p { v => v.text("Save this test beside package.blood. Change the namespace if your package has a different name.") }
@@ -110,6 +110,16 @@ roles[team].members contains user if {
 roles.ops.members contains "Ada""#)
     snippet(mut v, "input.json", r#"{"ops":["Ada","Sue"],"qa":["Ali"]}"#)
     v.p { v => v.text("Query data.teams.roles.ops.members to get [\"Ada\",\"Sue\"]. A set keeps each user once. Query data.teams.roles.ops.members.Sue to get \"Sue\". Two unequal complete values at one path raise a conflict. Read nested fields directly to preserve key types and set membership.") }
+    v.h3(id: "computed-sets") { v => v.text("Working with computed sets") }
+    v.p { v => v.text("A comprehension keeps each distinct value once. Pass the set to a function and store it inside an object. When walk visits a member, its path contains the member itself. Query data.demo.result to see the difference between a set and a sorted array.") }
+    snippet(mut v, "sets.rego", r#"package demo
+
+roles := {r | some r in ["ops", "qa", "ops"]}
+wrap(xs) := {"roles": xs}
+doc := wrap(roles)
+paths := [p | walk(doc, [p, v]); is_string(v)]
+result := [is_set(doc.roles), is_array(sort(doc.roles)), paths]
+# [true, true, [["roles", "ops"], ["roles", "qa"]]]"#)
     v.h3(id: "composite-keys") { v => v.text("Matching composite keys") }
     v.p { v => v.text("A pattern inside brackets binds the unknown fields of a key. This policy matches two-element arrays whose second element is 2. A set with the same numbers has a different type and does not match.") }
     snippet(mut v, "pairs.rego", r#"package pairs
@@ -156,7 +166,7 @@ preview := result if {
         v.text(" also checks expiration and inherited roles.")
     }
     snippet(mut v, "input.json", r#"{"ip":"198.51.100.1"}"#)
-    v.p { v => v.text("A with replacement applies only to the modified statement. Use a value or a function with the same number of parameters. The replacement can call the original. Use Options.now_ns to supply time.now_ns for the whole evaluation. The example CLI supplies the current time. The evaluator has no network access, so http.send requires a replacement.") }
+    v.p { v => v.text("A with replacement applies only to the modified statement. Use a value or a function with the same number of parameters. A replacement function sees the original built-ins. You can replace a set with an array for one statement, and the next statement sees the original set. Use Options.now_ns to supply time.now_ns for the whole evaluation. The example CLI supplies the current time. The evaluator has no network access, so http.send requires a replacement.") }
     v.h3 { v => v.text("Check a CPU limit") }
     snippet(mut v, "cpu.rego", r#"package workload
 
@@ -184,9 +194,9 @@ allow if {
     v.p { v => v.text("Input and base data support up to 64 levels of JSON nesting. Evaluation depth is limited to 128. CIDR expansion stops at 65,536 addresses or the remaining budget, whichever comes first.") }
     v.p { v => v.text("The engine accepts up to 64 modules, 64 KiB per module, 1 MiB of combined source and 64 statements per body. The playground accepts one module. Steps count branches, expression visits, range elements and deduplication. Bound input sizes and use trusted policies. The budget does not cap memory or elapsed time.") }
     v.p { v => v.text("Numbers support up to 4,096 significant digits and normalized exponents from −32,768 to 32,768. Aligning operands can add up to 4,096 zeros. Regex patterns support up to 4,096 bytes and 32 captures. Named groups, Unicode properties and POSIX classes are unsupported.") }
-    v.p { v => v.text("The current subset excludes arbitrary nested sets and general two-way unification. Functions accept JSON arguments and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
+    v.p { v => v.text("The current subset excludes arbitrary nested sets and general two-way unification. Functions accept JSON values and sets and support named, wildcard, literal and structural parameters. The playground compiles the Blood evaluator to WebAssembly. It does not implement the OPA Wasm ABI.") }
     v.p { v => v.text("GraphQL parsing charges one step per source byte and allows 24 levels of nesting below a root selection, value or type. Validation costs additional steps. Pass query text when using fragments. Introspection beyond __typename, some field merging rules and diagnostic messages remain incomplete.") }
-    v.p { v => v.text("The current baseline matches 2,416 of 2,538 upstream Rego v1 cases from OPA 1.23.0. This includes 2,161 decision cases and 255 expected errors. The evaluator rejects 122 others. The runner executes every case.") }
+    v.p { v => v.text("The current baseline matches 2,454 of 2,538 upstream Rego v1 cases from OPA 1.23.0. This includes 2,196 decision cases and 258 expected errors. The evaluator rejects 84 others. The runner executes every case.") }
     v.p { v =>
         v.text("Compare your policy with OPA before adoption. See the ")
         v.link("$REPO/tree/main/conformance") { v => v.text("compatibility checks") }

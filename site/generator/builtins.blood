@@ -32,6 +32,9 @@ priv fn builtins(mut v: web.View<()>) {
             }
             for group in groups {
                 v.h2(id: group.id) { v => v.text(group.title) }
+                if group.id == "jwt" || group.id == "crypto" {
+                    v.p { v => v.text("Experimental. Blood’s cryptography is unaudited. Use test data only. Keep real keys and tokens out of the playground and do not use these functions for production authentication.") }
+                }
                 v.el("dl", class: "definitions builtin-list") { v =>
                     for (call, meaning) in group.entries {
                         let name = call.split("(")[0].clone()
@@ -228,6 +231,44 @@ result := [graphql.is_valid("{ release(id: 7) }", schema),
             result: "[true, false]"
         },
         Topic {
+            id: "jwt", title: "JSON Web Tokens"
+            entries: [
+                ("io.jwt.decode(token)", "Return [header, claims, signatureHex] without verifying authenticity. Never authorize from this result. Nested JWTs unwrap up to eight layers."),
+                ("io.jwt.decode_verify(token, constraints)", "Return [true, header, claims] on success or [false, {}, {}] for a failed signature or claim. Use secret for HMAC or cert for an Ed25519 public key. Pin alg, iss and aud. The time constraint is Unix nanoseconds and overrides Options.now_ns. Token exp and nbf use seconds. Missing required time raises UnmockedBuiltin."),
+                ("io.jwt.verify_hs256(token, secret)", "Check the HMAC-SHA-256 signature only. Use decode_verify for claim checks."),
+                ("io.jwt.verify_hs384(token, secret)", "Check the HMAC-SHA-384 signature only."),
+                ("io.jwt.verify_hs512(token, secret)", "Check the HMAC-SHA-512 signature only."),
+                ("io.jwt.verify_eddsa(token, cert)", "Check the Ed25519 signature with a PEM public key, JWK or JWK set supplied as text. X.509 certificates, RSA and ECDSA remain unsupported."),
+                ("io.jwt.encode_sign(header, payload, key)", "Serialize objects with sorted keys and sign with an octet or Ed25519 private JWK. Supported algorithms are HS256, HS384, HS512 and EdDSA."),
+                ("io.jwt.encode_sign_raw(header, payload, key)", "Sign the supplied header and payload strings exactly as written, including whitespace. Supply the JWK as JSON text.")
+            ]
+            example: r#"# Disposable test data only
+secret := "example-1234567890-abcdef-1234567890"
+key := {"kty": "oct", "k": base64url.encode_no_pad(secret)}
+token := io.jwt.encode_sign({"alg": "HS256"}, {"exp": 60}, key)
+valid_at(t) := io.jwt.decode_verify(token, {
+    "alg": "HS256", "secret": secret, "time": t
+})[0]
+result := [valid_at(59000000000), valid_at(60000000000)]"#
+            result: "[true, false]"
+        },
+        Topic {
+            id: "crypto", title: "Digests and HMAC"
+            entries: [
+                ("crypto.sha256(text)", "Return the SHA-256 digest of the UTF-8 bytes in lowercase hexadecimal."),
+                ("crypto.sha1(text)", "Return a hexadecimal SHA-1 digest for legacy compatibility."),
+                ("crypto.md5(text)", "Return a hexadecimal MD5 digest for legacy compatibility."),
+                ("crypto.hmac.sha256(text, key)", "Compute HMAC-SHA-256 over the UTF-8 message with the supplied key and return lowercase hexadecimal."),
+                ("crypto.hmac.sha512(text, key)", "Return HMAC-SHA-512 in hexadecimal."),
+                ("crypto.hmac.sha1(text, key)", "Return HMAC-SHA-1 for legacy compatibility."),
+                ("crypto.hmac.md5(text, key)", "Return HMAC-MD5 for legacy compatibility."),
+                ("crypto.hmac.equal(a, b)", "Compare two strings byte for byte using the Blood constant-time equality function.")
+            ]
+            example: r#"digest := crypto.sha256("abc")
+result := [count(digest), substring(digest, 0, 8)]"#
+            result: r#"[64, "ba7816bf"]"#
+        },
+        Topic {
             id: "identifiers", title: "UUIDs"
             entries: [
                 ("uuid.parse(text)", "Read the variant and version from a canonical, compact, wrapped or URN UUID. Versions 1 and 2 also expose the timestamp, node and clock sequence. Malformed strings yield undefined.")
@@ -277,7 +318,7 @@ result := "reader" in graph.reachable(roles, ["admin"])"#
                 ("time.weekday(ns)", "Return the English weekday name in UTC."),
                 ("time.add_date(ns, years, months, days)", "Shift a UTC calendar date and return nanoseconds."),
                 ("time.diff(a, b)", "Return the difference in years, months, days, hours, minutes and seconds."),
-                ("time.now_ns()", "Requires a with replacement. The evaluator has no host clock."),
+                ("time.now_ns()", "Return the Unix timestamp in nanoseconds supplied by Options.now_ns or the example CLI. In the playground, use a with replacement."),
                 ("http.send(request)", "Requires a with replacement. The evaluator makes no HTTP requests.")
             ]
             example: r#"result := time.date(now) if {

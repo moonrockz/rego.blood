@@ -154,6 +154,7 @@ test "absent input differs from null" {
             v.p { v => v.text("Use rego.Options to select diagnostics for an individual evaluation. The input is optional, just as it is for evaluate_optional.") }
             definitions(mut v, [
                 ("budget: u64", "Defaults to 100,000 steps. A fresh budget applies to each call."),
+                ("now_ns: Option<i64>", "Defaults to .None. Supply .Some(instant) with Unix nanoseconds for time.now_ns() and JWT time checks throughout this evaluation. An explicit JWT time constraint takes precedence."),
                 ("strict_builtin_errors: bool", "Defaults to false. Enable it to report supported built-in errors, such as dividing by zero, instead of returning undefined."),
                 ("detailed_conflicts: bool", "Defaults to false. Enable it for eval_conflict_error diagnostics instead of Conflict(name).")
             ])
@@ -211,7 +212,8 @@ priv fn errors(mut v: web.View<()>) {
         ("Format", "Check the formatting verb, argument types and argument count in sprintf."),
         ("UnsupportedNumber(str)", "Check decimal bounds and division. A nonterminating quotient such as 1 / 3 exceeds the supported representation."),
         ("UnsupportedRegex", "Simplify the pattern to the supported regex syntax. Many malformed patterns instead produce undefined."),
-        ("UnmockedBuiltin(str)", "Replace time.now_ns or http.send with a scoped with clause, or pass the value as input."),
+        ("UnsupportedJwt(str)", "Check the token algorithm and key format. The evaluator supports HS256, HS384, HS512 and Ed25519."),
+        ("UnmockedBuiltin(str)", "Supply Options.now_ns or an explicit JWT time constraint for time checks. Use a scoped with replacement for http.send or time.now_ns."),
         ("UnsupportedTimeZone(str)", "Use UTC for calendar operations."),
         ("UnsupportedTimeLayout(str)", "Choose an RFC 3339 layout for time.parse_ns.")
     ])

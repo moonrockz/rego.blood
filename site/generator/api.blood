@@ -245,10 +245,11 @@ priv fn errors(mut v: web.View<()>) {
         ("Limit", "Check source size, nesting, collection expansion and the remaining evaluation budget. Increasing the budget cannot lift a fixed engine limit."),
         ("Format", "Check the formatting verb, argument types and argument count in sprintf."),
         ("UnsupportedNumber(str)", "Check decimal bounds and division. A nonterminating quotient such as 1 / 3 exceeds the supported representation."),
+        ("UnsupportedSchema(str)", "Check the named JSON Schema keyword. References, format checks, tuple items and schema combinators are unavailable."),
         ("UnsupportedRegex", "Simplify the pattern to the supported regex syntax. Many malformed patterns instead produce undefined."),
         ("UnsupportedJwt(str)", "Check the token algorithm and key format. The evaluator supports HS256, HS384, HS512 and Ed25519."),
         ("UnmockedBuiltin(str)", "Supply Options.now_ns or an explicit JWT time constraint for time checks. Use a scoped with replacement for http.send or time.now_ns."),
-        ("UnsupportedTimeZone(str)", "Use UTC for calendar operations."),
-        ("UnsupportedTimeLayout(str)", "Choose an RFC 3339 layout for time.parse_ns.")
+        ("UnsupportedTimeZone(str)", "Supply UTC or a name in IANA tzdata 2026f. The host-specific Local zone is unavailable."),
+        ("UnsupportedTimeLayout(str)", "Use a named format or a Go reference-time layout with at most nine fractional digits.")
     ])
 }

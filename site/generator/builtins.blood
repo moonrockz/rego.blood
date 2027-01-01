@@ -182,6 +182,7 @@ result := [id | walk(doc, [["rows", _, "id"], id])]"#
             id: "patterns", title: "Patterns and versions"
             entries: [
                 ("regex.is_valid(pattern)", "Check whether the pattern parses."),
+                ("regex.globs_match(a, b)", "Check whether two patterns overlap. Use a dot for any character, bracketed sets or ranges, backslash escapes and postfix * or +. A question mark is literal."),
                 ("regex.match(pattern, text)", "Search for a match. Use ^ and $ to anchor the whole string."),
                 ("regex.find_n(pattern, text, n)", "Return up to n matches. Use −1 for all matches."),
                 ("regex.find_all_string_submatch_n(pattern, text, n)", "Return rows containing each match followed by its numbered captures."),
@@ -218,6 +219,20 @@ result := [id | walk(doc, [["rows", _, "id"], id])]"#
             example: r#"doc := {"job": {"id": 42, "owner": "ops"}}
 result := json.filter(doc, ["/job/id"])"#
             result: r#"{"job": {"id": 42}}"#
+        },
+        Topic {
+            id: "schema", title: "JSON Schema"
+            entries: [
+                ("json.verify_schema(schema)", "Check a schema supplied as an object or JSON text. Returns [true, null] on success or [false, message] for an invalid schema."),
+                ("json.match_schema(doc, schema)", "Validate an object or JSON text and return [valid, errors]. Each issue has field, type, desc and error. Supports types, properties, required fields, additional properties, array items, uniqueness, bounds, patterns, enum and const. Unsupported keywords such as $$ref raise UnsupportedSchema. The evaluator never fetches schemas.")
+            ]
+            example: r#"schema := {
+    "required": ["id"],
+    "properties": {"id": {"type": "integer", "minimum": 1}}
+}
+check := json.match_schema({"id": 0}, schema)
+result := [check[0], check[1][0].field, check[1][0].type]"#
+            result: r#"[false, "id", "number_gte"]"#
         },
         Topic {
             id: "patch", title: "JSON Patch"
@@ -380,16 +395,25 @@ result := "reader" in graph.reachable(roles, ["admin"])"#
             result: "true"
         },
         Topic {
+            id: "calendar", title: "Calendar and time zones"
+            entries: [
+                ("time.format(value)", "Format Unix nanoseconds in UTC, [ns, zone] or [ns, zone, layout]. Defaults to RFC3339Nano. Use an IANA name such as America/New_York. Native and browser builds include the same 598 names from tzdata 2026f."),
+                ("time.parse_ns(layout, text)", "Parse common Go reference-time layouts or ANSIC, UnixDate, RubyDate, RFC822, RFC822Z, RFC850, RFC1123, RFC1123Z, RFC3339 and RFC3339Nano. Prefer numeric offsets to ambiguous abbreviations."),
+                ("time.date(value)", "Return [year, month, day] for Unix nanoseconds in UTC or [ns, zone]."),
+                ("time.clock(value)", "Return [hour, minute, second] for Unix nanoseconds in UTC or [ns, zone]."),
+                ("time.weekday(value)", "Return the English weekday for Unix nanoseconds in UTC or [ns, zone]."),
+                ("time.add_date(value, years, months, days)", "Shift a local calendar date and return Unix nanoseconds. Adding one day across a daylight-saving transition can span 23 or 25 hours."),
+                ("time.diff(a, b)", "Return years, months, days, hours, minutes and seconds between the instants in the first operand’s zone.")
+            ]
+            example: r#"stamp := time.parse_ns("2006-01-02", "1970-01-01")
+result := time.format([stamp, "America/New_York", "RFC3339"])"#
+            result: r#""1969-12-31T19:00:00-05:00""#
+        },
+        Topic {
             id: "time", title: "Time and overrides"
             entries: [
                 ("time.parse_rfc3339_ns(text)", "Parse an RFC 3339 instant as nanoseconds since the Unix epoch."),
-                ("time.parse_ns(layout, text)", "Parse an instant with a supported RFC 3339 layout."),
                 ("time.parse_duration_ns(text)", "Convert a duration such as 1h30m to nanoseconds."),
-                ("time.date(ns)", "Return [year, month, day] in UTC."),
-                ("time.clock(ns)", "Return [hour, minute, second] in UTC."),
-                ("time.weekday(ns)", "Return the English weekday name in UTC."),
-                ("time.add_date(ns, years, months, days)", "Shift a UTC calendar date and return nanoseconds."),
-                ("time.diff(a, b)", "Return the difference in years, months, days, hours, minutes and seconds."),
                 ("time.now_ns()", "Return the Unix timestamp in nanoseconds supplied by Options.now_ns or the example CLI. In the playground, use a with replacement."),
                 ("opa.runtime()", "Return an empty object in this embedded evaluator. Use with to provide a runtime document. The engine never reads environment variables."),
                 ("http.send(request)", "Requires a with replacement. The evaluator makes no HTTP requests. Strict mode checks unmocked requests for unknown or missing fields.")

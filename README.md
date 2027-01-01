@@ -223,6 +223,7 @@ unsupported calls still return undefined or a library-specific error.
 | GraphQL | `graphql.parse_query`, `graphql.parse_schema`, `graphql.parse`, `graphql.is_valid`, `graphql.schema_is_valid` and `graphql.parse_and_verify` |
 | Graphs | `graph.reachable` and `graph.reachable_paths` with string vertices |
 | AWS | `providers.aws.sign_req(request, config, time_ns)` for offline Signature Version 4 request signing |
+| RSA verification | `io.jwt.verify_rs256`, `io.jwt.verify_rs384`, `io.jwt.verify_rs512`, `io.jwt.verify_ps256`, `io.jwt.verify_ps384`, `io.jwt.verify_ps512` |
 | Tokens | `io.jwt.decode`, `io.jwt.decode_verify`, `io.jwt.verify_hs256`, `io.jwt.verify_hs384`, `io.jwt.verify_hs512`, `io.jwt.verify_eddsa`, `io.jwt.encode_sign`, `io.jwt.encode_sign_raw` |
 | Digests | `crypto.md5`, `crypto.sha1`, `crypto.sha256`, `crypto.hmac.md5`, `crypto.hmac.sha1`, `crypto.hmac.sha256`, `crypto.hmac.sha512`, `crypto.hmac.equal` |
 | Time | `time.now_ns`, `time.date`, `time.clock`, `time.weekday`, `time.diff`, `time.add_date`, `time.parse_duration_ns`, `time.parse_rfc3339_ns` and RFC 3339 layouts for `time.parse_ns` |
@@ -298,12 +299,22 @@ invalid patterns generally yield undefined, or false for `regex.is_valid`.
 `io.jwt.decode` reads unverified data. The `verify_*` functions check signatures
 only. For claim checks use `io.jwt.decode_verify` and require a true first
 element. Pin `alg`, `iss` and `aud` using trusted policy data. Use `secret` for
-HS256, HS384 or HS512, or `cert` for an Ed25519 PEM public key, JWK or JWK
-set encoded as a string. A rejected signature or claim returns
+HS256, HS384 or HS512. For Ed25519 and RSA, supply `cert` as a string
+containing a PEM public key, JWK or JWK set. A rejected signature or claim returns
 `[false, {}, {}]`. Require `exp` in the policy if the token must expire.
-The evaluator checks up to eight token layers. RSA, ECDSA, encrypted
-tokens and X.509 certificates remain unsupported. Signing uses octet or
-Ed25519 JWKs. MD5 and SHA-1 are included for legacy compatibility only.
+The evaluator checks up to eight token layers.
+
+RS256, RS384 and RS512 use PKCS#1 v1.5. PS256, PS384 and PS512 use PSS.
+The standalone PSS checks detect the salt length automatically, while
+`decode_verify` requires a salt the same length as the digest. The evaluator
+accepts 1,024–4,096 bit RSA moduli and odd public exponents from 3 through
+2,147,483,647. Each modular product consumes evaluation budget. A PEM
+X.509 certificate can also supply the RSA key. The parser extracts the
+public key only. Callers must establish trust separately since the evaluator
+does not validate chains, dates, extensions or certificate signatures.
+
+Signing uses octet or Ed25519 JWKs. RSA signing, ECDSA and encrypted
+tokens remain unsupported. MD5 and SHA-1 are included for legacy compatibility only.
 
 `providers.aws.sign_req` takes an HTTP request object, an AWS configuration
 object and a Unix timestamp in nanoseconds. Supply `method` and `url` on
@@ -351,8 +362,8 @@ both CLIs. It compares JSON types, ignores set order and distinguishes
 undefined from null. Passing these cases establishes compatibility for the
 tested decisions only. CI also checks the [pinned upstream Rego v1 cases](conformance/)
 and fails on lost passes or unexpected decisions. The baseline matches
-2,365 of 2,538 cases in OPA 1.23.0, including 2,115 decision cases and
-250 expected errors. The evaluator rejects the other 173 cases. The runner skips none.
+2,416 of 2,538 cases in OPA 1.23.0, including 2,161 decision cases and
+255 expected errors. The evaluator rejects the other 122 cases. The runner skips none.
 
 ## Website
 

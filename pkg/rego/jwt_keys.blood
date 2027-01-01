@@ -72,11 +72,12 @@ priv fn jwt_verify_ed(op: str, key: str, kid: str, data: Vec<u8>, tag: Vec<u8>, 
     false
 }
 
-priv fn jwt_verify(op: str, parts: Vec<str>, key: str, alg: str, kid: str, mut remaining: u64) -> bool fails { Error } {
+priv fn jwt_verify(op: str, parts: Vec<str>, key: str, alg: str, header: std.json.Value, mut remaining: u64) -> bool fails { Error } {
     crypto_cost(key.len(), mut remaining)?
     let data = std.bytes.of_str("${parts[0]}.${parts[1]}")
     let tag = jwt_part(op, parts[2], "signature")?
-    if alg == "EdDSA" { return jwt_verify_ed(op, key, kid, data, tag, mut remaining)? }
+    if rsa_algorithm(alg) { return rsa_verify(op, key, alg, header, data, tag, mut remaining)? }
+    if alg == "EdDSA" { return jwt_verify_ed(op, key, string_field(header, "kid"), data, tag, mut remaining)? }
     let secret = std.bytes.of_str(key)
     match alg {
         "HS256" => std.crypto.hmac_sha256_verify(secret.view_of(), data.view_of(), tag.view_of()),
@@ -164,15 +165,16 @@ priv fn jwt_op(op: str, args: Vec<std.json.Value>, now_ns: Option<i64>, mut rema
     require_type(op, args, 1, "string")?
     let key = args[1].as_str() ?? fail .Format
     let parts = jwt_parts(op, token, mut remaining)?
-    let kid = ""
     let alg = match op {
         "io.jwt.verify_hs256" => "HS256", "io.jwt.verify_hs384" => "HS384", "io.jwt.verify_hs512" => "HS512",
-        "io.jwt.verify_eddsa" => {
-            let header = jwt_object(op, jwt_text(op, parts[0], "header")?, true, mut remaining)?
-            kid = string_field(header, "kid")
-            "EdDSA"
-        },
+        "io.jwt.verify_eddsa" => "EdDSA",
+        "io.jwt.verify_rs256" => "RS256", "io.jwt.verify_rs384" => "RS384", "io.jwt.verify_rs512" => "RS512",
+        "io.jwt.verify_ps256" => "PS256", "io.jwt.verify_ps384" => "PS384", "io.jwt.verify_ps512" => "PS512",
         _ => fail .Format,
     }
-    boolean(jwt_verify(op, parts, key, alg, kid, mut remaining)?)
+    let header = if alg == "EdDSA" || rsa_algorithm(alg) {
+        jwt_object(op, jwt_text(op, parts[0], "header")?, true, mut remaining)?
+    } else { std.json.Value.Null }
+    if rsa_algorithm(alg) && !jwt_header_ok(op, header)? { return boolean(false) }
+    boolean(jwt_verify(op, parts, key, alg, header, mut remaining)?)
 }

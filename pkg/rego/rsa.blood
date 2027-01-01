@@ -1,0 +1,181 @@
+namespace rego
+
+// RFC 8017 verification only. All operands of the variable-time BigInt
+// operations are public. Never use this code for a private-key operation.
+priv struct RsaPublic {
+    modulus: Vec<u8>
+    exponent: Vec<u8>
+}
+
+priv fn rsa_algorithm(alg: str) -> bool {
+    match alg {
+        "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => true,
+        _ => false,
+    }
+}
+
+priv fn rsa_digest(alg: str, data: Vec<u8>) -> Vec<u8> fails { Error } {
+    match alg {
+        "RS256" | "PS256" => std.slice.to_vec(std.crypto.sha256(data.view_of())),
+        "RS384" | "PS384" => std.slice.to_vec(std.crypto.sha384(data.view_of())),
+        "RS512" | "PS512" => std.slice.to_vec(std.crypto.sha512(data.view_of())),
+        _ => fail .UnsupportedJwt(alg.clone()),
+    }
+}
+
+// Compare the entire EMSA-PKCS1-v1_5 encoding, including the exact DER
+// DigestInfo, its NULL parameters and all padding octets (section 9.2).
+priv fn rsa_pkcs1(em: Vec<u8>, digest: Vec<u8>) -> bool fails { Error } {
+    let prefix = match digest.len() {
+        32 => "3031300d060960864801650304020105000420",
+        48 => "3041300d060960864801650304020205000430",
+        64 => "3051300d060960864801650304020305000440",
+        _ => fail .Format,
+    }
+    let info = std.enc.hex_decode_vec(prefix) ?? fail .Format
+    if em.len() < info.len() + digest.len() + 11 || em[0] != 0 || em[1] != 1 { return false }
+    let start = em.len() - info.len() - digest.len()
+    for i in 2..start - 1 { if em[i] != 255 { return false } }
+    if em[start - 1] != 0 { return false }
+    for i in 0..info.len() { if em[start + i] != info[i] { return false } }
+    for i in 0..digest.len() { if em[start + info.len() + i] != digest[i] { return false } }
+    true
+}
+
+// EMSA-PSS-VERIFY and MGF1 (sections 9.1.2 and B.2.1). Match OPA's
+// VerifyPSS auto salt length. The delimiter must follow only zeroes.
+priv fn rsa_pss(alg: str, fixed_salt: bool, em: Vec<u8>, bits: u64, digest: Vec<u8>) -> bool fails { Error } {
+    if em.len() < digest.len() + 2 || em[em.len() - 1] != 0xbc { return false }
+    let mask = 255u8
+    for _ in bits..em.len() * 8 { mask /= 2 }
+    if (em[0] & mask) != em[0] { return false }
+    let size = em.len() - digest.len() - 1
+    let h = em.slice(size, em.len() - 1)
+    let seed = h.clone()
+    // At most 16 MGF1 blocks for a 4096-bit key and SHA-256 or larger.
+    for _ in 0..4 { seed.push(0) }
+    let db: Vec<u8> = []
+    while db.len() < size {
+        seed[h.len() + 3] = (db.len() / h.len()).to_u8()
+        let block = rsa_digest(alg, seed)?
+        for b in block {
+            if db.len() == size { break }
+            db.push(em[db.len()] ^ b)
+        }
+    }
+    db[0] = db[0] & mask
+    let pos = 0u64
+    while pos < size && db[pos] == 0 { pos += 1 }
+    if pos == size || db[pos] != 1 { return false }
+    // decode_verify uses the JWA salt length. Standalone verify_ps* accepts auto.
+    if fixed_salt && size - pos - 1 != digest.len() { return false }
+    let message: Vec<u8> = []
+    for _ in 0..8 { message.push(0) }
+    for b in digest { message.push(b) }
+    for i in pos + 1..size { message.push(db[i]) }
+    let expected = rsa_digest(alg, message)?
+    std.crypto.ct_eq(h.view_of(), expected.view_of())
+}
+
+priv fn rsa_number(bytes: Vec<u8>) -> std.bigint.BigInt fails { Error } {
+    std.bigint.BigInt.parse_radix(std.enc.hex_str(bytes.view_of()), 16) ?? fail .Format
+}
+
+priv fn rsa_check(op: str, key: RsaPublic, alg: str, digest: Vec<u8>, tag: Vec<u8>, mut remaining: u64) -> bool fails { Error } {
+    let size = key.modulus.len()
+    if size < 128 || size > 512 || key.exponent.len() > 4 { fail .UnsupportedJwt("RSA key size or exponent") }
+    if key.modulus[0] == 0 || key.modulus[size - 1] % 2 == 0 || key.exponent.is_empty() || key.exponent[0] == 0 {
+        fail bad_call(op, "invalid RSA public key")
+    }
+    let exponent = 0u64
+    for b in key.exponent { exponent = exponent * 256 + b.to_u64() }
+    if exponent < 3 || exponent % 2 == 0 || exponent > 2147483647 { fail bad_call(op, "invalid RSA public exponent") }
+    if tag.len() != size { return false }
+    let modulus = rsa_number(key.modulus)?
+    if modulus.bit_len() < 1024 { fail .UnsupportedJwt("RSA key size") }
+    let base = rsa_number(tag)?
+    if base >= modulus { return false }
+
+    // RSAVP1. Charge for each modular product, scaled by operand size.
+    let cost = size * size / 256
+    let result = std.bigint.BigInt.one()
+    while exponent > 0 {
+        let charge = if exponent % 2 == 1 { 2 * cost } else { cost }
+        if charge > remaining { fail .Limit }
+        remaining -= charge
+        if exponent % 2 == 1 { result = result.mul(base).rem(modulus) ?? fail .Format }
+        exponent /= 2
+        if exponent > 0 { base = base.mul(base).rem(modulus) ?? fail .Format }
+    }
+
+    // I2OSP with emBits = modBits - 1 for PSS, including the case where
+    // the encoded message is one octet shorter than the signature.
+    let pss = alg.starts_with("PS")
+    let bits = if pss { modulus.bit_len() - 1 } else { modulus.bit_len() }
+    let width = (bits + 7) / 8
+    if result.bit_len() > bits { return false }
+    let hex = result.to_str_radix(16)
+    let em = std.enc.hex_decode_vec("${zeros(2 * width - hex.len())}$hex") ?? fail .Format
+    if pss { return rsa_pss(alg, op == "io.jwt.decode_verify", em, bits, digest)? }
+    rsa_pkcs1(em, digest)?
+}
+
+priv fn rsa_candidate(op: str, candidate: std.json.Value) -> Option<RsaPublic> fails { Error } {
+    let error = "failed to parse a JWK key (set)"
+    for field in ["kid", "alg"] {
+        if candidate.get_view(field).is_some() && !(candidate.get(field) ?? .Null).is_str() { fail bad_call(op, error) }
+    }
+    let alg = string_field(candidate, "alg")
+    if !rsa_algorithm(alg) {
+        match alg {
+            "" | "EdDSA" | "ES256" | "ES384" | "ES512" | "HS256" | "HS384" | "HS512" => (),
+            _ => fail bad_call(op, error),
+        }
+    }
+    match string_field(candidate, "kty") {
+        "RSA" => (),
+        "EC" | "OKP" | "oct" => return .None,
+        _ => fail bad_call(op, error),
+    }
+    let n = jwt_key_bytes(op, candidate, "n") ?? fail bad_call(op, error)
+    let e = jwt_key_bytes(op, candidate, "e") ?? fail bad_call(op, error)
+    .Some(RsaPublic { modulus: n, exponent: e })
+}
+
+priv fn rsa_verify(op: str, key: str, alg: str, header: std.json.Value, data: Vec<u8>, tag: Vec<u8>, mut remaining: u64) -> bool fails { Error } {
+    let digest = rsa_digest(alg, data)?
+    let pem = std.text.trim(key)
+    if pem.starts_with("-----") {
+        let .Some(public) = rsa_pem(op, pem)? else { return false }
+        return rsa_check(op, public, alg, digest, tag, mut remaining)?
+    }
+    let error = "failed to parse a JWK key (set)"
+    let jwk = std.json.Value.parse(key) ?? fail bad_call(op, error)
+    check_document(jwk, 0)?
+    let keys: Vec<std.json.Value> = [jwk.clone()]
+    if (try jwk.get("keys")).ok() is .Some(items) {
+        if !items.is_array() { fail bad_call(op, error) }
+        keys = members(items)
+    }
+
+    // As in OPA, a matching kid selects only the first such key.
+    // Without a match, try keys compatible with the token header.
+    let kid = string_field(header, "kid")
+    let declared = string_field(header, "alg")
+    let selected = keys.len()
+    let candidates: Vec<Option<RsaPublic>> = []
+    for i in 0..keys.len() {
+        spend(mut remaining)?
+        // Parse the entire set before accepting a signature. A valid key
+        // at the front must not hide a malformed RSA entry later on.
+        candidates.push(rsa_candidate(op, keys[i])?)
+        if selected == keys.len() && !kid.is_empty() && string_field(keys[i], "kid") == kid { selected = i }
+    }
+    for i in 0..keys.len() {
+        if selected < keys.len() && selected != i { continue }
+        let key_alg = string_field(keys[i], "alg")
+        if selected == keys.len() && !key_alg.is_empty() && declared != key_alg { continue }
+        if candidates[i] is .Some(public) && rsa_check(op, public, alg, digest, tag, mut remaining)? { return true }
+    }
+    false
+}

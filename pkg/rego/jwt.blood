@@ -175,12 +175,12 @@ priv fn jwt_validate(op: str, token: str, constraints: std.json.Value, now_ns: O
         if !trusted.is_empty() && alg != trusted { return jwt_unverified() }
         // The caller selects the key family. Never treat public material
         // as an HMAC secret, or follow key URLs supplied by the token.
-        if cert && alg != "EdDSA" {
+        if cert && alg != "EdDSA" && !rsa_algorithm(alg) {
             if alg == "HS256" || alg == "HS384" || alg == "HS512" || alg == "none" { return jwt_unverified() }
             fail .UnsupportedJwt(alg.clone())
         }
         if !cert && alg != "HS256" && alg != "HS384" && alg != "HS512" { return jwt_unverified() }
-        if !jwt_verify(op, parts, key, alg, string_field(header, "kid"), mut remaining)? { return jwt_unverified() }
+        if !jwt_verify(op, parts, key, alg, header, mut remaining)? { return jwt_unverified() }
         let text = jwt_text(op, parts[1], "payload")?
         if std.text.upper(string_field(header, "cty")) == "JWT" {
             current = text

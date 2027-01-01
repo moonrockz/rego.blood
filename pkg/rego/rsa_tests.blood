@@ -1,0 +1,58 @@
+namespace rego
+
+// Same disposable OpenSSL fixture as conformance/rsa.json.
+test "RSA verifies external signatures and charges the evaluation budget" {
+    let policy = compile(r#"package t
+        rs := "eyJhbGciOiJSUzI1NiIsImtpZCI6ImxhdW5jaCJ9.eyJpc3MiOiJzYW1wbGUiLCJhdWQiOiJsYW5kZXIiLCJleHAiOjEwfQ.BRWouVR4YvtByLH0Oo5xkFwYnFLFDTdeBWEru2xRmJaSTfu8gAyg6p3nSfkacqSHqtX09CMHINjgkcm-O1BDgQP7B-xfc2oRLBkzx8NCLrRAAM1fx80QxNhkK5NFLIaPqsqwlPq1Cc3JnXakBgJgnpoLc9hqiI9X1-CNXmhGg9IkGAyrB_K3O--OJmBPnLyOADjkTbq6JAWt8bjDsr9e42LpYumPi1atUrPIgLiwLlsVJlOp9Rqn-USATBhDobWupd9_bS_moVyu7xzox-GosPcgDPAnYiyXRulZL_Rnk4hcr1yYX6POb9K_stfJekE6LVONm3gQK_D1VRDzSVRbWw"
+        ps := "eyJhbGciOiJQUzI1NiIsImtpZCI6ImxhdW5jaCJ9.eyJpc3MiOiJzYW1wbGUiLCJhdWQiOiJsYW5kZXIiLCJleHAiOjEwfQ.c1SzeVmvUrmir8R9-Ao1Kv0N-lZr1ZvykDjf5hj41WlZgx89YBLMiFdUJ-HikMkvw_EphjcY3p2Zgh1rNZhmLaNuCakz4OvA-X5blV1xsLEvhVgzR9tVTI2_3oDGEyWmWxmm5oeQIKcQG6ForHEmUzot9zlqEJqzgvHYZj9Xq_drnQwaNf1-eUmmgUCcUxnrNZlRq1yd4tTFAh4xCMSsMQhBqCyKdaL2eK7in75395dE9IAP4Nl5ujwJ7-UULX-1nnkzIp0KDXe3eVS8zcAQ_X-y5XO4vzOsa8WfmJub4yc-B1A3qatQRC5HnQp5KU5kTjRbdFGxLxKkRLxwzoXDaQ"
+        cert := json.marshal({"kty": "RSA", "kid": "launch", "n": "4wJH0w-5214Ml6bMoXOPpFvUo9jBe-uhSA3qeKkSUXmnAzxspsKe9zAncL-fOnJ6GNKRWAuxmKNIOJUFoelzw_ClOLdDdeCi63K4crWZoxt4SKzjDqBbIrrJB1uP4kcvbxwxM9_iMX9MC-6aGQLi_b6RJYWFAOm2KC8V9eMwqNoABIFk_96dLTBWvAdjcAnxIHXBiSrPIMObjTpn_5W-fAHbGRnstBF_DQuky-Uaj39vK6Rr3r5CM_sF8YQ_ipDrqkg50DRdI9JvrCDHTY0Sw1J2_GLu8wLXeK3fhdrJZadWRfSR8j4gxxam45km280jmgFFb9qenBhS99w_w3Vbnw", "e": "AQAB"})
+        valid := io.jwt.verify_rs256(rs, cert)
+        pss := io.jwt.decode_verify(ps, {"cert": cert, "alg": "PS256", "aud": "lander", "time": 1000000000})[0]
+        mismatch := io.jwt.verify_ps256(rs, cert)
+        secret := io.jwt.decode_verify(rs, {"secret": cert, "time": 1000000000})[0]
+        truncated := io.jwt.verify_rs256("eyJhbGciOiJSUzI1NiJ9.e30.AQ", cert)
+    "#)?
+    assert query(policy, "data.t.valid", .Null)? is .Some(.Bool { value: true })
+    assert query(policy, "data.t.pss", .Null)? is .Some(.Bool { value: true })
+    assert query(policy, "data.t.mismatch", .Null)? is .Some(.Bool { value: false })
+    assert query(policy, "data.t.secret", .Null)? is .Some(.Bool { value: false })
+    assert query(policy, "data.t.truncated", .Null)? is .Some(.Bool { value: false })
+    let data = std.json.Value.parse("{}")?
+    assert (try evaluate(policy, "data.t.valid", .Null, data, 1024)) is .Err(.Limit)
+}
+
+test "RSA public key DER requires canonical lengths and positive integers" {
+    let bytes = decode64("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4wJH0w+5214Ml6bMoXOPpFvUo9jBe+uhSA3qeKkSUXmnAzxspsKe9zAncL+fOnJ6GNKRWAuxmKNIOJUFoelzw/ClOLdDdeCi63K4crWZoxt4SKzjDqBbIrrJB1uP4kcvbxwxM9/iMX9MC+6aGQLi/b6RJYWFAOm2KC8V9eMwqNoABIFk/96dLTBWvAdjcAnxIHXBiSrPIMObjTpn/5W+fAHbGRnstBF/DQuky+Uaj39vK6Rr3r5CM/sF8YQ/ipDrqkg50DRdI9JvrCDHTY0Sw1J2/GLu8wLXeK3fhdrJZadWRfSR8j4gxxam45km280jmgFFb9qenBhS99w/w3VbnwIDAQAB", false) ?? fail Error.Format
+    assert rsa_der(bytes, false)? is .Some(key) && key.modulus.len() == 256
+    for i in 0..bytes.len() {
+        assert (try rsa_der(bytes.slice(0, i), false)).is_err()
+    }
+    let extra = bytes.clone()
+    extra.push(0)
+    assert (try rsa_der(extra, false)).is_err()
+    for raw in ["3080", "308100", "30820001ff", "308201", "30820100", "30ff"] {
+        let data = std.enc.hex_decode_vec(raw)?
+        let cursor = DerRange { pos: 0, end: data.len() }
+        assert (try der_take(data, mut cursor, 0x30)).is_err()
+    }
+    for raw in ["0200", "020100", "0201ff", "0202007f"] {
+        let data = std.enc.hex_decode_vec(raw)?
+        let cursor = DerRange { pos: 0, end: data.len() }
+        assert (try der_integer(data, mut cursor)).is_err()
+    }
+}
+
+test "RSA rejects malformed key parameters and oversized keys" {
+    let policy = compile(r#"package t
+        valid := io.jwt.verify_rs256("eyJhbGciOiJSUzI1NiJ9.e30.AQ", json.marshal(input))
+    "#)?
+    let key = std.json.Value.parse(r#"{"kty": "RSA", "kid": "launch", "n": "4wJH0w-5214Ml6bMoXOPpFvUo9jBe-uhSA3qeKkSUXmnAzxspsKe9zAncL-fOnJ6GNKRWAuxmKNIOJUFoelzw_ClOLdDdeCi63K4crWZoxt4SKzjDqBbIrrJB1uP4kcvbxwxM9_iMX9MC-6aGQLi_b6RJYWFAOm2KC8V9eMwqNoABIFk_96dLTBWvAdjcAnxIHXBiSrPIMObjTpn_5W-fAHbGRnstBF_DQuky-Uaj39vK6Rr3r5CM_sF8YQ_ipDrqkg50DRdI9JvrCDHTY0Sw1J2_GLu8wLXeK3fhdrJZadWRfSR8j4gxxam45km280jmgFFb9qenBhS99w_w3Vbnw", "e": "AQAB"}"#)?
+    let n = string_field(key, "n")
+    for e in ["", "AA", "AQ", "Ag", "BA", "AAEAAQ", "gAAAAQ"] {
+        let bad = std.json.Value.parse("{\"kty\":\"RSA\",\"n\":\"$n\",\"e\":\"$e\"}")?
+        assert query(policy, "data.t.valid", bad)?.is_none()
+    }
+    let oversized = std.enc.base64_str(std.bytes.of_str(zeros(513)).view_of(), .UrlNoPad)
+    let large = std.json.Value.parse("{\"kty\":\"RSA\",\"n\":\"$oversized\",\"e\":\"AQAB\"}")?
+    assert (try query(policy, "data.t.valid", large)) is .Err(.UnsupportedJwt(_))
+}

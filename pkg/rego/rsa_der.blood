@@ -1,0 +1,101 @@
+namespace rego
+
+// Bounded DER cursor. Every field must fit inside its enclosing sequence.
+// Only definite, minimal lengths up to 65535 bytes are supported.
+@derive(Copy)
+priv struct DerRange { pos: u64, end: u64 }
+
+priv fn der_take(data: Vec<u8>, mut parent: DerRange, tag: u8) -> DerRange fails { Error } {
+    let p = parent.pos
+    if p + 2 > parent.end || data[p] != tag { fail .Format }
+    let size = data[p + 1].to_u64()
+    p += 2
+    if size >= 128 {
+        let count = size - 128
+        if count == 0 || count > 2 || p + count > parent.end || data[p] == 0 { fail .Format }
+        size = 0
+        for _ in 0..count {
+            size = 256 * size + data[p].to_u64()
+            p += 1
+        }
+        if size < 128 { fail .Format }
+    }
+    if p + size > parent.end { fail .Format }
+    parent.pos = p + size
+    DerRange { pos: p, end: parent.pos }
+}
+
+priv fn der_integer(data: Vec<u8>, mut parent: DerRange) -> Vec<u8> fails { Error } {
+    let field = der_take(data, mut parent, 2)?
+    if field.pos == field.end || data[field.pos] >= 128 { fail .Format }
+    if data[field.pos] == 0 {
+        field.pos += 1
+        if field.pos == field.end || data[field.pos] < 128 { fail .Format }
+    }
+    data.slice(field.pos, field.end)
+}
+
+// RFC 5280 Certificate -> TBSCertificate -> SubjectPublicKeyInfo.
+// The certificate is only a container for a caller-trusted public key.
+// No chain, validity, extension or certificate signature verification.
+priv fn certificate_spki(data: Vec<u8>, mut cert: DerRange) -> DerRange fails { Error } {
+    let tbs = der_take(data, mut cert, 0x30)?
+    let outer_alg = der_take(data, mut cert, 0x30)?
+    let signature = der_take(data, mut cert, 3)?
+    if cert.pos != cert.end || signature.pos + 1 >= signature.end || data[signature.pos] != 0 { fail .Format }
+    if tbs.pos < tbs.end && data[tbs.pos] == 0xa0 {
+        let version = der_take(data, mut tbs, 0xa0)?
+        let number = der_take(data, mut version, 2)?
+        if version.pos != version.end || number.end != number.pos + 1 || data[number.pos] > 2 { fail .Format }
+    }
+    let serial = der_take(data, mut tbs, 2)?
+    let inner_alg = der_take(data, mut tbs, 0x30)?
+    if serial.pos == serial.end || inner_alg.pos == inner_alg.end ||
+        data.slice(inner_alg.pos, inner_alg.end) != data.slice(outer_alg.pos, outer_alg.end) { fail .Format }
+    // Issuer, validity and subject precede the SPKI.
+    for _ in 0..3 { let _ = der_take(data, mut tbs, 0x30)? }
+    let public = der_take(data, mut tbs, 0x30)?
+    for tag in [0x81u8, 0x82u8, 0xa3u8] {
+        if tbs.pos < tbs.end && data[tbs.pos] == tag { let _ = der_take(data, mut tbs, tag)? }
+    }
+    if tbs.pos != tbs.end { fail .Format }
+    public
+}
+
+priv fn rsa_der(data: Vec<u8>, certificate: bool) -> Option<RsaPublic> fails { Error } {
+    let root = DerRange { pos: 0, end: data.len() }
+    let outer = der_take(data, mut root, 0x30)?
+    if root.pos != root.end { fail .Format }
+    let spki = if certificate { certificate_spki(data, mut outer)? } else { outer }
+    let algorithm = der_take(data, mut spki, 0x30)?
+    let bits = der_take(data, mut spki, 3)?
+    if spki.pos != spki.end || bits.pos == bits.end || data[bits.pos] != 0 { fail .Format }
+    // rsaEncryption OID and required NULL parameters.
+    let oid = der_take(data, mut algorithm, 6)?
+    if std.enc.hex_str(data.slice(oid.pos, oid.end).view_of()) != "2a864886f70d010101" { return .None }
+    let params = der_take(data, mut algorithm, 5)?
+    if params.pos != params.end || algorithm.pos != algorithm.end { fail .Format }
+    bits.pos += 1
+    let sequence = der_take(data, mut bits, 0x30)?
+    if bits.pos != bits.end { fail .Format }
+    let n = der_integer(data, mut sequence)?
+    let e = der_integer(data, mut sequence)?
+    if sequence.pos != sequence.end { fail .Format }
+    .Some(RsaPublic { modulus: n, exponent: e })
+}
+
+priv fn rsa_pem(op: str, pem: str) -> Option<RsaPublic> fails { Error } {
+    let certificate = pem.starts_with("-----BEGIN CERTIFICATE-----")
+    let label = if certificate { "CERTIFICATE" } else { "PUBLIC KEY" }
+    let begin = "-----BEGIN $label-----"
+    let end = "-----END $label-----"
+    if !pem.starts_with(begin) { fail bad_call(op, "failed to extract a Key from the PEM certificate") }
+    let error = if certificate { "failed to parse a PEM certificate" } else { "failed to parse a PEM public key" }
+    let stop = pem.find(end) ?? fail bad_call(op, error)
+    if stop + end.len() != pem.len() { fail bad_call(op, "extra data after a PEM certificate block") }
+    if stop <= begin.len() || pem.byte(stop - 1) != '\n' { fail bad_call(op, error) }
+    let body = pem[begin.len()..stop]
+    if !body.starts_with("\n") && !body.starts_with("\r\n") { fail bad_call(op, error) }
+    let bytes = decode64(body, false) ?? fail bad_call(op, error)
+    rsa_der(bytes, certificate) ?? fail bad_call(op, error)
+}

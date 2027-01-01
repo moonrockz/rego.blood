@@ -4,7 +4,7 @@ The [Blood and OPA workflow](https://github.com/moonrockz/rego.blood/actions/wor
 runs two checks against the public example CLI. The Blood library itself needs
 neither OPA nor Python.
 
-- [compare.py](compare.py) runs 450 decisions through both the Blood CLI and
+- [compare.py](compare.py) runs 541 decisions through both the Blood CLI and
   OPA 1.23.0. They cover role permissions, document checks, undefined results,
   iteration, arithmetic, collections and a [release policy](../examples/release.rego)
   that combines functions, comprehensions, resource units and logical conditions.
@@ -25,6 +25,12 @@ neither OPA nor Python.
   fixture. The comparison checks PEM and JWK inputs, validity boundaries,
   a changed signature and a mismatched release. It also compares HMAC JWTs,
   digests, Unicode input and long keys.
+  The [RSA fixtures](rsa.json) contain only public keys, a self-signed
+  certificate and tokens signed with a disposable 2,048-bit OpenSSL key.
+  The 91 RSA comparisons check RS256/384/512 and PS256/384/512 with PEM,
+  JWK and JWKS inputs, key selection, invalid keys, signature length and
+  range, changed payloads, expiration and PSS salt length. Each comparison
+  checks both signature schemes and the complete `decode_verify` result.
   The signing checks compare complete requests for S3, Glacier and API Gateway
   with example credentials, escaped URLs, signed and unsigned payloads,
   raw bodies and session tokens. They run offline. Collection cases exercise
@@ -38,9 +44,9 @@ neither OPA nor Python.
 
 | Status | Cases | Meaning |
 | --- | ---: | --- |
-| Pass | 2,365 | 2,115 decisions and 250 expected errors matched. |
+| Pass | 2,416 | 2,161 decisions and 255 expected errors matched. |
 | Mismatch | 0 | Blood returned a different decision. Any mismatch fails CI. |
-| Rejected | 173 | 155 decision cases and 18 error cases stopped at an unsupported operation or other rejection. |
+| Rejected | 122 | 109 decision cases and 13 error cases stopped at an unsupported operation or other rejection. |
 | Outside the adapter | 0 | CI fails if any case is skipped. |
 | Total | 2,538 | All cases in the pinned v1 directory. |
 

@@ -291,6 +291,42 @@ def main(binary, root):
                 compare(binary, policy, f"data.tokens.{rule}", path)
                 count += 1
 
+    # OpenSSL signatures from a disposable key. Both engines see only
+    # public material, and claim times are independent of the host clock.
+    rsa = json.loads(Path(__file__).with_name("rsa.json").read_text())
+    key = rsa["jwk"]
+    other = dict(key, kid="other")
+    wrong = dict(key, e="Aw")
+    for alg, token in rsa["tokens"].items():
+        alternate = ("ps" if alg.startswith("RS") else "rs") + alg[2:]
+        policy.write_text(f"""package signed
+            result := [io.jwt.verify_{alg.lower()}(input.jwt, input.options.cert),
+                       io.jwt.verify_{alternate}(input.jwt, input.options.cert),
+                       io.jwt.decode_verify(input.jwt, input.options)]
+        """)
+        head, payload, signature = token.split(".")
+        cert = json.dumps(key)
+        trials = [
+            (token, {}), (token, dict(cert=rsa["pem"])), (token, dict(cert=rsa["certificate"])),
+            (token, dict(time=10**10)), (token, dict(alg=alternate.upper())),
+            (token, dict(cert=json.dumps({"keys": [wrong, other]}))),
+            (token, dict(cert=json.dumps({"keys": [key, {"kty": "RSA"}]}))),
+            (token, dict(cert=json.dumps(dict(key, kid=3)))),
+            (token, dict(cert=json.dumps(dict(key, alg=alternate.upper())))),
+            (token, dict(cert=json.dumps({"keys": [other, key]}))),
+            (token, dict(cert=json.dumps({"keys": [other]}))),
+            (token, dict(cert=json.dumps(dict(other, alg=alternate.upper())))),
+            (f"{head}.e30.{signature}", {}), (f"{head}.{payload}.AA", {}),
+            (f"{head}.{payload}.{key['n']}", {}),
+        ]
+        if alg == "PS256":
+            trials.append((rsa["ps256_max_salt"], {}))
+        for jwt, changes in trials:
+            options = dict(alg=alg, cert=cert, time=10**9, iss="sample", aud="lander")
+            path.write_text(json.dumps(dict(jwt=jwt, options=options | changes)))
+            compare(binary, policy, "data.signed.result", path)
+            count += 1
+
     policy.write_text("""package digest
         result := [crypto.md5(input.text), crypto.sha1(input.text), crypto.sha256(input.text),
             crypto.hmac.md5(input.text, input.key), crypto.hmac.sha1(input.text, input.key),

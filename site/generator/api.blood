@@ -352,29 +352,19 @@ test "distinguish bad operands from a missing field" {
                 v.text(" to print a shell alias snippet.")
             }
             v.p { v =>
-                v.text("Subcommands include ")
+                v.text("See the full ")
+                v.link("$ROOT/cli/") { v => v.text("CLI reference") }
+                v.text(" for all ")
                 v.code { v => v.text("build") }
-                v.text(" (compile OPA Wasm ABI 1.3 bundles), ")
+                v.text(", ")
                 v.code { v => v.text("check") }
-                v.text(" (validate modules), ")
+                v.text(", ")
                 v.code { v => v.text("eval") }
-                v.text(" (evaluate queries with ")
-                v.code { v => v.text("-i") }
                 v.text(", ")
-                v.code { v => v.text("-d") }
-                v.text(", ")
-                v.code { v => v.text("--input-term") }
-                v.text(", ")
-                v.code { v => v.text("--query-results") }
-                v.text(", ")
-                v.code { v => v.text("--query-metadata") }
-                v.text(" and ")
-                v.code { v => v.text("--strict-builtin-errors") }
-                v.text("), ")
                 v.code { v => v.text("inspect") }
                 v.text(" and ")
                 v.code { v => v.text("alias") }
-                v.text(".")
+                v.text(" flags, environment variables and exit codes.")
             }
             v.p { v => v.text("For native RS256/RS384/RS512 JWT signing with OpenSSL 3 or 4, you can also run the OpenSSL-backed example evaluator directly:") }
             snippet(mut v, "Shell", r#"blood run eval.main -- examples/gate.rego data.host.gate.allow \

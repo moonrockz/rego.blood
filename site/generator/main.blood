@@ -24,6 +24,7 @@ priv fn header(mut v: web.View<()>) {
             v.nav(label: "Main") { v =>
                 v.link("$ROOT/start/") { v => v.text("Quickstart") }
                 v.link("$ROOT/#playground") { v => v.text("Playground") }
+                v.link("$ROOT/cli/") { v => v.text("CLI") }
                 v.link("$ROOT/wasm/") { v => v.text("Wasm") }
                 v.link("$ROOT/reference/") { v => v.text("API reference") }
             }
@@ -129,6 +130,7 @@ priv fn page(mut site: web.build.Site, route: str, title: str, description: str,
             match route {
                 "/" => home(mut v, assets.wasm, assets.mark),
                 "/start/" => start(mut v),
+                "/cli/" => cli_docs(mut v),
                 "/wasm/" => wasm_guide(mut v),
                 "/reference/" => reference(mut v),
                 "/reference/builtins/" => builtins(mut v),
@@ -158,6 +160,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let assets = Assets { css, wasm, mark }
     page(mut site, "/", "rego.blood — Rego policies in pure Blood", "Evaluate a subset of OPA Rego v1 in Blood. Try an authorization or review policy in the browser.", assets)
     page(mut site, "/start/", "Quickstart · rego.blood", "Install rego.blood, run a policy and test the result in a Blood package.", assets)
+    page(mut site, "/cli/", "CLI reference · rego.blood", "Install and use the rego-blood CLI to check, evaluate, inspect and compile OPA Wasm policies.", assets)
     page(mut site, "/wasm/", "OPA Wasm guide · rego.blood", "Compile Rego policies into standalone policy.wasm modules for the official OPA JavaScript and Java SDKs.", assets)
     page(mut site, "/reference/", "API reference · rego.blood", "Query expressions, variable bindings, JSON values, evaluation limits and supported Rego v1 syntax.", assets)
     page(mut site, "/reference/builtins/", "Rego built-ins · rego.blood", "Find Rego built-in arguments, results and runnable policy examples by category.", assets)

@@ -295,6 +295,23 @@ const policy = await sdk.loadPolicy(readFileSync("policy.wasm"), 5, {
                 v.text(" for the compiler source, fixtures and test harnesses.")
             }
 
+            v.p { v =>
+                v.text("See the ")
+                v.link("$ROOT/cli/") { v => v.text("CLI reference") }
+                v.text(" for all ")
+                v.code { v => v.text("rego-blood") }
+                v.text(" subcommands (")
+                v.code { v => v.text("build") }
+                v.text(", ")
+                v.code { v => v.text("check") }
+                v.text(", ")
+                v.code { v => v.text("eval") }
+                v.text(", ")
+                v.code { v => v.text("inspect") }
+                v.text(", ")
+                v.code { v => v.text("alias") }
+                v.text(") and environment variables.")
+            }
             v.link("$ROOT/reference/", class: "btn primary") { v => v.text("Read the API reference →") }
         }
     }

@@ -1,0 +1,230 @@
+namespace generator
+
+priv fn cli_docs(mut v: web.View<()>) {
+    v.div(class: "manual") { v =>
+        contents(mut v, "CLI reference", [
+            ("install", "Install"),
+            ("commands", "Commands"),
+            ("build", "build"),
+            ("check", "check"),
+            ("eval", "eval"),
+            ("inspect", "inspect"),
+            ("alias", "alias"),
+            ("env", "Env & exit codes")
+        ], "OPA Wasm guide →", "$ROOT/wasm/")
+        v.el("article", class: "prose") { v =>
+            v.h1 { v => v.text("CLI reference") }
+            v.p { v =>
+                v.code { v => v.text("rego-blood") }
+                v.text(" is a native Blood command-line tool for validating Rego v1 policies, evaluating queries, compiling standalone OPA Wasm ABI 1.3 ")
+                v.code { v => v.text("policy.wasm") }
+                v.text(" modules, inspecting Wasm artifacts and managing command aliases. Prebuilt releases need no Blood toolchain, Node.js or OpenSSL.")
+            }
+            v.div(class: "note") { v =>
+                v.p { v =>
+                    v.el("strong") { v => v.text("Why ") }
+                    v.code { v => v.text("rego-blood") }
+                    v.el("strong") { v => v.text("?") }
+                    v.text(" The binary uses a distinct name so it won't collide with other Rego tools on your ")
+                    v.code { v => v.text("PATH") }
+                    v.text(". Run ")
+                    v.code { v => v.text("rego-blood alias rego") }
+                    v.text(" if you want a shorter command.")
+                }
+            }
+
+            v.h2(id: "install") { v => v.text("Install") }
+            v.p { v =>
+                v.text("Prebuilt archives bundle ")
+                v.code { v => v.text("rego-blood") }
+                v.text(" and ")
+                v.code { v => v.text("engine.wasm") }
+                v.text(" for Linux (")
+                v.code { v => v.text("x86_64") }
+                v.text(", ")
+                v.code { v => v.text("arm64") }
+                v.text("), macOS (")
+                v.code { v => v.text("arm64") }
+                v.text(") and Windows (")
+                v.code { v => v.text("x86_64") }
+                v.text(").")
+            }
+            v.h3(id: "install-mise") { v => v.text("With mise") }
+            snippet(mut v, "Shell", "mise use -g github:moonrockz/rego.blood")
+            snippet(mut v, "mise.toml", "[tools]\n\"github:moonrockz/rego.blood\" = \"0.1.0\"")
+            v.h3(id: "install-script") { v => v.text("With the installer script") }
+            v.p { v => v.text("Downloads the release archive for your platform, checks its SHA-256 digest and installs both the binary and the Wasm runtime engine:") }
+            snippet(mut v, "Shell", "curl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh")
+            snippet(mut v, "PowerShell", "irm https://moonrockz.github.io/rego.blood/install.ps1 | iex")
+            v.p { v =>
+                v.text("Customize the Unix installer with ")
+                v.code { v => v.text("sh -s --") }
+                v.text(" (for example ")
+                v.code { v => v.text("--alias rego") }
+                v.text(", ")
+                v.code { v => v.text("--version v0.1.0") }
+                v.text(", ")
+                v.code { v => v.text("--dir /usr/local/bin") }
+                v.text(" or ")
+                v.code { v => v.text("--from-archive <path>") }
+                v.text("). On Windows, pass ")
+                v.code { v => v.text("-Alias") }
+                v.text(", ")
+                v.code { v => v.text("-Version") }
+                v.text(", ")
+                v.code { v => v.text("-InstallDir") }
+                v.text(" or ")
+                v.code { v => v.text("-FromArchive") }
+                v.text(" to ")
+                v.link("$REPO/blob/main/cli/install.ps1") { v => v.text("install.ps1") }
+                v.text(".")
+            }
+            v.h3(id: "install-source") { v => v.text("From source") }
+            v.p { v =>
+                v.text("From a checkout of ")
+                v.link(REPO) { v => v.text("rego.blood") }
+                v.text(" with Blood 0.0.28, Clang and ")
+                v.code { v => v.text("wasm-ld") }
+                v.text(":")
+            }
+            snippet(mut v, "Shell", "blood build rego_cli.main --release -o rego-blood")
+
+            v.h2(id: "commands") { v => v.text("Commands") }
+            v.p { v =>
+                v.text("Run ")
+                v.code { v => v.text("rego-blood --help") }
+                v.text(" or ")
+                v.code { v => v.text("rego-blood <command> --help") }
+                v.text(" for built-in usage text. When invoked through an alias such as ")
+                v.code { v => v.text("rego") }
+                v.text(", help text reflects the invoked name.")
+            }
+            definitions(mut v, [
+                ("build", "Compile one or more Rego modules into a standalone OPA Wasm ABI 1.3 policy.wasm."),
+                ("check", "Parse, link and validate Rego modules without evaluating."),
+                ("eval", "Evaluate a Rego query against JSON or literal Rego input and optional base data."),
+                ("inspect", "Display the file size, OPA Wasm ABI version, imports, exports and direct-compiled entrypoint count of a .wasm policy."),
+                ("alias", "Create, list or remove a command alias pointing to rego-blood, or print a shell alias snippet."),
+                ("version", "Print the rego.blood CLI version (also -V or --version)."),
+                ("help", "Show general help or help for a specific subcommand (also -h or --help).")
+            ])
+
+            v.h2(id: "build") { v => v.text("rego-blood build") }
+            v.p { v =>
+                v.text("Compile Rego v1 policies ahead of time into a standalone ")
+                v.code { v => v.text("policy.wasm") }
+                v.text(" compatible with the official OPA JavaScript and Java Wasm SDKs. If compilation fails, any existing output file stays untouched.")
+            }
+            snippet(mut v, "Shell", "rego-blood build --explain \\\n  -e workload/allow \\\n  -e workload/missing \\\n  -o policy.wasm \\\n  examples/workload.rego\n# workload/allow wasm\n# workload/missing wasm")
+            definitions(mut v, [
+                ("-e, --entrypoint <path>", "Slash-separated rule or document path without data/ (required, repeatable). The first entrypoint receives ID 0."),
+                ("-o, --output <file>", "Output Wasm file path. Defaults to policy.wasm."),
+                ("--builtin <name=arity>", "Register a custom host built-in with arity 0 through 4 (repeatable). Standard host built-ins (http.send, net.lookup_ip_addr, time.now_ns, rand.intn, uuid.rfc4122) are registered automatically."),
+                ("--budget <steps>", "Maximum evaluation steps per decision. Defaults to 100000."),
+                ("--heap-size <MiB>", "SDK heap size in whole MiB from 1 to 256. Defaults to 2."),
+                ("--engine <path>", "Explicit path to prebuilt engine.wasm."),
+                ("--rebuild-engine", "Rebuild wasm/target/engine.wasm via wasm/build.sh before bundling."),
+                ("--explain", "Print whether each entrypoint compiled to direct wasm or runs on the compiled plan."),
+                ("--plan-only", "Disable direct Wasm code generation and run every entrypoint on the compiled plan.")
+            ])
+            v.p { v =>
+                v.text("When ")
+                v.code { v => v.text("--engine") }
+                v.text(" is omitted, ")
+                v.code { v => v.text("build") }
+                v.text(" searches ")
+                v.code { v => v.text("REGO_WASM_ENGINE") }
+                v.text(", ")
+                v.code { v => v.text("wasm/target/engine.wasm") }
+                v.text(", the real binary directory (following symlinks), and ")
+                v.code { v => v.text("../share/rego-blood/engine.wasm") }
+                v.text(". Inside a checkout, it builds ")
+                v.code { v => v.text("wasm/target/engine.wasm") }
+                v.text(" automatically on first use. See the ")
+                v.link("$ROOT/wasm/") { v => v.text("OPA Wasm guide") }
+                v.text(" for SDK examples and ABI limits.")
+            }
+
+            v.h2(id: "check") { v => v.text("rego-blood check") }
+            v.p { v =>
+                v.text("Parse, link and validate one or more ")
+                v.code { v => v.text(".rego") }
+                v.text(" modules together without evaluating. Checks syntax, imports, variable safety, known argument types, conflicting declarations and dependency cycles.")
+            }
+            snippet(mut v, "Shell", "rego-blood check examples/publish/gate.rego examples/publish/checks.rego")
+            v.p { v => v.text("Exits 0 silently on valid modules, or prints the diagnostic to stderr and exits 1.") }
+
+            v.h2(id: "eval") { v => v.text("rego-blood eval") }
+            v.p { v =>
+                v.text("Evaluate a Rego path or query expression against one or more policy files. Options can appear before or after positional arguments. Omit ")
+                v.code { v => v.text("-i") }
+                v.text(" to leave ")
+                v.code { v => v.text("input") }
+                v.text(" undefined.")
+            }
+            snippet(mut v, "Shell", "# Evaluate a rule with JSON input and base data\nrego-blood eval -i examples/request.json -d examples/permissions.json \\\n  data.host.gate.allow examples/gate.rego\n\n# Query bindings with source locations\nrego-blood eval --query-metadata -i examples/workload.json \\\n  \"some c in input.containers; c.cpu\" examples/workload.rego")
+            definitions(mut v, [
+                ("-i, --input <file>", "JSON input file. Omit to leave input undefined (distinct from explicit JSON null)."),
+                ("--input-term <file>", "Literal Rego input file that preserves sets (cannot be combined with --input)."),
+                ("-d, --data <file>", "Base data JSON object file. Defaults to {}."),
+                ("--budget <steps>", "Maximum evaluation steps. Defaults to 100000."),
+                ("--query-results", "Return an array of OPA solution rows with expressions and bindings."),
+                ("--query-metadata", "Include original expression text and 1-based row/column source locations."),
+                ("--strict-builtin-errors", "Report supported built-in errors instead of returning undefined."),
+                ("--merge-base-data", "Share package roots with trusted base data."),
+                ("--test-sleep", "Enable test.sleep replays (up to 16 waits and 100 ms total requested delay).")
+            ])
+            v.p { v =>
+                v.text("The standalone CLI has no OpenSSL dependency; for native RS256/RS384/RS512 JWT signing, run ")
+                v.code { v => v.text("blood run eval.main") }
+                v.text(" from a checkout with OpenSSL 3 or 4 installed. See ")
+                v.link("$ROOT/reference/#evaluate_with_signer") { v => v.text("evaluate_with_signer") }
+                v.text(".")
+            }
+
+            v.h2(id: "inspect") { v => v.text("rego-blood inspect") }
+            v.p { v =>
+                v.text("Inspect any WebAssembly policy module—built by ")
+                v.code { v => v.text("rego-blood build") }
+                v.text(" or ")
+                v.code { v => v.text("opa build") }
+                v.text("—to see its byte size, OPA Wasm ABI version, imports, exports and direct-compiled entrypoint count.")
+            }
+            snippet(mut v, "Shell", "rego-blood inspect policy.wasm\n# File: policy.wasm (1999457 bytes)\n# OPA Wasm ABI: 1.3\n# Imports (7): env.opa_abort, env.opa_builtin4, ..., env.memory\n# Exports (26): memory, ..., opa_wasm_abi_version, opa_wasm_abi_minor_version\n# Direct compiled entrypoints: 2")
+
+            v.h2(id: "alias") { v => v.text("rego-blood alias") }
+            v.p { v =>
+                v.text("Create, list or remove a command alias pointing to ")
+                v.code { v => v.text("rego-blood") }
+                v.text(". On Linux and macOS this creates a symlink; on Windows it writes a ")
+                v.code { v => v.text("<name>.cmd") }
+                v.text(" shim. To prevent clobbering another Rego tool, ")
+                v.code { v => v.text("alias") }
+                v.text(" refuses to overwrite or remove any file it does not manage unless ")
+                v.code { v => v.text("--force") }
+                v.text(" is passed.")
+            }
+            snippet(mut v, "Shell", "rego-blood alias rego                      # create 'rego' beside rego-blood\nrego-blood alias rego --dir ~/.local/bin   # place alias in another directory\nrego-blood alias --shell rego              # print a shell alias (follows mise upgrades)\nrego-blood alias --list                    # list rego-blood aliases in the target dir\nrego-blood alias --remove rego             # remove a managed alias")
+            definitions(mut v, [
+                ("-d, --dir <dir>", "Target directory for creating, listing or removing aliases. Defaults to the directory containing rego-blood."),
+                ("--shell [kind]", "Print a shell alias snippet instead of writing a file. Supports sh, bash, zsh, fish and pwsh (default: sh)."),
+                ("--list", "List aliases managed by rego-blood in --dir (also the default when no name is given)."),
+                ("--remove", "Remove an alias managed by rego-blood."),
+                ("-f, --force", "Replace or remove an existing unmanaged file at the target path.")
+            ])
+
+            v.h2(id: "env") { v => v.text("Environment variables & exit codes") }
+            definitions(mut v, [
+                ("REGO_WASM_ENGINE", "Path to prebuilt engine.wasm used by rego-blood build when --engine is omitted."),
+                ("REGO_BLOOD_VERSION", "Release tag for install.sh / install.ps1 (e.g. v0.1.0). Defaults to latest."),
+                ("REGO_BLOOD_INSTALL_DIR", "Target install directory for install.sh (default ~/.local/bin) or install.ps1 (default %LOCALAPPDATA%\\Programs\\rego-blood)."),
+                ("REGO_BLOOD_ALIAS", "Optional alias name created automatically by install.sh / install.ps1."),
+                ("Exit 0", "Command succeeded (for eval, includes false and unquoted undefined)."),
+                ("Exit 1", "Policy, compilation, evaluation, file I/O or runtime error (details on stderr)."),
+                ("Exit 2", "Invalid command-line flags or missing arguments (usage shown on stderr).")
+            ])
+
+            v.link("$ROOT/wasm/", class: "btn primary") { v => v.text("Read the OPA Wasm guide →") }
+        }
+    }
+}

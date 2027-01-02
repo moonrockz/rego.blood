@@ -93,9 +93,11 @@ test "only reviewers may approve" {
         }
         snippet(mut v, "Shell", "rego-blood eval -i examples/request.json -d examples/permissions.json \\\n  data.host.gate.allow examples/gate.rego")
         v.p { v =>
-            v.text("Expect true. Remove analyst from the request and run it again. The reader role alone cannot run compare. Ready to compile policies to WebAssembly? Follow the ")
+            v.text("Expect true. Remove analyst from the request and run it again. The reader role alone cannot run compare. See the ")
+            v.link("$ROOT/cli/") { v => v.text("CLI reference") }
+            v.text(" for all commands and flags, or follow the ")
             v.link("$ROOT/wasm/") { v => v.text("OPA Wasm guide") }
-            v.text(".")
+            v.text(" to compile policies to WebAssembly.")
         }
         v.link("$ROOT/reference/", class: "btn primary") { v => v.text("Read the API reference →") }
     }

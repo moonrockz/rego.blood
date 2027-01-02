@@ -242,3 +242,86 @@ test "test command, directory discovery and nested JSON data merging work end to
         assert ok.is_some()
     }
 }
+
+test "fmt command formats files, shows diffs, lists changes, writes in place and enforces --fail" {
+    assert (try parse_fmt_args(["-w"])).is_err()
+    assert (try parse_fmt_args(["-w", "-"])).is_err()
+    assert (try parse_fmt_args(["--unknown"])).is_err()
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rego-cli-fmt-")?
+        let root = dir.path().clone()
+        let ok: Option<()> = try {
+            let file = host_join(root, "policy.rego")
+            std.sys.write_text(file.clone(), "package  demo\nimport  rego.v1\ndefault  allow:=false\nallow  if{\n  input.ok==true\n}\n")?
+
+            // --list + --fail detects unformatted file
+            let list_cfg = parse_fmt_args(["-l", "--fail", file.clone()])?
+            let (listed, list_code) = execute_fmt(list_cfg)?
+            assert list_code == 1
+            assert listed == "$file\n"
+
+            // --diff shows unified diff without modifying file
+            let diff_cfg = parse_fmt_args(["-d", file.clone()])?
+            let (diff_out, diff_code) = execute_fmt(diff_cfg)?
+            assert diff_code == 0
+            assert diff_out.contains("--- $file.orig\n+++ $file\n")
+            assert diff_out.contains("+\tinput.ok == true\n")
+
+            // --write --drop-v0-imports formats in place and becomes idempotent
+            let write_cfg = parse_fmt_args(["-w", "--drop-v0-imports", file.clone()])?
+            let (_, write_code) = execute_fmt(write_cfg)?
+            assert write_code == 0
+            let updated = std.sys.Fs.read_text(file.clone())?
+            assert !updated.contains("import rego.v1")
+            assert updated == "package demo\n\ndefault allow := false\nallow if {\n\tinput.ok == true\n}\n"
+
+            let recheck_cfg = parse_fmt_args(["-l", "--fail", file])?
+            let (recheck_out, recheck_code) = execute_fmt(recheck_cfg)?
+            assert recheck_code == 0
+            assert recheck_out == ""
+        }
+        dir.close()?
+        assert ok.is_some()
+    }
+}
+
+test "check command supports --strict and --format json" {
+    assert (try parse_check_args([])).is_err()
+    assert (try parse_check_args(["-f", "yaml", "p.rego"])).is_err()
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rego-cli-check-")?
+        let root = dir.path().clone()
+        let ok: Option<()> = try {
+            let file = host_join(root, "lint.rego")
+            std.sys.write_text(file.clone(), "package lint\nimport data.unused\nallow if {\n\tx := 1\n\tinput.ok\n}\n")?
+
+            // Non-strict passes
+            let base_cfg = parse_check_args([file.clone()])?
+            let (base_out, base_code) = execute_check(base_cfg)?
+            assert base_code == 0 && base_out == ""
+
+            // Strict pretty fails with both findings
+            let strict_cfg = parse_check_args(["-S", file.clone()])?
+            let (pretty_out, strict_code) = execute_check(strict_cfg)?
+            assert strict_code == 1
+            assert pretty_out.contains("2 errors occurred:")
+            assert pretty_out.contains("import data.unused unused")
+            assert pretty_out.contains("assigned var x unused")
+
+            // Strict JSON matches OPA's { "errors": [ ... ] } shape
+            let json_cfg = parse_check_args(["--strict", "-f", "json", file.clone()])?
+            let (json_out, json_code) = execute_check(json_cfg)?
+            assert json_code == 1
+            let parsed = std.json.Value.parse(json_out)?
+            let encoded = parsed.encode()
+            assert encoded.contains("\"errors\":[")
+            assert encoded.contains("\"code\":\"rego_compile_error\"")
+            assert encoded.contains("\"row\":2")
+            assert encoded.contains("\"row\":4")
+        }
+        dir.close()?
+        assert ok.is_some()
+    }
+}

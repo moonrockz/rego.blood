@@ -7,6 +7,7 @@ priv fn cli_docs(mut v: web.View<()>) {
             ("commands", "Commands"),
             ("build", "build"),
             ("check", "check"),
+            ("fmt", "fmt"),
             ("eval", "eval"),
             ("test", "test"),
             ("inspect", "inspect"),
@@ -102,7 +103,8 @@ priv fn cli_docs(mut v: web.View<()>) {
             }
             definitions(mut v, [
                 ("build", "Compile one or more Rego files or directories into a standalone OPA Wasm ABI 1.3 policy.wasm."),
-                ("check", "Parse, link and validate Rego files or directories without evaluating."),
+                ("check", "Parse, link and validate Rego files or directories without evaluating, with optional --strict checks and JSON output."),
+                ("fmt", "Format Rego v1 source files or stdin into canonical OPA style, with --write, --diff, --list, --fail and --drop-v0-imports."),
                 ("eval", "Evaluate a Rego query against JSON or literal Rego input (including stdin '-') and optional base data."),
                 ("test", "Discover and run Rego unit tests (test_* and todo_test_* rules) across files and directories."),
                 ("inspect", "Display the file size, OPA Wasm ABI version, imports, exports and direct-compiled entrypoint count of a .wasm policy."),
@@ -153,8 +155,27 @@ priv fn cli_docs(mut v: web.View<()>) {
                 v.code { v => v.text(".rego") }
                 v.text(" files or directories (searched recursively, skipping hidden entries) together without evaluating. Checks syntax, imports, variable safety, known argument types, conflicting declarations and dependency cycles.")
             }
-            snippet(mut v, "Shell", "rego-blood check examples/publish/")
-            v.p { v => v.text("Exits 0 silently on valid modules, or prints the diagnostic to stderr and exits 1.") }
+            snippet(mut v, "Shell", "rego-blood check examples/publish/\nrego-blood check --strict -f json examples/publish/")
+            definitions(mut v, [
+                ("-S, --strict", "Enable OPA-compatible strict checks for unused imports, unused local variables (assigned or declared) and deprecated built-in calls."),
+                ("-f, --format <pretty|json>", "Output format for diagnostics: pretty (default, printed to stderr) or json (OPA {\"errors\": [...]} object printed to stdout).")
+            ])
+            v.p { v => v.text("Exits 0 silently on valid modules, or prints diagnostics and exits 1.") }
+
+            v.h2(id: "fmt") { v => v.text("rego-blood fmt") }
+            v.p { v =>
+                v.text("Format Rego v1 source files or stdin into canonical OPA style (tab indentation, normalized operator and brace spacing, sorted and deduplicated import blocks, preserved comments and ")
+                v.code { v => v.text("# METADATA") }
+                v.text(" annotations). Validates syntax before and after formatting.")
+            }
+            snippet(mut v, "Shell", "# Print formatted source to stdout\nrego-blood fmt examples/gate.rego\n\n# Check formatting in CI (list differing files and exit 1)\nrego-blood fmt -l --fail examples/\n\n# Rewrite files in place and strip v0 compatibility imports\nrego-blood fmt -w --drop-v0-imports policies/")
+            definitions(mut v, [
+                ("-w, --write", "Overwrite source files in place when formatting changes (cannot be used with stdin)."),
+                ("-d, --diff", "Display unified diffs instead of printing formatted source."),
+                ("-l, --list", "List files whose formatting differs from canonical output."),
+                ("--fail", "Exit with status 1 if any input would be reformatted."),
+                ("--drop-v0-imports", "Remove 'import rego.v1' and 'import future.keywords...' lines from formatted output.")
+            ])
 
             v.h2(id: "eval") { v => v.text("rego-blood eval") }
             v.p { v =>

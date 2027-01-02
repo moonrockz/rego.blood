@@ -45,7 +45,7 @@ priv fn signature(mut v: web.View<()>, name: str, params: str, result: str, sign
 priv fn reference(mut v: web.View<()>) {
     v.div(class: "manual") { v =>
         contents(mut v, "API reference", [
-            ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"), ("test_cases", "test_cases"),
+            ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"), ("check_modules", "check_modules"), ("format_source", "format_source"), ("test_cases", "test_cases"),
             ("query", "query"), ("query-expressions", "Expressions and bindings"), ("query-metadata", "Source locations"), ("evaluate", "evaluate"), ("evaluate_optional", "evaluate_optional"),
             ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("evaluate_with_diagnostics", "evaluate_with_diagnostics"), ("evaluate_with_signer", "evaluate_with_signer"),
             ("evaluate_term_with_signer", "evaluate_term_with_signer"), ("build_wasm", "build_wasm"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
@@ -99,6 +99,35 @@ test "a gate can call a shared rule" {
     assert rego.query(policy, "data.release.allow", input)?
         is .Some(.Bool { value: true })
 }"##)
+            signature(mut v, "check_modules", "sources: Vec<str>, strict: bool", "Vec<CheckIssue>", false, false)
+            v.p { v =>
+                v.text("Validate one or more Rego v1 modules and return any parse, compilation or strict-mode issues as ")
+                v.code { v => v.text("rego.CheckIssue") }
+                v.text(" values (")
+                v.code { v => v.text("code") }
+                v.text(", ")
+                v.code { v => v.text("message") }
+                v.text(", ")
+                v.code { v => v.text("module_index") }
+                v.text(", ")
+                v.code { v => v.text("line") }
+                v.text("). When ")
+                v.code { v => v.text("strict") }
+                v.text(" is true, also reports unused imports, unused local variables and deprecated built-in calls.")
+            }
+            signature(mut v, "format_source", "source: str", "str")
+            signature(mut v, "format_source_with_options", "source: str, options: FormatOptions", "str")
+            v.p { v =>
+                v.text("Format a Rego v1 module into canonical OPA style with tab indentation, normalized spacing and sorted imports while preserving comments and ")
+                v.code { v => v.text("# METADATA") }
+                v.text(" blocks. Pass ")
+                v.code { v => v.text("rego.FormatOptions { drop_v0_imports: true }") }
+                v.text(" to remove ")
+                v.code { v => v.text("import rego.v1") }
+                v.text(" and ")
+                v.code { v => v.text("import future.keywords...") }
+                v.text(" lines.")
+            }
             signature(mut v, "test_cases", "policy: Policy", "Vec<TestCase>", false, false)
             v.p { v =>
                 v.text("Return metadata for all ")

@@ -1,57 +1,143 @@
 namespace rego_cli
 
 priv fn check_usage(prog: str) -> str {
-    "Usage: $prog check <path> ...\n\nParse, link and validate one or more Rego v1 files or directories without evaluating.\n\nOptions:\n  -h, --help  Show this help\n"
+    "Usage: $prog check [options] <path> ...\n\nParse, link and validate one or more Rego v1 files or directories without evaluating.\n\nOptions:\n  -S, --strict          Enable strict checks (unused imports, unused locals, deprecated built-ins)\n  -f, --format <fmt>    Output format: pretty (default) or json\n  -h, --help            Show this help\n"
 }
 
 priv fn eval_usage(prog: str) -> str {
     "Usage: $prog eval [options] <query> <path> ...\n\nEvaluate a Rego query against one or more policy files or directories.\n\nOptions:\n  -i, --input <file|->     JSON input file or '-' for stdin (omit for undefined)\n  --input-term <file|->    Literal Rego input file or '-' for stdin (preserves sets)\n  -d, --data <path|->      Base data JSON file, directory or '-' for stdin (repeatable)\n  --budget <steps>         Evaluation step budget (default: 100000)\n  --query-results          Return OPA solution rows with expressions and bindings\n  --query-metadata         Include source text and row/column locations\n  --strict-builtin-errors  Report supported built-in errors instead of undefined\n  --merge-base-data        Share package roots with base data\n  --trace                  Emit trace() diagnostic notes to stderr\n  --test-sleep             Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help               Show this help\n"
 }
 
-priv fn run_check(prog: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let paths: Vec<str> = []
+priv struct CheckConfig {
+    paths: Vec<str> = []
+    strict: bool = false
+    format: str = "pretty"
+    help: bool = false
+}
+
+priv fn parse_check_args(args: Vec<str>) -> CheckConfig fails { CliError } {
+    let cfg = CheckConfig {}
+    let i = 0u64
     let positional_only = false
-    for arg in args {
+    while i < args.len() {
+        let arg = args[i].clone()
         if !positional_only && arg == "--" {
             positional_only = true
+            i += 1
             continue
         }
-        if !positional_only && (arg == "-h" || arg == "--help") {
-            return print_out(check_usage(prog))
-        }
         if !positional_only && arg.starts_with("-") && arg != "-" {
-            std.sys.Stdio.eprintln("error: unknown option '$arg'\n\n${check_usage(prog)}")
-            return 2
+            let (flag, inline) = split_option(arg)
+            match flag {
+                "-h" | "--help" => { cfg.help = true; return cfg },
+                "-S" | "--strict" => {
+                    if inline.is_some() { fail .Usage("option '$flag' does not take a value") }
+                    cfg.strict = true
+                },
+                "-f" | "--format" => {
+                    let fmt = next_value(args, mut i, inline, flag)?
+                    if fmt != "pretty" && fmt != "json" {
+                        fail .Usage("invalid format '$fmt' (expected pretty or json)")
+                    }
+                    cfg.format = fmt
+                },
+                _ => fail .Usage("unknown option '$flag'"),
+            }
+        } else {
+            cfg.paths.push(arg)
         }
-        paths.push(arg.clone())
+        i += 1
     }
-    if paths.is_empty() {
-        std.sys.Stdio.eprintln("error: expected at least one .rego file or directory\n\n${check_usage(prog)}")
-        return 2
+    if cfg.paths.is_empty() {
+        fail .Usage("expected at least one .rego file or directory")
     }
-    let discovered = discover_paths(paths, false) catch {
-        CliError.Usage(msg) => { std.sys.Stdio.eprintln("error: $msg"); return 2 },
-        CliError.Fail(msg) => { std.sys.Stdio.eprintln("error: $msg"); return 1 },
+    cfg
+}
+
+priv fn format_check_issues_json(issues: Vec<rego.CheckIssue>, files: Vec<str>) -> str {
+    let arr: Vec<std.json.Value> = []
+    for issue in issues {
+        let file = if issue.module_index < files.len() { files[issue.module_index].clone() } else { "" }
+        let loc = std.json.object()
+        loc.push("file", .Str { value: file })
+        loc.push("row", std.json.Value.from_i64(issue.line.to_i64()))
+        let item = std.json.object()
+        item.push("message", .Str { value: issue.message.clone() })
+        item.push("code", .Str { value: issue.code.clone() })
+        item.push("location", loc.finish())
+        arr.push(item.finish())
     }
+    let root = std.json.object()
+    root.push("errors", .List { items: arr.items })
+    "${root.finish().encode()}\n"
+}
+
+priv fn format_check_issues_pretty(issues: Vec<rego.CheckIssue>, files: Vec<str>) -> str {
+    let n = issues.len()
+    let header = if n == 1 { "1 error occurred:" } else { "$n errors occurred:" }
+    let out = "$header\n"
+    for issue in issues {
+        let file = if issue.module_index < files.len() { files[issue.module_index].clone() } else { "<module>" }
+        out.push("$file:${issue.line}: ${issue.code}: ${issue.message}\n")
+    }
+    out
+}
+
+priv fn execute_check(cfg: CheckConfig) -> (str, u8) needs { std.sys.Fs } fails { CliError } {
+    let discovered = discover_paths(cfg.paths, false)?
     if discovered.rego_files.is_empty() {
-        std.sys.Stdio.eprintln("error: no .rego files found")
-        return 1
+        fail .Fail("no .rego files found")
     }
     let sources: Vec<str> = []
     for file in discovered.rego_files {
         let text = std.sys.Fs.read_text(file) catch {
-            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: cannot read '$file'"); return 1 },
-            std.Malformed { .. } => { std.sys.Stdio.eprintln("error: invalid UTF-8 in '$file'"); return 1 },
+            std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
+            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
         }
         sources.push(text)
     }
-    let _ = rego.compile_modules(sources) catch {
-        error => {
-            std.sys.Stdio.eprintln("$error")
+    let issues = rego.check_modules(sources, cfg.strict)
+    if issues.is_empty() {
+        return ("", 0)
+    }
+    let rendered = if cfg.format == "json" {
+        format_check_issues_json(issues, discovered.rego_files)
+    } else {
+        format_check_issues_pretty(issues, discovered.rego_files)
+    }
+    (rendered, 1)
+}
+
+priv fn run_check(prog: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = parse_check_args(args) catch {
+        CliError.Usage(msg) => {
+            std.sys.Stdio.eprintln("error: $msg\n\n${check_usage(prog)}")
+            return 2
+        },
+        CliError.Fail(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
             return 1
         },
     }
-    0
+    if cfg.help { return print_out(check_usage(prog)) }
+    let (rendered, code) = execute_check(cfg) catch {
+        CliError.Usage(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2
+        },
+        CliError.Fail(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1
+        },
+    }
+    if code != 0 {
+        if cfg.format == "json" {
+            let _ = print_out(rendered)
+        } else {
+            std.sys.Stdio.eprintln(rendered.trim_end())
+        }
+    }
+    code
 }
 
 priv struct EvalConfig {

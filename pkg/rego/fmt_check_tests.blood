@@ -1,0 +1,57 @@
+namespace rego
+
+test "format_source normalizes indentation, spacing, imports, comments and preserves literals" {
+    let messy = "package   demo\r\nimport data.z\r\nimport data.a\r\nimport   rego.v1\r\nimport data.a\r\n# METADATA\r\n# title: Check\r\ndefault  allow:=false\r\nallow  if{\r\n  x:=a.val-1\r\n  y:=-1\r\n  z:=data.z.fn(x,{\r\n      \"k\":\"v\",\r\n  })\r\n  z=={\"k\": \"v\"}\r\n  every  n  in  [1,2,3]{n>0}\r\n  msg:=$`Hi {x}`\r\n  raw:=`\r\n  keep   spaces\r\n`\r\n}\r\n"
+    let formatted = format_source(messy)?
+    assert formatted.contains("package demo\n\nimport rego.v1\nimport data.a\nimport data.z\n\n")
+    assert formatted.contains("# METADATA\n# title: Check\ndefault allow := false\n")
+    assert formatted.contains("\tx := a.val - 1\n")
+    assert formatted.contains("\ty := -1\n")
+    assert formatted.contains("\tz := data.z.fn(x, {\n\t\t\"k\": \"v\",\n\t})\n")
+    assert formatted.contains("\tevery n in [1, 2, 3] { n > 0 }\n")
+    assert formatted.contains("\tmsg := $`Hi {x}`\n")
+    assert formatted.contains("\traw := `\n  keep   spaces\n`\n")
+    // Idempotent
+    assert format_source(formatted)? == formatted
+
+    // --drop-v0-imports strips rego.v1 and future.keywords.*
+    let stripped = format_source_with_options(messy, FormatOptions { drop_v0_imports: true })?
+    assert !stripped.contains("import rego.v1")
+    assert stripped.contains("import data.a\nimport data.z\n")
+
+    // Invalid Rego fails with Error.Invalid
+    assert (try format_source("package broken\nallow if {\n")) is .Err(.Invalid { .. })
+}
+
+test "check_modules reports parse, compile and strict lint findings accurately" {
+    let clean = "package ok\nimport rego.v1\nimport data.helper as h\nval := x if {\n\tx := h.num\n\t_ := input.extra\n}\n"
+    assert check_modules([clean.clone()], false).is_empty()
+    assert check_modules([clean], true).is_empty()
+
+    // Syntax error pinpoints module_index and line
+    let good = "package a\nx := 1\n"
+    let bad = "package b\nallow if {\n"
+    let err_issues = check_modules([good, bad], false)
+    assert err_issues.len() == 1
+    assert err_issues[0].module_index == 1
+    assert err_issues[0].code == "rego_parse_error"
+
+    // Deprecated built-in reports rego_type_error in both default and strict mode
+    let dep_src = "package dep\nr := set_diff({1, 2}, {2})\n"
+    let dep_issues = check_modules([dep_src], false)
+    assert dep_issues.len() == 1
+    assert dep_issues[0].line == 2
+    assert dep_issues[0].code == "rego_type_error"
+    assert dep_issues[0].message == "deprecated built-in function calls in expression: set_diff"
+
+    // Strict mode catches unused imports and unused assigned/declared locals
+    let strict_src = "package lint\nimport data.unused_pkg\nimport data.other as o\nallow if {\n\tsome dead_decl in [1, 2]\n\tdead_assign := 1\n\tinput.ok\n}\ncomp := [1 | y := 2; input.ok]\n"
+    assert check_modules([strict_src.clone()], false).is_empty()
+    let strict_issues = check_modules([strict_src], true)
+    assert strict_issues.len() == 5
+    assert strict_issues[0].line == 2 && strict_issues[0].message == "import data.unused_pkg unused"
+    assert strict_issues[1].line == 3 && strict_issues[1].message == "import data.other as o unused"
+    assert strict_issues[2].line == 5 && strict_issues[2].message == "declared var dead_decl unused"
+    assert strict_issues[3].line == 6 && strict_issues[3].message == "assigned var dead_assign unused"
+    assert strict_issues[4].line == 9 && strict_issues[4].message == "assigned var y unused"
+}

@@ -1,0 +1,178 @@
+namespace rego_cli
+
+priv fn fmt_usage(prog: str) -> str {
+    "Usage: $prog fmt [options] [path ...]\n\nFormat Rego v1 source files into canonical OPA style.\nReads from stdin when no path (or '-') is provided.\n\nOptions:\n  -w, --write            Overwrite source files in place\n  -d, --diff             Display diffs instead of formatted source\n  -l, --list             List files whose formatting differs\n      --fail             Exit with status 1 if any input would be reformatted\n      --drop-v0-imports  Drop 'import rego.v1' and 'import future.keywords...'\n  -h, --help             Show this help\n"
+}
+
+priv struct FmtConfig {
+    paths: Vec<str> = []
+    write: bool = false
+    diff: bool = false
+    list: bool = false
+    fail_on_diff: bool = false
+    drop_v0_imports: bool = false
+    help: bool = false
+}
+
+priv fn parse_fmt_args(args: Vec<str>) -> FmtConfig fails { CliError } {
+    let cfg = FmtConfig {}
+    let i = 0u64
+    let positional_only = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        if !positional_only && arg == "--" {
+            positional_only = true
+            i += 1
+            continue
+        }
+        if !positional_only && arg.starts_with("-") && arg != "-" {
+            let (flag, inline) = split_option(arg)
+            if inline.is_some() { fail .Usage("option '$flag' does not take a value") }
+            match flag {
+                "-h" | "--help" => { cfg.help = true; return cfg },
+                "-w" | "--write" => { cfg.write = true },
+                "-d" | "--diff" => { cfg.diff = true },
+                "-l" | "--list" => { cfg.list = true },
+                "--fail" => { cfg.fail_on_diff = true },
+                "--drop-v0-imports" => { cfg.drop_v0_imports = true },
+                _ => fail .Usage("unknown option '$flag'"),
+            }
+        } else {
+            cfg.paths.push(arg)
+        }
+        i += 1
+    }
+    if cfg.write && (cfg.paths.is_empty() || cfg.paths.contains("-")) {
+        fail .Usage("cannot use --write when formatting stdin")
+    }
+    cfg
+}
+
+priv fn split_lines_keep_content(text: str) -> Vec<str> {
+    let normalized = text.replace("\r\n", "\n")
+    if normalized.is_empty() { return [] }
+    let trimmed = if normalized.ends_with("\n") { normalized[..normalized.len() - 1].clone() } else { normalized }
+    trimmed.split("\n")
+}
+
+priv fn unified_diff(label: str, original: str, formatted: str) -> str {
+    let old_lines = split_lines_keep_content(original)
+    let new_lines = split_lines_keep_content(formatted)
+    let prefix = 0u64
+    while prefix < old_lines.len() && prefix < new_lines.len() && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1
+    }
+    let old_end = old_lines.len()
+    let new_end = new_lines.len()
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1
+        new_end -= 1
+    }
+    let ctx_start = if prefix > 3 { prefix - 3 } else { 0u64 }
+    let old_ctx_end = std.num.min(old_end + 3, old_lines.len())
+    let new_ctx_end = std.num.min(new_end + 3, new_lines.len())
+    let old_count = old_ctx_end - ctx_start
+    let new_count = new_ctx_end - ctx_start
+    let out = "--- $label.orig\n+++ $label\n@@ -${ctx_start + 1},$old_count +${ctx_start + 1},$new_count @@\n"
+    for k in ctx_start..prefix {
+        out.push(" ${old_lines[k]}\n")
+    }
+    for k in prefix..old_end {
+        out.push("-${old_lines[k]}\n")
+    }
+    for k in prefix..new_end {
+        out.push("+${new_lines[k]}\n")
+    }
+    for k in old_end..old_ctx_end {
+        out.push(" ${old_lines[k]}\n")
+    }
+    out
+}
+
+priv fn execute_fmt(cfg: FmtConfig) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let options = rego.FormatOptions { drop_v0_imports: cfg.drop_v0_imports }
+    let out = ""
+    let changed_any = false
+
+    // Stdin mode when no paths are passed or '-' is specified.
+    if cfg.paths.is_empty() || (cfg.paths.len() == 1 && cfg.paths[0] == "-") {
+        let raw = read_stdin_text()?
+        let formatted = rego.format_source_with_options(raw, options) catch {
+            err => fail .Fail("<stdin>: $err"),
+        }
+        let changed = raw != formatted
+        if changed { changed_any = true }
+        if cfg.list {
+            if changed { out.push("<stdin>\n") }
+        } else if cfg.diff {
+            if changed { out.push(unified_diff("<stdin>", raw, formatted)) }
+        } else {
+            out.push(formatted)
+        }
+        let code: u8 = if cfg.fail_on_diff && changed_any { 1 } else { 0 }
+        return (out, code)
+    }
+
+    let discovered = discover_paths(cfg.paths, false)?
+    if discovered.rego_files.is_empty() {
+        fail .Fail("no .rego files found")
+    }
+
+    for file in discovered.rego_files {
+        let raw = std.sys.Fs.read_text(file) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
+            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
+        }
+        let formatted = rego.format_source_with_options(raw, options) catch {
+            err => fail .Fail("$file: $err"),
+        }
+        let changed = raw != formatted
+        if changed { changed_any = true }
+        if cfg.write {
+            if changed {
+                std.sys.write_text(file, formatted) catch {
+                    std.sys.IoError { .. } => fail .Fail("cannot write '$file'"),
+                }
+            }
+        }
+        if cfg.list {
+            if changed { out.push("$file\n") }
+        } else if cfg.diff {
+            if changed { out.push(unified_diff(file, raw, formatted)) }
+        } else if !cfg.write {
+            out.push(formatted)
+        }
+    }
+
+    let code: u8 = if cfg.fail_on_diff && changed_any { 1 } else { 0 }
+    (out, code)
+}
+
+priv fn run_fmt(prog: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = parse_fmt_args(args) catch {
+        CliError.Usage(msg) => {
+            std.sys.Stdio.eprintln("error: $msg\n\n${fmt_usage(prog)}")
+            return 2
+        },
+        CliError.Fail(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1
+        },
+    }
+    if cfg.help { return print_out(fmt_usage(prog)) }
+    let (out, code) = execute_fmt(cfg) catch {
+        CliError.Usage(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2
+        },
+        CliError.Fail(msg) => {
+            std.sys.Stdio.eprintln("$msg")
+            return 1
+        },
+    }
+    if !out.is_empty() {
+        let rc = print_out(out)
+        if rc != 0 { return rc }
+    }
+    code
+}

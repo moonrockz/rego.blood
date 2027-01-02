@@ -8,6 +8,7 @@ priv fn cli_docs(mut v: web.View<()>) {
             ("build", "build"),
             ("check", "check"),
             ("eval", "eval"),
+            ("test", "test"),
             ("inspect", "inspect"),
             ("alias", "alias"),
             ("env", "Env & exit codes")
@@ -100,9 +101,10 @@ priv fn cli_docs(mut v: web.View<()>) {
                 v.text(", help text reflects the invoked name.")
             }
             definitions(mut v, [
-                ("build", "Compile one or more Rego modules into a standalone OPA Wasm ABI 1.3 policy.wasm."),
-                ("check", "Parse, link and validate Rego modules without evaluating."),
-                ("eval", "Evaluate a Rego query against JSON or literal Rego input and optional base data."),
+                ("build", "Compile one or more Rego files or directories into a standalone OPA Wasm ABI 1.3 policy.wasm."),
+                ("check", "Parse, link and validate Rego files or directories without evaluating."),
+                ("eval", "Evaluate a Rego query against JSON or literal Rego input (including stdin '-') and optional base data."),
+                ("test", "Discover and run Rego unit tests (test_* and todo_test_* rules) across files and directories."),
                 ("inspect", "Display the file size, OPA Wasm ABI version, imports, exports and direct-compiled entrypoint count of a .wasm policy."),
                 ("alias", "Create, list or remove a command alias pointing to rego-blood, or print a shell alias snippet."),
                 ("version", "Print the rego.blood CLI version (also -V or --version)."),
@@ -149,24 +151,32 @@ priv fn cli_docs(mut v: web.View<()>) {
             v.p { v =>
                 v.text("Parse, link and validate one or more ")
                 v.code { v => v.text(".rego") }
-                v.text(" modules together without evaluating. Checks syntax, imports, variable safety, known argument types, conflicting declarations and dependency cycles.")
+                v.text(" files or directories (searched recursively, skipping hidden entries) together without evaluating. Checks syntax, imports, variable safety, known argument types, conflicting declarations and dependency cycles.")
             }
-            snippet(mut v, "Shell", "rego-blood check examples/publish/gate.rego examples/publish/checks.rego")
+            snippet(mut v, "Shell", "rego-blood check examples/publish/")
             v.p { v => v.text("Exits 0 silently on valid modules, or prints the diagnostic to stderr and exits 1.") }
 
             v.h2(id: "eval") { v => v.text("rego-blood eval") }
             v.p { v =>
-                v.text("Evaluate a Rego path or query expression against one or more policy files. Options can appear before or after positional arguments. Omit ")
+                v.text("Evaluate a Rego path or query expression against one or more policy files or directories. Options can appear before or after positional arguments. Pass ")
+                v.code { v => v.text("-") }
+                v.text(" to ")
+                v.code { v => v.text("-i") }
+                v.text(", ")
+                v.code { v => v.text("--input-term") }
+                v.text(" or ")
+                v.code { v => v.text("-d") }
+                v.text(" to read from stdin, or omit ")
                 v.code { v => v.text("-i") }
                 v.text(" to leave ")
                 v.code { v => v.text("input") }
                 v.text(" undefined.")
             }
-            snippet(mut v, "Shell", "# Evaluate a rule with JSON input and base data\nrego-blood eval -i examples/request.json -d examples/permissions.json \\\n  data.host.gate.allow examples/gate.rego\n\n# Query bindings with source locations\nrego-blood eval --query-metadata -i examples/workload.json \\\n  \"some c in input.containers; c.cpu\" examples/workload.rego")
+            snippet(mut v, "Shell", "# Evaluate a rule with JSON input and base data\nrego-blood eval -i examples/request.json -d examples/permissions.json \\\n  data.host.gate.allow examples/gate.rego\n\n# Pipe JSON input on stdin\necho '{\"roles\":[\"analyst\"],\"command\":\"compare\"}' | \\\n  rego-blood eval -i - -d examples/permissions.json data.host.gate.allow examples/gate.rego\n\n# Query bindings with source locations\nrego-blood eval --query-metadata -i examples/workload.json \\\n  \"some c in input.containers; c.cpu\" examples/workload.rego")
             definitions(mut v, [
-                ("-i, --input <file>", "JSON input file. Omit to leave input undefined (distinct from explicit JSON null)."),
-                ("--input-term <file>", "Literal Rego input file that preserves sets (cannot be combined with --input)."),
-                ("-d, --data <file>", "Base data JSON object file. Defaults to {}."),
+                ("-i, --input <file|->", "JSON input file, or '-' to read from stdin. Omit to leave input undefined (distinct from explicit JSON null)."),
+                ("--input-term <file|->", "Literal Rego input file (or '-' for stdin) that preserves sets (cannot be combined with --input)."),
+                ("-d, --data <path|->", "Base data JSON file, directory of .json files or '-' for stdin (repeatable; subdirectories nest under their directory name). Defaults to {}."),
                 ("--budget <steps>", "Maximum evaluation steps. Defaults to 100000."),
                 ("--query-results", "Return an array of OPA solution rows with expressions and bindings."),
                 ("--query-metadata", "Include original expression text and 1-based row/column source locations."),
@@ -181,6 +191,35 @@ priv fn cli_docs(mut v: web.View<()>) {
                 v.link("$ROOT/reference/#evaluate_with_signer") { v => v.text("evaluate_with_signer") }
                 v.text(".")
             }
+
+            v.h2(id: "test") { v => v.text("rego-blood test") }
+            v.p { v =>
+                v.text("Discover and execute Rego unit tests across one or more ")
+                v.code { v => v.text(".rego") }
+                v.text(" files, ")
+                v.code { v => v.text(".json") }
+                v.text(" base data files or directories (searched recursively, skipping hidden entries). Rules prefixed with ")
+                v.code { v => v.text("test_") }
+                v.text(" pass only when they evaluate to boolean ")
+                v.code { v => v.text("true") }
+                v.text("; rules prefixed with ")
+                v.code { v => v.text("todo_test_") }
+                v.text(" are reported as skipped. JSON files inside subdirectories nest under their relative directory names in ")
+                v.code { v => v.text("data") }
+                v.text(", matching OPA.")
+            }
+            snippet(mut v, "Shell", "rego-blood test -v policies/\nrego-blood test -r \"allow|deny\" -f json policies/\nrego-blood test -z policies/    # exit 0 when only todo_test_* cases are skipped")
+            definitions(mut v, [
+                ("-v, --verbose", "Print every test result (PASS, FAIL, SKIPPED, ERROR) instead of only failures."),
+                ("-f, --format <pretty|json>", "Output format. 'json' emits an OPA-compatible JSON array of test results. Defaults to pretty."),
+                ("-r, --run <regex>", "Run only tests whose full path (data.<pkg>.<name>) matches the regular expression."),
+                ("-z, --exit-zero-on-skipped", "Exit 0 when todo_test_* cases are skipped and no tests fail or error."),
+                ("--fail-on-empty", "Exit 1 if no tests were discovered or matched by --run."),
+                ("--budget <steps>", "Maximum evaluation steps per test. Defaults to 1,000,000."),
+                ("--strict-builtin-errors", "Report supported built-in errors as test errors instead of FAIL."),
+                ("--merge-base-data", "Share package roots with base data."),
+                ("--test-sleep", "Enable test.sleep replays (up to 16 waits and 100 ms total per test).")
+            ])
 
             v.h2(id: "inspect") { v => v.text("rego-blood inspect") }
             v.p { v =>

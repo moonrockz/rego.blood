@@ -82,9 +82,22 @@ priv struct Rule {
     body: Vec<Step>
 }
 
+/// Metadata for a discovered Rego unit test (`test_*` or `todo_test_*`).
+@derive(Eq, Show)
+pub struct TestCase {
+    pub package_name: str
+    pub name: str
+    pub path: str
+    pub module_index: u64
+    pub line: u64
+    pub skipped: bool
+    pub has_params: bool
+}
+
 /// An immutable, validated policy. Query by data path or Rego expression.
 pub struct Policy {
     pub package_name: str
+    priv packages: Vec<str> = []
     priv rules: Vec<Rule>
     priv host_ids: Map<str, u64> = Map.new()
     priv types: TypeChecker = TypeChecker {}

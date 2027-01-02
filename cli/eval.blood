@@ -1,15 +1,15 @@
 namespace rego_cli
 
 priv fn check_usage(prog: str) -> str {
-    "Usage: $prog check <file.rego> ...\n\nParse, link and validate one or more Rego v1 modules without evaluating.\n\nOptions:\n  -h, --help  Show this help\n"
+    "Usage: $prog check <path> ...\n\nParse, link and validate one or more Rego v1 files or directories without evaluating.\n\nOptions:\n  -h, --help  Show this help\n"
 }
 
 priv fn eval_usage(prog: str) -> str {
-    "Usage: $prog eval [options] <query> <file.rego> ...\n\nEvaluate a Rego query against one or more policy files.\n\nOptions:\n  -i, --input <file>       JSON input file (omit to leave input undefined)\n  --input-term <file>      Literal Rego input file (preserves sets)\n  -d, --data <file>        Base data JSON file (default: {})\n  --budget <steps>         Evaluation step budget (default: 100000)\n  --query-results          Return OPA solution rows with expressions and bindings\n  --query-metadata         Include source text and row/column locations\n  --strict-builtin-errors  Report supported built-in errors instead of undefined\n  --merge-base-data        Share package roots with base data\n  --test-sleep             Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help               Show this help\n"
+    "Usage: $prog eval [options] <query> <path> ...\n\nEvaluate a Rego query against one or more policy files or directories.\n\nOptions:\n  -i, --input <file|->     JSON input file or '-' for stdin (omit for undefined)\n  --input-term <file|->    Literal Rego input file or '-' for stdin (preserves sets)\n  -d, --data <path|->      Base data JSON file, directory or '-' for stdin (repeatable)\n  --budget <steps>         Evaluation step budget (default: 100000)\n  --query-results          Return OPA solution rows with expressions and bindings\n  --query-metadata         Include source text and row/column locations\n  --strict-builtin-errors  Report supported built-in errors instead of undefined\n  --merge-base-data        Share package roots with base data\n  --test-sleep             Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help               Show this help\n"
 }
 
 priv fn run_check(prog: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let files: Vec<str> = []
+    let paths: Vec<str> = []
     let positional_only = false
     for arg in args {
         if !positional_only && arg == "--" {
@@ -23,14 +23,22 @@ priv fn run_check(prog: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
             std.sys.Stdio.eprintln("error: unknown option '$arg'\n\n${check_usage(prog)}")
             return 2
         }
-        files.push(arg.clone())
+        paths.push(arg.clone())
     }
-    if files.is_empty() {
-        std.sys.Stdio.eprintln("error: expected at least one .rego file\n\n${check_usage(prog)}")
+    if paths.is_empty() {
+        std.sys.Stdio.eprintln("error: expected at least one .rego file or directory\n\n${check_usage(prog)}")
         return 2
     }
+    let discovered = discover_paths(paths, false) catch {
+        CliError.Usage(msg) => { std.sys.Stdio.eprintln("error: $msg"); return 2 },
+        CliError.Fail(msg) => { std.sys.Stdio.eprintln("error: $msg"); return 1 },
+    }
+    if discovered.rego_files.is_empty() {
+        std.sys.Stdio.eprintln("error: no .rego files found")
+        return 1
+    }
     let sources: Vec<str> = []
-    for file in files {
+    for file in discovered.rego_files {
         let text = std.sys.Fs.read_text(file) catch {
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: cannot read '$file'"); return 1 },
             std.Malformed { .. } => { std.sys.Stdio.eprintln("error: invalid UTF-8 in '$file'"); return 1 },
@@ -51,7 +59,7 @@ priv struct EvalConfig {
     files: Vec<str> = []
     input_file: Option<str> = .None
     input_term_file: Option<str> = .None
-    data_file: Option<str> = .None
+    data_files: Vec<str> = []
     budget: u64 = 100000
     strict: bool = false
     merge: bool = false
@@ -79,7 +87,7 @@ priv fn parse_eval_args(args: Vec<str>) -> EvalConfig fails { CliError } {
                 "-h" | "--help" => { cfg.help = true; return cfg },
                 "-i" | "--input" => { cfg.input_file = .Some(next_value(args, mut i, inline, flag)?) },
                 "--input-term" => { cfg.input_term_file = .Some(next_value(args, mut i, inline, flag)?) },
-                "-d" | "--data" => { cfg.data_file = .Some(next_value(args, mut i, inline, flag)?) },
+                "-d" | "--data" => { cfg.data_files.push(next_value(args, mut i, inline, flag)?) },
                 "--budget" => {
                     let raw = next_value(args, mut i, inline, flag)?
                     let n = std.num.parse_u64(raw) catch {
@@ -103,8 +111,17 @@ priv fn parse_eval_args(args: Vec<str>) -> EvalConfig fails { CliError } {
     if cfg.input_file.is_some() && cfg.input_term_file.is_some() {
         fail .Usage("cannot combine --input and --input-term")
     }
+    let stdin_count = 0u64
+    if cfg.input_file == .Some("-") { stdin_count += 1 }
+    if cfg.input_term_file == .Some("-") { stdin_count += 1 }
+    for d in cfg.data_files {
+        if d == "-" { stdin_count += 1 }
+    }
+    if stdin_count > 1 {
+        fail .Usage("cannot read multiple inputs from stdin ('-')")
+    }
     if positionals.len() < 2 {
-        fail .Usage("expected a query and at least one .rego file")
+        fail .Usage("expected a query and at least one .rego file or directory")
     }
     cfg.query = positionals[0].clone()
     cfg.files = positionals.slice(1, positionals.len())
@@ -118,9 +135,13 @@ priv fn query_seed() -> Option<[u8; 16]> needs { std.sys.Random } {
     .Some(seed)
 }
 
-priv fn execute_eval(cfg: EvalConfig) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+priv fn execute_eval(cfg: EvalConfig) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { CliError } {
+    let discovered = discover_paths(cfg.files, false)?
+    if discovered.rego_files.is_empty() {
+        fail .Fail("no .rego files found")
+    }
     let sources: Vec<str> = []
-    for file in cfg.files {
+    for file in discovered.rego_files {
         let text = std.sys.Fs.read_text(file) catch {
             std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
             std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
@@ -131,30 +152,16 @@ priv fn execute_eval(cfg: EvalConfig) -> str needs { std.sys.Fs, std.sys.Clock, 
         error => fail .Fail("$error")
     }
     let input: Option<std.json.Value> = if cfg.input_file is .Some(path) {
-        let raw = std.sys.Fs.read_text(path) catch {
-            std.sys.IoError { .. } => fail .Fail("cannot read '$path'"),
-            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$path'"),
-        }
+        let raw = read_file_or_stdin(path)?
         let parsed = std.json.Value.parse(raw) catch {
             std.json.Bad { .. } => fail .Fail("invalid JSON in '$path'")
         }
         .Some(parsed)
     } else { .None }
     let ground = if cfg.input_term_file is .Some(path) {
-        std.sys.Fs.read_text(path) catch {
-            std.sys.IoError { .. } => fail .Fail("cannot read '$path'"),
-            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$path'"),
-        }
+        read_file_or_stdin(path)?
     } else { "" }
-    let data = if cfg.data_file is .Some(path) {
-        let raw = std.sys.Fs.read_text(path) catch {
-            std.sys.IoError { .. } => fail .Fail("cannot read '$path'"),
-            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$path'"),
-        }
-        std.json.Value.parse(raw) catch {
-            std.json.Bad { .. } => fail .Fail("invalid JSON in '$path'")
-        }
-    } else { std.json.object().finish() }
+    let data = load_base_data(cfg.data_files)?
 
     let options = rego.Options {
         budget: cfg.budget,
@@ -188,8 +195,8 @@ priv fn execute_eval(cfg: EvalConfig) -> str needs { std.sys.Fs, std.sys.Clock, 
             },
             .Err(.Evaluation { code, message, module_index, line }) => {
                 if module_index == 64 { fail .Fail("query:$line: $code: $message") }
-                if line > 0 && module_index < cfg.files.len() {
-                    fail .Fail("${cfg.files[module_index]}:$line: $code: $message")
+                if line > 0 && module_index < discovered.rego_files.len() {
+                    fail .Fail("${discovered.rego_files[module_index]}:$line: $code: $message")
                 }
                 fail .Fail("$code: $message")
             },

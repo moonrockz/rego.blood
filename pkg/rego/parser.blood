@@ -699,7 +699,7 @@ pub fn compile(source: str) -> Policy fails { Error } {
     let rules = module_rules(mut p, mut metadata)?
     lower_paths(mut rules)?
     add_parents(mut rules)
-    let policy = Policy { package_name, rules }
+    let policy = Policy { package_name: package_name.clone(), packages: [package_name], rules }
     validate(mut policy, metadata, [p.imports])?
     policy
 }
@@ -775,9 +775,45 @@ priv fn link_modules(sources: Vec<str>, host_arities: Map<str, u64>) -> Policy f
     }
     lower_paths(mut rules)?
     add_parents(mut rules)
-    let policy = Policy { package_name: packages[0].clone(), rules, roots, host_ids }
+    let policy = Policy { package_name: packages[0].clone(), packages, rules, roots, host_ids }
     validate(mut policy, metadata, imports, host_arities)?
     policy
+}
+
+/// Discover `test_*` and `todo_test_*` rules in declaration order, deduplicated by path.
+pub fn test_cases(policy: Policy) -> Vec<TestCase> {
+    let seen: Set<str> = Set.new()
+    let found: Vec<TestCase> = []
+    for rule in policy.rules {
+        let pkg = if rule.module_index < policy.packages.len() {
+            policy.packages[rule.module_index].clone()
+        } else {
+            policy.package_name.clone()
+        }
+        let prefix = "@$pkg."
+        let local = if rule.name.starts_with(prefix) {
+            rule.name[prefix.len()..].clone()
+        } else if rule.name.starts_with("@") {
+            continue
+        } else {
+            rule.name.clone()
+        }
+        if local.contains(".") { continue }
+        let skipped = local.starts_with("todo_test_")
+        if !skipped && !local.starts_with("test_") { continue }
+        let path = "data.$pkg.$local"
+        if !seen.insert(path.clone()) { continue }
+        found.push(TestCase {
+            package_name: pkg,
+            name: local,
+            path,
+            module_index: rule.module_index,
+            line: rule.line,
+            skipped,
+            has_params: !rule.params.is_empty(),
+        })
+    }
+    found
 }
 
 // A keyed rule with no matches evaluates to an empty object. It can
@@ -805,7 +841,7 @@ priv fn add_parents(mut rules: Vec<Rule>) {
             }
             if seen.insert(name.clone()) {
                 let head = Expr.Apply("#entry", [.Literal(string(field)), .Qualified(name.clone())])
-                parents.push(Rule { name: parent.clone(), head, line: rule.line, branch: true, keyed: true, partial: false, fallback: false, body: [] })
+                parents.push(Rule { name: parent.clone(), head, line: rule.line, module_index: rule.module_index, branch: true, keyed: true, partial: false, fallback: false, body: [] })
             }
             parent = name
         }

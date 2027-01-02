@@ -209,11 +209,14 @@ Or build from source with Blood 0.0.30, Clang and `wasm-ld`:
 blood build rego_cli.main --release -o rego-blood
 ```
 
-Then check policies, evaluate queries or compile OPA Wasm modules:
+Then check policies, evaluate queries, run Rego unit tests or compile OPA Wasm modules:
 
 ```sh
-rego-blood check examples/workload.rego
+rego-blood check examples/publish/
 rego-blood eval -i examples/workload.json data.workload.allow examples/workload.rego
+echo '{"roles":["analyst"],"command":"compare"}' | \
+  rego-blood eval -i - -d examples/permissions.json data.host.gate.allow examples/gate.rego
+rego-blood test -v policies/
 rego-blood build -e workload/allow -e workload/missing -o policy.wasm examples/workload.rego
 rego-blood inspect policy.wasm
 ```

@@ -1,7 +1,7 @@
 namespace rego_cli
 
 priv fn build_usage(prog: str) -> str {
-    "Usage: $prog build -e <path> [-e <path> ...] [options] <file.rego> ...\n\nCompile Rego v1 policies into a standalone OPA Wasm ABI 1.3 policy.wasm.\n\nOptions:\n  -e, --entrypoint <path>  Slash-separated rule or document path without data/ (repeatable)\n  -o, --output <file>      Output Wasm file path (default: policy.wasm)\n  --builtin <name=arity>   Register a custom host built-in with arity 0..4 (repeatable)\n  --budget <steps>         Evaluation step budget per decision (default: 10000000)\n  --heap-size <MiB>        SDK heap size in whole MiB from 1 to 256 (default: 2)\n  --engine <path>          Path to prebuilt engine.wasm (or set REGO_WASM_ENGINE)\n  --rebuild-engine         Rebuild wasm/target/engine.wasm via wasm/build.sh before bundling\n  --explain                Print whether each entrypoint compiled to wasm or plan\n  --plan-only              Disable direct Wasm code generation\n  -h, --help               Show this help\n"
+    "Usage: $prog build -e <path> [-e <path> ...] [options] <path> ...\n\nCompile Rego v1 policies (files or directories) into a standalone OPA Wasm ABI 1.3 policy.wasm.\n\nOptions:\n  -e, --entrypoint <path>  Slash-separated rule or document path without data/ (repeatable)\n  -o, --output <file>      Output Wasm file path (default: policy.wasm)\n  --builtin <name=arity>   Register a custom host built-in with arity 0..4 (repeatable)\n  --budget <steps>         Evaluation step budget per decision (default: 10000000)\n  --heap-size <MiB>        SDK heap size in whole MiB from 1 to 256 (default: 2)\n  --engine <path>          Path to prebuilt engine.wasm (or set REGO_WASM_ENGINE)\n  --rebuild-engine         Rebuild wasm/target/engine.wasm via wasm/build.sh before bundling\n  --explain                Print whether each entrypoint compiled to wasm or plan\n  --plan-only              Disable direct Wasm code generation\n  -h, --help               Show this help\n"
 }
 
 priv struct BuildConfig {
@@ -184,9 +184,13 @@ priv fn locate_engine(explicit: Option<str>, rebuild: bool) -> str needs { std.s
 }
 
 priv fn execute_build(cfg: BuildConfig) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
+    let discovered = discover_paths(cfg.files, false)?
+    if discovered.rego_files.is_empty() {
+        fail .Fail("no .rego files found")
+    }
     let sources: Vec<str> = []
     let total_bytes = 0u64
-    for file in cfg.files {
+    for file in discovered.rego_files {
         let text = std.sys.Fs.read_text(file) catch {
             std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
             std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),

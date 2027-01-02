@@ -47,10 +47,15 @@ test "parse_eval_args handles options and positionals in any order" {
     assert cfg.files.len() == 1
     assert cfg.files[0] == "examples/gate.rego"
     assert cfg.input_file == .Some("examples/request.json")
-    assert cfg.data_file == .Some("examples/permissions.json")
+    assert cfg.data_files.len() == 1
+    assert cfg.data_files[0] == "examples/permissions.json"
     assert cfg.strict
     assert cfg.metadata
     assert (try parse_eval_args(["-i", "a.json", "--input-term", "b.rego", "data.p", "p.rego"])).is_err()
+    assert (try parse_eval_args(["-i", "-", "-d", "-", "data.p", "p.rego"])).is_err()
+    let stdin_cfg = parse_eval_args(["-i", "-", "-d", "a.json", "-d", "b.json", "data.p", "dir/"])?
+    assert stdin_cfg.input_file == .Some("-")
+    assert stdin_cfg.data_files.len() == 2
 }
 
 test "check and eval work end to end with temporary policy files" {
@@ -148,6 +153,82 @@ test "alias command parses options, prints shell snippets and manages symlinks s
             let remove_cfg = parse_alias_args(["--remove", "rego", "--dir", root.clone()])?
             let removed = execute_alias(remove_cfg)?
             assert removed.contains("Removed alias")
+        }
+        dir.close()?
+        assert ok.is_some()
+    }
+}
+
+test "parse_test_args validates flags and formats" {
+    let cfg = parse_test_args(["-v", "-f", "json", "-r", "allow$", "-z", "--fail-on-empty", "--budget=500000", "policies/"])?
+    assert cfg.verbose
+    assert cfg.format == "json"
+    assert cfg.run_filter == .Some("allow$")
+    assert cfg.exit_zero_on_skipped
+    assert cfg.fail_on_empty
+    assert cfg.budget == 500000
+    assert cfg.paths.len() == 1
+    assert cfg.paths[0] == "policies/"
+
+    assert (try parse_test_args([])).is_err()
+    assert (try parse_test_args(["-f", "xml", "policies/"])).is_err()
+    assert (try parse_test_args(["--budget", "0", "policies/"])).is_err()
+}
+
+test "test command, directory discovery and nested JSON data merging work end to end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rego-cli-dir-")?
+        let root = dir.path().clone()
+        let ok: Option<()> = try {
+            let sub = host_join(root, "sub")
+            let hidden = host_join(root, ".hidden")
+            std.sys.Fs.make_dir_all(sub.clone())?
+            std.sys.Fs.make_dir_all(hidden.clone())?
+            std.sys.write_text(host_join(hidden, "ignored.rego"), "this is invalid rego {{{")?
+            std.sys.write_text(host_join(root, "roles.json"), "{\"roles\":{\"alice\":[\"admin\"]}}")?
+            std.sys.write_text(host_join(sub, "limits.json"), "{\"max\":5}")?
+            std.sys.write_text(host_join(root, "authz.rego"), "package authz\ndefault allow := false\nallow if {\n    \"admin\" in data.roles[input.user]\n    input.count <= data.sub.max\n}\n")?
+            std.sys.write_text(host_join(sub, "authz_test.rego"), "package authz_test\nimport data.authz.allow\ntest_admin_allowed if {\n    allow with input as {\"user\": \"alice\", \"count\": 3}\n}\ntest_over_limit_denied if {\n    not allow with input as {\"user\": \"alice\", \"count\": 9}\n}\ntest_non_bool := \"nope\"\ntest_helper(x) := x\ntodo_test_pending if { false }\n")?
+
+            // check and eval both discover nested .rego files (and ignore .hidden/)
+            assert run_check("rego-blood", [root.clone()]) == 0
+            let eval_cfg = parse_eval_args(["-d", root.clone(), "data.authz.allow with input as {\"user\": \"alice\", \"count\": 5}", root.clone()])?
+            assert execute_eval(eval_cfg)? == "true\n"
+
+            // Full test run: 2 pass, 1 fail (non-bool), 1 error (helper with params), 1 skip
+            let all_cfg = parse_test_args(["-v", root.clone()])?
+            let (pretty, code) = execute_test(all_cfg)?
+            assert code == 1
+            assert pretty.contains("PASS: 2/5")
+            assert pretty.contains("FAIL: 1/5")
+            assert pretty.contains("SKIPPED: 1/5")
+            assert pretty.contains("ERROR: 1/5")
+
+            // Regex filter selecting only passing tests
+            let pass_cfg = parse_test_args(["-r", "allowed|denied", root.clone()])?
+            let (pass_out, pass_code) = execute_test(pass_cfg)?
+            assert pass_code == 0
+            assert pass_out.contains("PASS: 2/2")
+
+            // JSON format and skipped exit code semantics
+            let skip_cfg = parse_test_args(["-f", "json", "-r", "todo_test_", root.clone()])?
+            let (skip_json, skip_code) = execute_test(skip_cfg)?
+            assert skip_code == 1
+            let parsed = std.json.Value.parse(skip_json)?
+            assert parsed.encode().contains("\"skip\":true")
+            assert parsed.encode().contains("\"name\":\"todo_test_pending\"")
+
+            let skip_zero_cfg = parse_test_args(["-z", "-r", "todo_test_", root.clone()])?
+            let (_, skip_zero_code) = execute_test(skip_zero_cfg)?
+            assert skip_zero_code == 0
+
+            // Empty match: exit 0 by default, exit 1 with --fail-on-empty
+            let empty_cfg = parse_test_args(["-r", "no_such_test_name", root.clone()])?
+            let (_, empty_code) = execute_test(empty_cfg)?
+            assert empty_code == 0
+            let empty_fail_cfg = parse_test_args(["--fail-on-empty", "-r", "no_such_test_name", root.clone()])?
+            let (_, empty_fail_code) = execute_test(empty_fail_cfg)?
+            assert empty_fail_code == 1
         }
         dir.close()?
         assert ok.is_some()

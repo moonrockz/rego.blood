@@ -1,0 +1,190 @@
+namespace rego_cli
+
+priv const MAX_STDIN_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_WALK_DEPTH: u64 = 64
+
+priv struct DataEntry {
+    prefix: Vec<str>
+    path: str
+}
+
+priv struct DiscoveredPaths {
+    rego_files: Vec<str> = []
+    data_files: Vec<DataEntry> = []
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } fails { CliError } {
+    let raw = std.sys.Stdio.read_all_bytes(MAX_STDIN_BYTES) catch {
+        std.sys.IoError { .. } => fail .Fail("cannot read from stdin")
+    }
+    raw.to_str() catch {
+        std.Malformed { .. } => fail .Fail("invalid UTF-8 on stdin")
+    }
+}
+
+priv fn read_file_or_stdin(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if path == "-" { return read_stdin_text()? }
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail .Fail("cannot read '$path'"),
+        std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$path'"),
+    }
+}
+
+priv fn walk_dir(dir: str, prefix: Vec<str>, include_data: bool, depth: u64, mut out: DiscoveredPaths) needs { std.sys.Fs } fails { CliError } {
+    if depth > MAX_WALK_DEPTH {
+        fail .Fail("directory nesting exceeds $MAX_WALK_DEPTH levels at '$dir'")
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail .Fail("cannot list directory '$dir'")
+    }
+    let names: Vec<str> = []
+    let kinds: Map<str, std.sys.FileKind> = Map.new()
+    for entry in entries {
+        if entry.name.starts_with(".") { continue }
+        names.push(entry.name.clone())
+        kinds.insert(entry.name.clone(), entry.kind)
+    }
+    names.sort()
+    for name in names {
+        let child = host_join(dir, name)
+        let kind = kinds.get(name) ?? .Other
+        let resolved_kind = if kind == .Symlink {
+            let st = std.sys.Fs.stat(child) catch {
+                std.sys.IoError { .. } => fail .Fail("cannot stat '$child'")
+            }
+            st.kind
+        } else { kind }
+        match resolved_kind {
+            .Dir => {
+                let next_prefix = prefix.clone()
+                next_prefix.push(name.clone())
+                walk_dir(child, next_prefix, include_data, depth + 1, mut out)?
+            },
+            .File => {
+                if name.ends_with(".rego") {
+                    out.rego_files.push(child)
+                } else if include_data && name.ends_with(".json") {
+                    out.data_files.push(DataEntry { prefix: prefix.clone(), path: child })
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn discover_paths(paths: Vec<str>, include_data: bool) -> DiscoveredPaths needs { std.sys.Fs } fails { CliError } {
+    let out = DiscoveredPaths {}
+    for path in paths {
+        let st = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot stat '$path'")
+        }
+        if st.kind == .Dir {
+            walk_dir(path, [], include_data, 0, mut out)?
+        } else if include_data && path.ends_with(".json") {
+            out.data_files.push(DataEntry { prefix: [], path: path.clone() })
+        } else {
+            out.rego_files.push(path.clone())
+        }
+    }
+    out
+}
+
+priv fn discover_data_files(specs: Vec<str>) -> Vec<DataEntry> needs { std.sys.Fs } fails { CliError } {
+    let out: Vec<DataEntry> = []
+    for spec in specs {
+        if spec == "-" {
+            out.push(DataEntry { prefix: [], path: "-" })
+            continue
+        }
+        let st = std.sys.Fs.stat(spec) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot stat '$spec'")
+        }
+        if st.kind == .Dir {
+            let discovered = DiscoveredPaths {}
+            walk_dir(spec, [], true, 0, mut discovered)?
+            for entry in discovered.data_files { out.push(entry.clone()) }
+        } else {
+            out.push(DataEntry { prefix: [], path: spec.clone() })
+        }
+    }
+    out
+}
+
+priv fn merge_json_objects(base: std.json.Value, overlay: std.json.Value, source: str) -> std.json.Value fails { CliError } {
+    let order: Vec<str> = []
+    let merged: Map<str, std.json.Value> = Map.new()
+    match base {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if !merged.contains(k) { order.push(k.clone()) }
+                merged.insert(k, values[i].clone())
+            }
+        },
+        _ => fail .Fail("base data in '$source' must be a JSON object"),
+    }
+    match overlay {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let v = values[i].clone()
+                if merged.lookup(k) is .Some(existing) {
+                    match (existing, v) {
+                        (.Object { .. }, .Object { .. }) => {
+                            let combined = merge_json_objects(existing, v, source)?
+                            merged.insert(k, combined)
+                        },
+                        _ => fail .Fail("conflicting base data key '$k' in '$source'"),
+                    }
+                } else {
+                    order.push(k.clone())
+                    merged.insert(k, v)
+                }
+            }
+        },
+        _ => fail .Fail("base data in '$source' must be a JSON object"),
+    }
+    let obj = std.json.object()
+    for k in order {
+        let v = merged.get(k) ?? std.json.Value.Null
+        obj.push(k, v)
+    }
+    obj.finish()
+}
+
+priv fn wrap_json_prefix(prefix: Vec<str>, value: std.json.Value) -> std.json.Value {
+    let cur = value.clone()
+    let i = prefix.len()
+    while i > 0 {
+        i -= 1
+        let obj = std.json.object()
+        obj.push(prefix[i].clone(), cur)
+        cur = obj.finish()
+    }
+    cur
+}
+
+priv fn load_data_entries(entries: Vec<DataEntry>) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if entries.is_empty() { return std.json.object().finish() }
+    if entries.len() == 1 && entries[0].prefix.is_empty() {
+        let raw = read_file_or_stdin(entries[0].path)?
+        return std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => fail .Fail("invalid JSON in '${entries[0].path}'")
+        }
+    }
+    let acc = std.json.object().finish()
+    for entry in entries {
+        let raw = read_file_or_stdin(entry.path)?
+        let parsed = std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => fail .Fail("invalid JSON in '${entry.path}'")
+        }
+        let wrapped = wrap_json_prefix(entry.prefix, parsed)
+        acc = merge_json_objects(acc, wrapped, entry.path)?
+    }
+    acc
+}
+
+priv fn load_base_data(specs: Vec<str>) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let entries = discover_data_files(specs)?
+    load_data_entries(entries)?
+}

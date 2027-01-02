@@ -50,7 +50,17 @@ java -Xss8m -cp 'target/jars/*' tests/PolicyTest.java target/policy.wasm target/
     cd ..
     blood build rego_cli.main --release -o wasm/target/rego-blood
     ./wasm/target/rego-blood check examples/workload.rego
+    ./wasm/target/rego-blood check examples/publish
     test "$(./wasm/target/rego-blood eval -i examples/workload.json data.workload.allow examples/workload.rego)" = "true"
+    test "$(printf '{"roles":["analyst"],"command":"compare"}' | ./wasm/target/rego-blood eval -i - -d examples/permissions.json data.host.gate.allow examples/gate.rego)" = "true"
+    mkdir -p wasm/target/unit-test/sub
+    printf '{"roles":{"alice":["admin"]}}\n' > wasm/target/unit-test/roles.json
+    printf '{"max":5}\n' > wasm/target/unit-test/sub/limits.json
+    printf 'package u\ndefault allow := false\nallow if { "admin" in data.roles[input.user]; input.n <= data.sub.max }\n' > wasm/target/unit-test/policy.rego
+    printf 'package u_test\nimport data.u.allow\ntest_allow if { allow with input as {"user":"alice","n":5} }\ntodo_test_later if { false }\n' > wasm/target/unit-test/sub/policy_test.rego
+    ./wasm/target/rego-blood test -v -z wasm/target/unit-test | grep -q "PASS: 1/2"
+    ./wasm/target/rego-blood test -f json -r test_allow wasm/target/unit-test | grep -q '"name":"test_allow"'
+    rm -rf wasm/target/unit-test
     ./wasm/target/rego-blood build -e deploy/allow -e deploy/echo -e deploy/missing -e deploy/roles \
         -e deploy/response -e deploy/decision -o wasm/target/cli-policy.wasm \
         wasm/tests/policy.rego wasm/tests/helpers.rego

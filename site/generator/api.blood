@@ -29,14 +29,15 @@ priv fn definitions(mut v: web.View<()>, rows: Vec<(str, str)>) {
     }
 }
 
-priv fn signature(mut v: web.View<()>, name: str, params: str, result: str, signer: bool = false) {
+priv fn signature(mut v: web.View<()>, name: str, params: str, result: str, signer: bool = false, fallible: bool = true) {
     v.h3(id: name, class: "function") { v =>
         v.link("#$name") { v => v.text("rego.$name") }
     }
     v.pre(class: "signature") { v =>
         v.code(class: "language-blood") { v =>
             let effects = if signer { " needs { RsaSigner }" } else { "" }
-            highlight(mut v, "pub fn $name($params) -> $result$effects fails { Error }", "blood")
+            let fails_clause = if fallible { " fails { Error }" } else { "" }
+            highlight(mut v, "pub fn $name($params) -> $result$effects$fails_clause", "blood")
         }
     }
 }
@@ -44,7 +45,7 @@ priv fn signature(mut v: web.View<()>, name: str, params: str, result: str, sign
 priv fn reference(mut v: web.View<()>) {
     v.div(class: "manual") { v =>
         contents(mut v, "API reference", [
-            ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"),
+            ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"), ("test_cases", "test_cases"),
             ("query", "query"), ("query-expressions", "Expressions and bindings"), ("query-metadata", "Source locations"), ("evaluate", "evaluate"), ("evaluate_optional", "evaluate_optional"),
             ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("evaluate_with_signer", "evaluate_with_signer"),
             ("evaluate_term_with_signer", "evaluate_term_with_signer"), ("build_wasm", "build_wasm"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
@@ -98,6 +99,30 @@ test "a gate can call a shared rule" {
     assert rego.query(policy, "data.release.allow", input)?
         is .Some(.Bool { value: true })
 }"##)
+            signature(mut v, "test_cases", "policy: Policy", "Vec<TestCase>", false, false)
+            v.p { v =>
+                v.text("Return metadata for all ")
+                v.code { v => v.text("test_*") }
+                v.text(" and ")
+                v.code { v => v.text("todo_test_*") }
+                v.text(" rules in declaration order, deduplicated by full path. Each ")
+                v.code { v => v.text("rego.TestCase") }
+                v.text(" exposes ")
+                v.code { v => v.text("package_name") }
+                v.text(", ")
+                v.code { v => v.text("name") }
+                v.text(", ")
+                v.code { v => v.text("path") }
+                v.text(", ")
+                v.code { v => v.text("module_index") }
+                v.text(", ")
+                v.code { v => v.text("line") }
+                v.text(", ")
+                v.code { v => v.text("skipped") }
+                v.text(" and ")
+                v.code { v => v.text("has_params") }
+                v.text(".")
+            }
             v.h2(id: "evaluation") { v => v.text("Query a decision") }
             v.p { v =>
                 v.text("Each evaluator returns ")
@@ -335,7 +360,7 @@ test "distinguish bad operands from a missing field" {
             snippet(mut v, "Shell", "mise use -g github:moonrockz/rego.blood\n# or download and run the installer script (macOS/Linux):\ncurl -fsSL https://moonrockz.github.io/rego.blood/install.sh -o install.sh\nsh install.sh")
             snippet(mut v, "PowerShell", "irm https://moonrockz.github.io/rego.blood/install.ps1 -OutFile install.ps1\n.\\install.ps1")
             v.p { v => v.text("Run checks, evaluate queries or compile OPA Wasm modules:") }
-            snippet(mut v, "Shell", "rego-blood check examples/workload.rego\nrego-blood eval -i examples/workload.json data.workload.allow examples/workload.rego\nrego-blood build -e workload/allow -o policy.wasm examples/workload.rego\nrego-blood inspect policy.wasm")
+            snippet(mut v, "Shell", "rego-blood check examples/workload.rego\nrego-blood eval -i examples/workload.json data.workload.allow examples/workload.rego\nrego-blood test -v policies/\nrego-blood build -e workload/allow -o policy.wasm examples/workload.rego\nrego-blood inspect policy.wasm")
             v.p { v =>
                 v.text("The binary is named ")
                 v.code { v => v.text("rego-blood") }

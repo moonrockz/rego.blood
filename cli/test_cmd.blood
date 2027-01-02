@@ -1,0 +1,382 @@
+namespace rego_cli
+
+priv fn test_usage(prog: str) -> str {
+    "Usage: $prog test [options] <path> ...\n\nDiscover and run Rego unit tests (rules prefixed with test_ or todo_test_).\nPaths may be .rego files, .json data files or directories searched recursively.\n\nOptions:\n  -v, --verbose                Show all test results instead of only failures\n  -f, --format <pretty|json>   Output format (default: pretty)\n  -r, --run <regex>            Run only tests whose path matches <regex>\n  -z, --exit-zero-on-skipped   Exit 0 when tests are skipped and none fail\n  --fail-on-empty              Exit 1 if no tests were discovered or run\n  --budget <steps>             Evaluation step budget per test (default: 1000000)\n  --strict-builtin-errors      Report supported built-in errors as test errors\n  --merge-base-data            Share package roots with base data\n  --test-sleep                 Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help                   Show this help\n"
+}
+
+priv struct TestConfig {
+    paths: Vec<str> = []
+    verbose: bool = false
+    format: str = "pretty"
+    run_filter: Option<str> = .None
+    exit_zero_on_skipped: bool = false
+    fail_on_empty: bool = false
+    budget: u64 = 1000000
+    strict: bool = false
+    merge: bool = false
+    test_sleep: bool = false
+    help: bool = false
+}
+
+priv fn parse_test_args(args: Vec<str>) -> TestConfig fails { CliError } {
+    let cfg = TestConfig {}
+    let i = 0u64
+    let positional_only = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        if !positional_only && arg == "--" {
+            positional_only = true
+            i += 1
+            continue
+        }
+        if !positional_only && arg.starts_with("-") && arg != "-" {
+            let (flag, inline) = split_option(arg)
+            match flag {
+                "-h" | "--help" => { cfg.help = true; return cfg },
+                "-v" | "--verbose" => {
+                    if inline.is_some() { fail .Usage("$flag takes no value") }
+                    cfg.verbose = true
+                },
+                "-f" | "--format" => {
+                    let fmt = next_value(args, mut i, inline, flag)?
+                    if fmt != "pretty" && fmt != "json" {
+                        fail .Usage("unknown format '$fmt' (expected 'pretty' or 'json')")
+                    }
+                    cfg.format = fmt
+                },
+                "-r" | "--run" => {
+                    cfg.run_filter = .Some(next_value(args, mut i, inline, flag)?)
+                },
+                "-z" | "--exit-zero-on-skipped" => {
+                    if inline.is_some() { fail .Usage("$flag takes no value") }
+                    cfg.exit_zero_on_skipped = true
+                },
+                "--fail-on-empty" => {
+                    if inline.is_some() { fail .Usage("--fail-on-empty takes no value") }
+                    cfg.fail_on_empty = true
+                },
+                "--budget" => {
+                    let raw = next_value(args, mut i, inline, flag)?
+                    let n = std.num.parse_u64(raw) catch {
+                        _ => fail .Usage("expected a positive step budget")
+                    }
+                    if n == 0 { fail .Usage("expected a positive step budget") }
+                    cfg.budget = n
+                },
+                "--strict-builtin-errors" => {
+                    if inline.is_some() { fail .Usage("--strict-builtin-errors takes no value") }
+                    cfg.strict = true
+                },
+                "--merge-base-data" => {
+                    if inline.is_some() { fail .Usage("--merge-base-data takes no value") }
+                    cfg.merge = true
+                },
+                "--test-sleep" => {
+                    if inline.is_some() { fail .Usage("--test-sleep takes no value") }
+                    cfg.test_sleep = true
+                },
+                _ => fail .Usage("unknown option '$flag'"),
+            }
+        } else {
+            cfg.paths.push(arg)
+        }
+        i += 1
+    }
+    if cfg.paths.is_empty() {
+        fail .Usage("expected at least one .rego file or directory")
+    }
+    cfg
+}
+
+priv enum TestOutcome {
+    Pass
+    Fail
+    Skip
+    Error(str)
+}
+
+priv struct TestRecord {
+    file: str
+    line: u64
+    package_name: str
+    name: str
+    path: str
+    outcome: TestOutcome
+    duration_ns: u64
+}
+
+priv fn format_duration(ns: u64) -> str {
+    if ns < 1000 { return "${ns}ns" }
+    if ns < 1000000 {
+        let us = ns / 1000
+        let frac = (ns % 1000) / 10
+        if frac < 10 { return "${us}.0${frac}µs" }
+        return "${us}.${frac}µs"
+    }
+    if ns < 1000000000 {
+        let ms = ns / 1000000
+        let frac = (ns % 1000000) / 10000
+        if frac < 10 { return "${ms}.0${frac}ms" }
+        return "${ms}.${frac}ms"
+    }
+    let s = ns / 1000000000
+    let frac = (ns % 1000000000) / 10000000
+    if frac < 10 { return "${s}.0${frac}s" }
+    "${s}.${frac}s"
+}
+
+priv fn regex_matches(matcher: rego.Policy, pattern: str, target: str) -> bool fails { CliError } {
+    let inp = std.json.object()
+    inp.push("pattern", .Str { value: pattern.clone() })
+    inp.push("target", .Str { value: target.clone() })
+    let opts = rego.Options { strict_builtin_errors: true }
+    let res = rego.evaluate_with_options(matcher, "data.filter.matched", .Some(inp.finish()), std.json.object().finish(), opts) catch {
+        error => fail .Fail("invalid --run regex '$pattern': $error")
+    }
+    res is .Some(.Bool { value: true })
+}
+
+priv fn format_test_json(records: Vec<TestRecord>) -> str {
+    let items: Vec<std.json.Value> = []
+    for rec in records {
+        let loc = std.json.object()
+        loc.push("file", .Str { value: rec.file.clone() })
+        loc.push("row", std.json.Value.parse("${rec.line}") ?? .Null)
+        loc.push("col", std.json.Value.parse("1") ?? .Null)
+
+        let obj = std.json.object()
+        obj.push("location", loc.finish())
+        obj.push("package", .Str { value: "data.${rec.package_name}" })
+        obj.push("name", .Str { value: rec.name.clone() })
+        match rec.outcome {
+            .Pass => {},
+            .Fail => obj.push("fail", .Bool { value: true }),
+            .Skip => obj.push("skip", .Bool { value: true }),
+            .Error(msg) => obj.push("error", .Str { value: msg.clone() }),
+        }
+        obj.push("duration", std.json.Value.parse("${rec.duration_ns}") ?? .Null)
+        items.push(obj.finish())
+    }
+    let arr = std.json.Value.List { items: items.items }
+    "${arr.encode()}\n"
+}
+
+priv fn format_test_pretty(records: Vec<TestRecord>, verbose: bool) -> str {
+    let out = ""
+    let passed = 0u64
+    let failed = 0u64
+    let skipped = 0u64
+    let errored = 0u64
+    for rec in records {
+        match rec.outcome {
+            .Pass => {
+                passed += 1
+                if verbose {
+                    out.push("${rec.file}:${rec.line}:\n${rec.path}: PASS (${format_duration(rec.duration_ns)})\n")
+                }
+            },
+            .Fail => {
+                failed += 1
+                out.push("${rec.file}:${rec.line}:\n${rec.path}: FAIL (${format_duration(rec.duration_ns)})\n")
+            },
+            .Skip => {
+                skipped += 1
+                if verbose {
+                    out.push("${rec.file}:${rec.line}:\n${rec.path}: SKIPPED\n")
+                }
+            },
+            .Error(msg) => {
+                errored += 1
+                out.push("${rec.file}:${rec.line}:\n${rec.path}: ERROR (${format_duration(rec.duration_ns)})\n  $msg\n")
+            },
+        }
+    }
+    let total = records.len()
+    if !out.is_empty() {
+        out.push("--------------------------------------------------------------------------------\n")
+    }
+    out.push("PASS: $passed/$total\n")
+    if failed > 0 { out.push("FAIL: $failed/$total\n") }
+    if skipped > 0 { out.push("SKIPPED: $skipped/$total\n") }
+    if errored > 0 { out.push("ERROR: $errored/$total\n") }
+    out
+}
+
+priv fn execute_test(cfg: TestConfig) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { CliError } {
+    let discovered = discover_paths(cfg.paths, true)?
+    if discovered.rego_files.is_empty() {
+        fail .Fail("no .rego files found")
+    }
+    let sources: Vec<str> = []
+    for file in discovered.rego_files {
+        let text = std.sys.Fs.read_text(file) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
+            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
+        }
+        sources.push(text)
+    }
+    let data = load_data_entries(discovered.data_files)?
+    let policy = rego.compile_modules(sources) catch {
+        error => fail .Fail("$error")
+    }
+    let cases = rego.test_cases(policy)
+
+    let filtered: Vec<rego.TestCase> = []
+    if cfg.run_filter is .Some(pattern) {
+        let matcher = rego.compile("package filter\nmatched if regex.match(input.pattern, input.target)\n") catch {
+            error => fail .Fail("$error")
+        }
+        // Validate regex syntax upfront even when there are no test cases.
+        let _ = regex_matches(matcher, pattern, "")?
+        for tc in cases {
+            if regex_matches(matcher, pattern, tc.path)? {
+                filtered.push(tc.clone())
+            }
+        }
+    } else {
+        filtered = cases
+    }
+
+    let records: Vec<TestRecord> = []
+    let failed = 0u64
+    let skipped = 0u64
+    let errored = 0u64
+
+    for tc in filtered {
+        let file = if tc.module_index < discovered.rego_files.len() {
+            discovered.rego_files[tc.module_index].clone()
+        } else { "" }
+        if tc.skipped {
+            skipped += 1
+            records.push(TestRecord {
+                file,
+                line: tc.line,
+                package_name: tc.package_name.clone(),
+                name: tc.name.clone(),
+                path: tc.path.clone(),
+                outcome: .Skip,
+                duration_ns: 0,
+            })
+            continue
+        }
+        if tc.has_params {
+            errored += 1
+            records.push(TestRecord {
+                file,
+                line: tc.line,
+                package_name: tc.package_name.clone(),
+                name: tc.name.clone(),
+                path: tc.path.clone(),
+                outcome: .Error("function ${tc.path} takes arguments and cannot be evaluated as a test"),
+                duration_ns: 0,
+            })
+            continue
+        }
+
+        let timer = std.time.Timer.start()
+        let options = rego.Options {
+            budget: cfg.budget,
+            random_seed: query_seed(),
+            now_ns: .Some(std.time.wall_ns()),
+            strict_builtin_errors: cfg.strict,
+            detailed_conflicts: true,
+            merge_base_data: cfg.merge,
+        }
+        let completed = 0u64
+        let available = 100000000u64
+        let outcome = TestOutcome.Fail
+        loop {
+            if cfg.test_sleep { options.completed_test_sleeps = .Some(completed) }
+            let result = try rego.evaluate_with_options(policy, tc.path, .None, data, options)
+            match result {
+                .Ok(.Some(.Bool { value: true })) => {
+                    outcome = .Pass
+                    break
+                },
+                .Ok(_) => {
+                    outcome = .Fail
+                    break
+                },
+                .Err(.TestSleep(ns)) => {
+                    if !cfg.test_sleep || completed >= 16 || ns > available {
+                        outcome = .Error("Limit")
+                        break
+                    }
+                    std.time.sleep(std.time.nanos(ns))
+                    available -= ns
+                    completed += 1
+                },
+                .Err(.Evaluation { code, message, module_index, line }) => {
+                    let msg = if line > 0 && module_index < discovered.rego_files.len() {
+                        "${discovered.rego_files[module_index]}:$line: $code: $message"
+                    } else {
+                        "$code: $message"
+                    }
+                    outcome = .Error(msg)
+                    break
+                },
+                .Err(error) => {
+                    outcome = .Error("$error")
+                    break
+                },
+            }
+        }
+        let elapsed = timer.elapsed_ns()
+        match outcome {
+            .Fail => failed += 1,
+            .Error(_) => errored += 1,
+            _ => {},
+        }
+        records.push(TestRecord {
+            file,
+            line: tc.line,
+            package_name: tc.package_name.clone(),
+            name: tc.name.clone(),
+            path: tc.path.clone(),
+            outcome,
+            duration_ns: elapsed,
+        })
+    }
+
+    let text = if cfg.format == "json" {
+        format_test_json(records)
+    } else {
+        format_test_pretty(records, cfg.verbose)
+    }
+    let code: u8 = if failed > 0 || errored > 0 {
+        1
+    } else if skipped > 0 && !cfg.exit_zero_on_skipped {
+        1
+    } else if records.is_empty() && cfg.fail_on_empty {
+        1
+    } else {
+        0
+    }
+    (text, code)
+}
+
+priv fn run_test(prog: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let cfg = parse_test_args(args) catch {
+        CliError.Usage(msg) => {
+            std.sys.Stdio.eprintln("error: $msg\n\n${test_usage(prog)}")
+            return 2
+        },
+        CliError.Fail(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1
+        },
+    }
+    if cfg.help { return print_out(test_usage(prog)) }
+    let (out, code) = execute_test(cfg) catch {
+        CliError.Usage(msg) => {
+            std.sys.Stdio.eprintln("error: $msg\n\n${test_usage(prog)}")
+            return 2
+        },
+        CliError.Fail(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1
+        },
+    }
+    if print_out(out) != 0 { return 1 }
+    code
+}

@@ -12,3 +12,22 @@ test "reuse a policy across allowed and denied requests" {
     assert (query(policy, "data.gate.allow", request)? ?? .Null).as_bool() == .Some(true)
     assert (query(policy, "data.gate.allow", .Null)? ?? .Null).as_bool() == .Some(false)
 }
+
+test "discover test_ and todo_test_ rules across modules" {
+    let main_mod = "package authz\ndefault allow := false\nallow if input.role == \"admin\"\n"
+    let test_mod = "package authz_test\nimport data.authz.allow\ntest_allow if { allow with input as {\"role\": \"admin\"} }\ntest_allow if { false }\ntest_helper(x) := x\ntodo_test_future if { false }\ntodo_ignored if { false }\n"
+    let policy = compile_modules([main_mod, test_mod])?
+    let cases = test_cases(policy)
+    assert cases.len() == 3
+    assert cases[0].path == "data.authz_test.test_allow"
+    assert cases[0].package_name == "authz_test"
+    assert cases[0].name == "test_allow"
+    assert cases[0].module_index == 1
+    assert cases[0].line == 3
+    assert !cases[0].skipped
+    assert !cases[0].has_params
+    assert cases[1].path == "data.authz_test.test_helper"
+    assert cases[1].has_params
+    assert cases[2].path == "data.authz_test.todo_test_future"
+    assert cases[2].skipped
+}

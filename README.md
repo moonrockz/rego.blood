@@ -244,13 +244,11 @@ limits and the ABI 1.3 compatibility tests.
 
 ## Use from another Blood package
 
-Run these commands in a Blood 0.0.28 package. Review and pin the revision you
-want to use. Commit the generated dependency and lock file.
+Run this command in a Blood 0.0.28 package. Commit the generated dependency
+and lock file.
 
 ```sh
-repo=https://github.com/moonrockz/rego.blood.git
-rev=$(git ls-remote "$repo" refs/heads/main | cut -f1)
-blood pkg add "$repo" --rev "$rev" --path pkg/rego
+blood pkg add https://github.com/moonrockz/rego.blood.git --tag v0.1.0 --path pkg/rego
 ```
 
 For a package named `shipping`, save this as `gate_tests.blood` and run

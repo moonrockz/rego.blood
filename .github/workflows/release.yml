@@ -33,6 +33,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify lockstep package versions match release tag
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          else
+            tag="${{ inputs.tag }}"
+          fi
+          ver="${tag#v}"
+          python3 - "$ver" <<'PY'
+          import pathlib, re, sys
+          ver = sys.argv[1]
+          checks = [
+              ("pkg/rego/package.blood", r'version:\s*"([^"]+)"'),
+              ("pkg/rego_openssl/package.blood", r'version:\s*"([^"]+)"'),
+              ("cli/package.blood", r'version:\s*"([^"]+)"'),
+              ("examples/eval/package.blood", r'version:\s*"([^"]+)"'),
+              ("cli/main.blood", r'priv const VERSION: str = "([^"]+)"'),
+              ("site/generator/docs.blood", r'priv const LIB_TAG: str = "v([^"]+)"'),
+          ]
+          for path, pat in checks:
+              m = re.search(pat, pathlib.Path(path).read_text())
+              assert m and m.group(1) == ver, f"{path}: expected {ver}, got {m.group(1) if m else None}"
+          print(f"All workspace versions match v{ver}")
+          PY
       - name: Install Blood 0.0.28
         run: |
           asset="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"

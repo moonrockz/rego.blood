@@ -1,6 +1,6 @@
 namespace generator
 
-priv const LIB_REV: str = "f4fd60703caec5da72b6003c9a54804865a5f435"
+priv const LIB_TAG: str = "v0.1.0"
 
 priv fn highlight(mut v: web.View<()>, source: str, lang: str) {
     for (style, token) in playground.tokens(source, lang) {
@@ -46,9 +46,11 @@ priv fn start(mut v: web.View<()>) {
         v.p { v =>
             v.text("Use ")
             v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
-            v.text(" and Git. Create a library package or skip the first two lines in an existing project. The revision below includes the Rego features in the reference.")
+            v.text(" and Git. Create a library package or skip the first two lines in an existing project. The ")
+            v.code { v => v.text(LIB_TAG) }
+            v.text(" release includes the Rego features in the reference.")
         }
-        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --rev $LIB_REV --path pkg/rego")
+        snippet(mut v, "Shell", "blood new shipping --lib\ncd shipping\nblood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --tag $LIB_TAG --path pkg/rego")
         v.p { v => v.text("Commit package.blood and package.lock together. The evaluator needs no host capabilities. Your app decides where the policy and JSON come from.") }
         v.h2 { v => v.text("2. Test a decision") }
         v.p { v => v.text("Save this test beside package.blood. Change the namespace if your package has a different name.") }

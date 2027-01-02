@@ -1,14 +1,14 @@
 namespace rego_cli
 
-priv fn check_usage() -> str {
-    "Usage: rego check <file.rego> ...\n\nParse, link and validate one or more Rego v1 modules without evaluating.\n\nOptions:\n  -h, --help  Show this help\n"
+priv fn check_usage(prog: str) -> str {
+    "Usage: $prog check <file.rego> ...\n\nParse, link and validate one or more Rego v1 modules without evaluating.\n\nOptions:\n  -h, --help  Show this help\n"
 }
 
-priv fn eval_usage() -> str {
-    "Usage: rego eval [options] <query> <file.rego> ...\n\nEvaluate a Rego query against one or more policy files.\n\nOptions:\n  -i, --input <file>       JSON input file (omit to leave input undefined)\n  --input-term <file>      Literal Rego input file (preserves sets)\n  -d, --data <file>        Base data JSON file (default: {})\n  --budget <steps>         Evaluation step budget (default: 100000)\n  --query-results          Return OPA solution rows with expressions and bindings\n  --query-metadata         Include source text and row/column locations\n  --strict-builtin-errors  Report supported built-in errors instead of undefined\n  --merge-base-data        Share package roots with base data\n  --test-sleep             Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help               Show this help\n"
+priv fn eval_usage(prog: str) -> str {
+    "Usage: $prog eval [options] <query> <file.rego> ...\n\nEvaluate a Rego query against one or more policy files.\n\nOptions:\n  -i, --input <file>       JSON input file (omit to leave input undefined)\n  --input-term <file>      Literal Rego input file (preserves sets)\n  -d, --data <file>        Base data JSON file (default: {})\n  --budget <steps>         Evaluation step budget (default: 100000)\n  --query-results          Return OPA solution rows with expressions and bindings\n  --query-metadata         Include source text and row/column locations\n  --strict-builtin-errors  Report supported built-in errors instead of undefined\n  --merge-base-data        Share package roots with base data\n  --test-sleep             Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help               Show this help\n"
 }
 
-priv fn run_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn run_check(prog: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let files: Vec<str> = []
     let positional_only = false
     for arg in args {
@@ -17,16 +17,16 @@ priv fn run_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             continue
         }
         if !positional_only && (arg == "-h" || arg == "--help") {
-            return print_out(check_usage())
+            return print_out(check_usage(prog))
         }
         if !positional_only && arg.starts_with("-") && arg != "-" {
-            std.sys.Stdio.eprintln("error: unknown option '$arg'\n\n${check_usage()}")
+            std.sys.Stdio.eprintln("error: unknown option '$arg'\n\n${check_usage(prog)}")
             return 2
         }
         files.push(arg.clone())
     }
     if files.is_empty() {
-        std.sys.Stdio.eprintln("error: expected at least one .rego file\n\n${check_usage()}")
+        std.sys.Stdio.eprintln("error: expected at least one .rego file\n\n${check_usage(prog)}")
         return 2
     }
     let sources: Vec<str> = []
@@ -198,10 +198,10 @@ priv fn execute_eval(cfg: EvalConfig) -> str needs { std.sys.Fs, std.sys.Clock, 
     }
 }
 
-priv fn run_eval(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+priv fn run_eval(prog: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let cfg = parse_eval_args(args) catch {
         CliError.Usage(msg) => {
-            std.sys.Stdio.eprintln("error: $msg\n\n${eval_usage()}")
+            std.sys.Stdio.eprintln("error: $msg\n\n${eval_usage(prog)}")
             return 2
         },
         CliError.Fail(msg) => {
@@ -209,7 +209,7 @@ priv fn run_eval(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sy
             return 1
         },
     }
-    if cfg.help { return print_out(eval_usage()) }
+    if cfg.help { return print_out(eval_usage(prog)) }
     let out = execute_eval(cfg) catch {
         CliError.Usage(msg) => {
             std.sys.Stdio.eprintln("error: $msg")

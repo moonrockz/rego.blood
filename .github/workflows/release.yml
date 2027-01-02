@@ -1,0 +1,268 @@
+name: Release CLI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0; optional for dry-run builds)"
+        required: false
+        default: ""
+      publish:
+        description: "Publish a GitHub Release (requires tag)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+  BLOOD_TOOLCHAIN_AUTO: "0"
+  BLOOD_NO_VERDICT_CACHE: "1"
+
+jobs:
+  engine:
+    name: Build Wasm runtime engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.28
+        run: |
+          asset="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          sha="6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${asset}" -o "$RUNNER_TEMP/$asset"
+          echo "${sha}  $RUNNER_TEMP/$asset" | sha256sum --check --status
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -maxdepth 3 -name blood -type f | head -n 1)" >> "$GITHUB_PATH"
+      - name: Install wasm-ld
+        run: |
+          if ! command -v wasm-ld; then
+            sudo apt-get update
+            sudo apt-get install -y lld
+          fi
+      - name: Build engine.wasm
+        run: |
+          blood --version
+          wasm/build.sh --engine-only
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: rego-wasm-engine
+          path: wasm/target/engine.wasm
+          if-no-files-found: error
+
+  build:
+    name: Build rego-blood (${{ matrix.target }})
+    needs: engine
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            blood_asset: blood-0.0.28-linux-x86_64.tar.gz
+            blood_sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+            archive: tar.gz
+            windows: false
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            blood_asset: blood-0.0.28-linux-arm64.tar.gz
+            blood_sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+            archive: tar.gz
+            windows: false
+          - target: macos-arm64
+            os: macos-14
+            blood_asset: blood-0.0.28-macos-arm64.tar.gz
+            blood_sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+            archive: tar.gz
+            windows: false
+          - target: windows-x86_64
+            os: windows-2025
+            blood_asset: blood-0.0.28-windows-x86_64.zip
+            blood_sha256: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+            archive: zip
+            windows: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            version="${{ inputs.tag }}"
+          else
+            version="dev-${GITHUB_SHA:0:7}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Blood 0.0.28 (Unix)
+        if: ${{ !matrix.windows }}
+        shell: bash
+        run: |
+          asset="${{ matrix.blood_asset }}"
+          sha="${{ matrix.blood_sha256 }}"
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${asset}" -o "$RUNNER_TEMP/$asset"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${sha}  $RUNNER_TEMP/$asset" | sha256sum --check --status
+          else
+            echo "${sha}  $RUNNER_TEMP/$asset" | shasum -a 256 --check --status
+          fi
+          mkdir -p "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -maxdepth 3 -name blood -type f | head -n 1)" >> "$GITHUB_PATH"
+
+      - name: Install Blood 0.0.28 (Windows)
+        if: ${{ matrix.windows }}
+        shell: pwsh
+        run: |
+          $asset = "${{ matrix.blood_asset }}"
+          $expected = "${{ matrix.blood_sha256 }}"
+          $zip = Join-Path $env:RUNNER_TEMP $asset
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/$asset" -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            throw "SHA256 mismatch for ${asset}: expected ${expected}, got ${actual}"
+          }
+          $dest = Join-Path $env:RUNNER_TEMP "blood"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $exe = Get-ChildItem -Path $dest -Recurse -Filter "blood.exe" | Select-Object -First 1
+          if (-not $exe) { throw "blood.exe not found in archive" }
+          $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: rego-wasm-engine
+          path: dist-engine
+
+      - name: Build, smoke test and package (Unix)
+        if: ${{ !matrix.windows }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_name="rego-blood-${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          stage="$RUNNER_TEMP/$pkg_name"
+          mkdir -p "$stage"
+          blood --version
+          blood build rego_cli.main --release -o "$stage/rego-blood"
+          cp dist-engine/engine.wasm "$stage/engine.wasm"
+          cp LICENSE "$stage/LICENSE"
+
+          # Run smoke tests from an isolated working directory so engine.wasm
+          # discovery beside the binary and through an alias symlink is verified.
+          smoke="$RUNNER_TEMP/smoke"
+          mkdir -p "$smoke/bin"
+          repo="$PWD"
+          (
+            cd "$smoke"
+            "$stage/rego-blood" --version
+            "$stage/rego-blood" check "$repo/examples/workload.rego"
+            test "$("$stage/rego-blood" eval -i "$repo/examples/workload.json" data.workload.allow "$repo/examples/workload.rego")" = "true"
+            "$stage/rego-blood" build --explain -e workload/allow -e workload/missing -o "$smoke/policy.wasm" "$repo/examples/workload.rego"
+            inspect_out="$("$stage/rego-blood" inspect "$smoke/policy.wasm")"
+            printf '%s\n' "$inspect_out" | grep -q "OPA Wasm ABI: 1.3"
+            "$stage/rego-blood" alias rego --dir "$smoke/bin"
+            help_out="$("$smoke/bin/rego" --help)"
+            printf '%s\n' "$help_out" | grep -q "rego <command>"
+            "$smoke/bin/rego" build -e workload/allow -o "$smoke/policy2.wasm" "$repo/examples/workload.rego"
+            "$stage/rego-blood" alias --remove rego --dir "$smoke/bin"
+          )
+
+          mkdir -p release-out
+          tar -C "$RUNNER_TEMP" -czf "release-out/${pkg_name}.tar.gz" "$pkg_name"
+
+      - name: Build, smoke test and package (Windows)
+        if: ${{ matrix.windows }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgName = "rego-blood-${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          $stage = Join-Path $env:RUNNER_TEMP $pkgName
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          blood --version
+          $bin = Join-Path $stage "rego-blood.exe"
+          blood build rego_cli.main --release -o $bin
+          Copy-Item "dist-engine\engine.wasm" (Join-Path $stage "engine.wasm")
+          Copy-Item "LICENSE" (Join-Path $stage "LICENSE")
+
+          $smoke = Join-Path $env:RUNNER_TEMP "smoke"
+          $aliasDir = Join-Path $smoke "bin"
+          New-Item -ItemType Directory -Force -Path $aliasDir | Out-Null
+          $repo = (Get-Location).Path
+          Push-Location $smoke
+          try {
+            & $bin --version
+            if ($LASTEXITCODE -ne 0) { throw "version failed" }
+            & $bin check (Join-Path $repo "examples\workload.rego")
+            if ($LASTEXITCODE -ne 0) { throw "check failed" }
+            $evalOut = (& $bin eval -i (Join-Path $repo "examples\workload.json") data.workload.allow (Join-Path $repo "examples\workload.rego")).Trim()
+            if ($evalOut -ne "true") { throw "expected true, got $evalOut" }
+            $wasmOut = Join-Path $smoke "policy.wasm"
+            & $bin build --explain -e workload/allow -e workload/missing -o $wasmOut (Join-Path $repo "examples\workload.rego")
+            if ($LASTEXITCODE -ne 0) { throw "build failed" }
+            $inspectOut = (& $bin inspect $wasmOut) -join "`n"
+            if ($inspectOut -notmatch "OPA Wasm ABI: 1\.3") { throw "unexpected inspect output: $inspectOut" }
+            & $bin alias rego --dir $aliasDir
+            if ($LASTEXITCODE -ne 0) { throw "alias create failed" }
+            & (Join-Path $aliasDir "rego.cmd") --version
+            if ($LASTEXITCODE -ne 0) { throw "alias invoke failed" }
+            & $bin alias --remove rego --dir $aliasDir
+            if ($LASTEXITCODE -ne 0) { throw "alias remove failed" }
+          } finally {
+            Pop-Location
+          }
+
+          New-Item -ItemType Directory -Force -Path "release-out" | Out-Null
+          Compress-Archive -Path $stage -DestinationPath "release-out\${pkgName}.zip" -Force
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.target }}
+          path: release-out/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish && inputs.tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+      - name: Generate checksums and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          else
+            tag="${{ inputs.tag }}"
+          fi
+          cd release-assets
+          sha256sum rego-blood-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$tag" --repo "${GITHUB_REPOSITORY}" --clobber rego-blood-* SHA256SUMS.txt
+          else
+            gh release create "$tag" --repo "${GITHUB_REPOSITORY}" --title "rego.blood ${tag}" --generate-notes rego-blood-* SHA256SUMS.txt
+          fi

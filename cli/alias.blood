@@ -1,0 +1,251 @@
+namespace rego_cli
+
+priv const WIN_ALIAS_MARKER: str = ":: rego-blood alias"
+
+priv fn alias_usage(prog: str) -> str {
+    "Usage: $prog alias [options] [name]\n\nCreate, list or remove a command alias pointing to rego-blood.\n\nExamples:\n  $prog alias rego                     Create 'rego' alongside rego-blood\n  $prog alias rego --dir ~/.local/bin  Create 'rego' in another directory\n  $prog alias --shell rego             Print a shell alias snippet instead\n  $prog alias --list                   List aliases in the target directory\n  $prog alias --remove rego            Remove an existing rego-blood alias\n\nOptions:\n  -d, --dir <dir>   Directory for the alias (default: directory of rego-blood)\n  --shell [kind]    Print a shell alias snippet (sh, bash, zsh, fish, pwsh)\n  --list            List aliases pointing to rego-blood in --dir\n  --remove          Remove an existing alias managed by rego-blood\n  -f, --force       Replace or remove an existing file at the target path\n  -h, --help        Show this help\n"
+}
+
+priv struct AliasConfig {
+    name: Option<str> = .None
+    dir: Option<str> = .None
+    shell: Option<str> = .None
+    list: bool = false
+    remove: bool = false
+    force: bool = false
+    help: bool = false
+}
+
+priv fn valid_alias_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_shell_kind(kind: str) -> bool {
+    kind == "sh" || kind == "bash" || kind == "zsh" || kind == "fish" || kind == "pwsh" || kind == "powershell"
+}
+
+priv fn parse_alias_args(args: Vec<str>) -> AliasConfig fails { CliError } {
+    let cfg = AliasConfig {}
+    let i = 0u64
+    let positional_only = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        if !positional_only && arg == "--" {
+            positional_only = true
+            i += 1
+            continue
+        }
+        if !positional_only && arg.starts_with("-") && arg != "-" {
+            let (flag, inline) = split_option(arg)
+            match flag {
+                "-h" | "--help" => { cfg.help = true; return cfg },
+                "-d" | "--dir" => { cfg.dir = .Some(next_value(args, mut i, inline, flag)?) },
+                "--shell" => {
+                    if inline is .Some(kind) {
+                        if !valid_shell_kind(kind) { fail .Usage("unsupported shell '$kind' (expected sh, bash, zsh, fish or pwsh)") }
+                        cfg.shell = .Some(kind.clone())
+                    } else if i + 1 < args.len() && valid_shell_kind(args[i + 1]) {
+                        i += 1
+                        cfg.shell = .Some(args[i].clone())
+                    } else {
+                        cfg.shell = .Some("sh")
+                    }
+                },
+                "--list" => {
+                    if inline.is_some() { fail .Usage("--list takes no value") }
+                    cfg.list = true
+                },
+                "--remove" => {
+                    if inline.is_some() { fail .Usage("--remove takes no value") }
+                    cfg.remove = true
+                },
+                "-f" | "--force" => {
+                    if inline.is_some() { fail .Usage("--force takes no value") }
+                    cfg.force = true
+                },
+                _ => fail .Usage("unknown option '$flag'"),
+            }
+        } else {
+            if cfg.name.is_some() { fail .Usage("expected at most one alias name") }
+            cfg.name = .Some(arg)
+        }
+        i += 1
+    }
+    if cfg.list && cfg.remove { fail .Usage("cannot combine --list and --remove") }
+    if cfg.shell.is_some() && (cfg.list || cfg.remove) { fail .Usage("cannot combine --shell with --list or --remove") }
+    if cfg.list && cfg.name.is_some() { fail .Usage("--list takes no alias name") }
+    if cfg.remove && cfg.name.is_none() { fail .Usage("--remove requires an alias name") }
+    if cfg.shell.is_some() && cfg.name.is_none() { fail .Usage("--shell requires an alias name") }
+    if !cfg.list && !cfg.remove && cfg.shell.is_none() && cfg.name.is_none() {
+        cfg.list = true
+    }
+    if cfg.name is .Some(name) {
+        if !valid_alias_name(name) {
+            fail .Usage("invalid alias name '$name' (use letters, digits, '-', '_' or '.')")
+        }
+    }
+    cfg
+}
+
+priv fn format_shell_alias(shell: str, name: str) -> str {
+    if shell == "fish" { return "alias $name 'rego-blood'\n" }
+    if shell == "pwsh" || shell == "powershell" { return "function $name { & 'rego-blood' @args }\n" }
+    "alias $name='rego-blood'\n"
+}
+
+priv fn resolved_self_exe() -> str needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let raw = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => fail .Fail("cannot determine current executable path")
+    }
+    (try std.sys.Fs.resolve(raw)).ok() ?? raw
+}
+
+priv fn path_present(path: str) -> bool needs { std.sys.Fs } {
+    if file_exists(path) { return true }
+    (try std.sys.Fs.read_link(path)).is_ok()
+}
+
+priv fn is_managed_posix_alias(link_path: str, real_exe: str) -> bool needs { std.sys.Fs } {
+    let target = (try std.sys.Fs.read_link(link_path)).ok() ?? return false
+    if target == real_exe { return true }
+    if (try std.sys.Fs.resolve(link_path)).ok() is .Some(resolved) {
+        return resolved == real_exe
+    }
+    false
+}
+
+priv fn is_managed_windows_alias(path: str) -> bool needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? return false
+    text.contains(WIN_ALIAS_MARKER)
+}
+
+priv fn windows_alias_filename(name: str) -> str {
+    if name.ends_with(".cmd") || name.ends_with(".CMD") { name.clone() } else { "$name.cmd" }
+}
+
+priv fn execute_alias(cfg: AliasConfig) -> str needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    if cfg.shell is .Some(shell) {
+        let name = cfg.name ?? fail .Usage("--shell requires an alias name")
+        return format_shell_alias(shell, name)
+    }
+    let real_exe = resolved_self_exe()?
+    let exe_dir = host_parent(real_exe) catch {
+        _ => fail .Fail("cannot determine directory of '$real_exe'")
+    }
+    let exe_name = host_file_name(real_exe) ?? "rego-blood"
+    let dir = if cfg.dir is .Some(d) { d.clone() } else { exe_dir.clone() }
+    let is_win = std.path.host_flavor() is .Windows
+
+    if cfg.list {
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot list directory '$dir'")
+        }
+        let found: Vec<str> = []
+        for entry in entries {
+            if entry.name == exe_name { continue }
+            let full = host_join(dir, entry.name)
+            let managed = if is_win {
+                (entry.name.ends_with(".cmd") || entry.name.ends_with(".CMD")) && is_managed_windows_alias(full)
+            } else {
+                is_managed_posix_alias(full, real_exe)
+            }
+            if managed { found.push(entry.name.clone()) }
+        }
+        found.sort()
+        if found.is_empty() { return "No rego-blood aliases found in $dir\n" }
+        let out = ""
+        for name in found {
+            let full = host_join(dir, name)
+            out.push("$full -> $real_exe\n")
+        }
+        return out
+    }
+
+    let raw_name = cfg.name ?? fail .Usage("expected an alias name")
+    let file_name = if is_win { windows_alias_filename(raw_name) } else { raw_name.clone() }
+    let target_path = host_join(dir, file_name)
+
+    if cfg.remove {
+        if !path_present(target_path) { fail .Fail("alias '$target_path' does not exist") }
+        let managed = if is_win { is_managed_windows_alias(target_path) } else { is_managed_posix_alias(target_path, real_exe) }
+        if !managed && !cfg.force {
+            fail .Fail("'$target_path' is not a rego-blood alias (pass --force to remove it anyway)")
+        }
+        std.sys.Fs.remove(target_path) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot remove '$target_path'")
+        }
+        return "Removed alias $target_path\n"
+    }
+
+    if target_path == real_exe {
+        fail .Fail("cannot alias rego-blood to itself ('$target_path')")
+    }
+    if cfg.dir.is_some() && !file_exists(dir) {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot create directory '$dir'")
+        }
+    }
+    if is_win {
+        let shim = "@echo off\r\n$WIN_ALIAS_MARKER\r\n\"$real_exe\" %*\r\n"
+        if path_present(target_path) {
+            if is_managed_windows_alias(target_path) {
+                let existing = (try std.sys.Fs.read_text(target_path)).ok() ?? ""
+                if existing == shim { return "Alias $target_path already points to $real_exe\n" }
+            }
+            if !cfg.force {
+                fail .Fail("'$target_path' already exists (not managed by rego-blood). Pass --force to replace it, or use --shell for a shell alias.")
+            }
+        }
+        std.sys.write_text(target_path, shim) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot write alias '$target_path'")
+        }
+        return "Created alias $target_path -> $real_exe\n"
+    }
+
+    if path_present(target_path) {
+        if is_managed_posix_alias(target_path, real_exe) {
+            return "Alias $target_path already points to $real_exe\n"
+        }
+        if !cfg.force {
+            fail .Fail("'$target_path' already exists (not managed by rego-blood). Pass --force to replace it, or use --shell for a shell alias.")
+        }
+        std.sys.Fs.remove(target_path) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot replace '$target_path'")
+        }
+    }
+    std.sys.Fs.symlink(real_exe, target_path) catch {
+        std.sys.IoError { .. } => fail .Fail("cannot create alias '$target_path' -> '$real_exe'")
+    }
+    "Created alias $target_path -> $real_exe\n"
+}
+
+priv fn run_alias(prog: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let cfg = parse_alias_args(args) catch {
+        CliError.Usage(msg) => {
+            std.sys.Stdio.eprintln("error: $msg\n\n${alias_usage(prog)}")
+            return 2
+        },
+        CliError.Fail(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1
+        },
+    }
+    if cfg.help { return print_out(alias_usage(prog)) }
+    let out = execute_alias(cfg) catch {
+        CliError.Usage(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2
+        },
+        CliError.Fail(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1
+        },
+    }
+    print_out(out)
+}

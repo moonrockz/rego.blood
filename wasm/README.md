@@ -9,19 +9,31 @@ access or OPA binary.
 
 ## Quick start
 
-### 1. Build the native Blood CLI and Wasm runtime once
+### 1. Install or build the native Blood CLI
 
-From the repository root, with Blood 0.0.28, Clang and `wasm-ld` on `PATH`, run:
+Download a prebuilt `rego-blood` release archive (Linux x86_64/arm64, macOS
+arm64, Windows x86_64—each bundles `rego-blood` and `engine.wasm`) from
+[GitHub Releases](https://github.com/moonrockz/rego.blood/releases), or build
+from the repository root with Blood 0.0.28, Clang and `wasm-ld` on `PATH`:
 
 ```sh
-blood build rego_cli.main --release -o rego
+blood build rego_cli.main --release -o rego-blood
 wasm/build.sh --engine-only
 ```
 
-Bundling runs in pure native Blood—no Node.js or OpenSSL required. If you skip
-`wasm/build.sh --engine-only` inside a repo checkout, `./rego build` builds
-`wasm/target/engine.wasm` automatically on first use. To install `rego`
-standalone, copy `engine.wasm` alongside the binary or set `REGO_WASM_ENGINE`.
+Bundling runs in pure native Blood—no Node.js or OpenSSL required. The binary
+is named `rego-blood` to avoid clashing with other Rego CLI tools. To add a
+shorter alias safely (without overwriting unrelated binaries), run:
+
+```sh
+rego-blood alias rego                 # symlink on Unix, rego.cmd on Windows
+rego-blood alias --shell rego         # or print a shell alias snippet
+rego-blood alias --remove rego        # remove a rego-blood alias
+```
+
+Inside a checkout, `rego-blood build` builds `wasm/target/engine.wasm`
+automatically on first use. For standalone installs, keep `engine.wasm` beside
+`rego-blood` (aliases resolve through symlinks) or set `REGO_WASM_ENGINE`.
 
 ### 2. Bundle a policy
 
@@ -29,7 +41,7 @@ Pass one or more `.rego` files (including imported modules) and list each
 decision with `-e` using slash-separated paths without `data/`:
 
 ```sh
-./rego build \
+rego-blood build \
   -e workload/allow \
   -e workload/missing \
   -o policy.wasm \
@@ -39,8 +51,8 @@ decision with `-e` using slash-separated paths without `data/`:
 - The first `-e` entrypoint has ID `0`.
 - The bundler validates the policy before writing `policy.wasm`. A rejected
   policy leaves any existing output file untouched.
-- Run `./rego inspect policy.wasm` to view the ABI version, imports, exports
-  and direct-compiled entrypoint count.
+- Run `rego-blood inspect policy.wasm` to view the ABI version, imports,
+  exports and direct-compiled entrypoint count.
 - **Deploy only `policy.wasm`.** Startup loads the precompiled policy without
   parsing or compiling Rego source.
 - For Node.js pipelines, `wasm/build.sh` followed by `node wasm/bundle.mjs ...`
@@ -104,7 +116,7 @@ Register additional callbacks with `--builtin name=arity` for arities `0`
 through `4` (mapping to `env.opa_builtin0` .. `env.opa_builtin4`):
 
 ```sh
-./rego build -e app/allow --builtin inventory.lookup=1 \
+rego-blood build -e app/allow --builtin inventory.lookup=1 \
   -o policy.wasm app.rego
 ```
 
@@ -140,7 +152,7 @@ generation in the same module. Pass `--explain` to see which path the compiler
 selected for each entrypoint:
 
 ```sh
-./rego build --explain -e shipping/charge -e shipping/tags \
+rego-blood build --explain -e shipping/charge -e shipping/tags \
   -e shipping/conflict -e shipping/range \
   -o policy.wasm wasm/tests/direct.rego
 # shipping/charge wasm

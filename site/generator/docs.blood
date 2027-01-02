@@ -231,7 +231,7 @@ allow if {
         v.code { v => v.text("policy.wasm") }
         v.text(" using the native Blood CLI—compatible with OPA Wasm ABI 1.3 and the official JavaScript and Java SDKs, with no OPA binary or Node.js required to bundle.")
     }
-    snippet(mut v, "Shell", "blood build rego_cli.main --release -o rego\n./rego build -e workload/allow -o policy.wasm examples/workload.rego")
+    snippet(mut v, "Shell", "blood build rego_cli.main --release -o rego-blood\n./rego-blood build -e workload/allow -o policy.wasm examples/workload.rego")
     v.p { v =>
         v.text("Eligible entrypoints compile directly to WebAssembly functions—including loops, comprehensions, collections, nested rule trees, ")
         v.code { v => v.text("with") }

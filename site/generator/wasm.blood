@@ -29,33 +29,39 @@ priv fn wasm_guide(mut v: web.View<()>) {
                 }
             }
 
-            v.h2(id: "setup") { v => v.text("1. Build the native CLI") }
+            v.h2(id: "setup") { v => v.text("1. Install or build the CLI") }
             v.p { v =>
-                v.text("From a checkout of ")
-                v.link(REPO) { v => v.text("rego.blood") }
-                v.text(" with ")
+                v.text("Download a prebuilt ")
+                v.code { v => v.text("rego-blood") }
+                v.text(" release archive (which bundles ")
+                v.code { v => v.text("rego-blood") }
+                v.text(" and ")
+                v.code { v => v.text("engine.wasm") }
+                v.text(" for Linux x86_64/arm64, macOS arm64 and Windows x86_64) from ")
+                v.link("$REPO/releases") { v => v.text("GitHub Releases") }
+                v.text(", or build from a checkout with ")
                 v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
                 v.text(", Clang and ")
                 v.code { v => v.text("wasm-ld") }
-                v.text(" on your ")
-                v.code { v => v.text("PATH") }
-                v.text(", build the native ")
-                v.code { v => v.text("rego") }
-                v.text(" CLI and the Wasm runtime engine once:")
+                v.text(":")
             }
-            snippet(mut v, "Shell", "blood build rego_cli.main --release -o rego\nwasm/build.sh --engine-only")
+            snippet(mut v, "Shell", "blood build rego_cli.main --release -o rego-blood\nwasm/build.sh --engine-only")
             v.p { v =>
-                v.text("Bundling runs in pure native Blood—no Node.js or OpenSSL required. If you skip ")
-                v.code { v => v.text("wasm/build.sh --engine-only") }
-                v.text(" inside a repo checkout, ")
-                v.code { v => v.text("rego build") }
-                v.text(" builds ")
+                v.text("Bundling runs in pure native Blood—no Node.js or OpenSSL required. The binary is named ")
+                v.code { v => v.text("rego-blood") }
+                v.text(" to avoid colliding with other Rego tools. If you prefer a shorter name, create a safe alias (it refuses to overwrite unrelated files):")
+            }
+            snippet(mut v, "Shell", "rego-blood alias rego\n# or print a shell alias instead:\nrego-blood alias --shell rego")
+            v.p { v =>
+                v.text("Inside a repo checkout, ")
+                v.code { v => v.text("rego-blood build") }
+                v.text(" automatically builds ")
                 v.code { v => v.text("wasm/target/engine.wasm") }
-                v.text(" automatically on first use. To install the CLI standalone, place ")
+                v.text(" on first use. For standalone installs, keep ")
                 v.code { v => v.text("engine.wasm") }
-                v.text(" beside the ")
-                v.code { v => v.text("rego") }
-                v.text(" binary or set ")
+                v.text(" beside ")
+                v.code { v => v.text("rego-blood") }
+                v.text(" (aliases follow symlinks automatically) or set ")
                 v.code { v => v.text("REGO_WASM_ENGINE") }
                 v.text(".")
             }
@@ -70,7 +76,7 @@ priv fn wasm_guide(mut v: web.View<()>) {
                 v.code { v => v.text("data/") }
                 v.text(" prefix:")
             }
-            snippet(mut v, "Shell", "./rego build \\\n  -e workload/allow \\\n  -e workload/missing \\\n  -o policy.wasm \\\n  examples/workload.rego")
+            snippet(mut v, "Shell", "rego-blood build \\\n  -e workload/allow \\\n  -e workload/missing \\\n  -o policy.wasm \\\n  examples/workload.rego")
             v.el("ul") { v =>
                 v.el("li") { v =>
                     v.text("Pass imported modules as extra files on the same command line.")
@@ -89,7 +95,7 @@ priv fn wasm_guide(mut v: web.View<()>) {
                 }
                 v.el("li") { v =>
                     v.text("Run ")
-                    v.code { v => v.text("./rego inspect policy.wasm") }
+                    v.code { v => v.text("rego-blood inspect policy.wasm") }
                     v.text(" to check the ABI version, imports, exports and direct-compiled entrypoint count.")
                 }
             }
@@ -182,7 +188,7 @@ String result = policy.evaluate("{\"user\":\"ana\"}");
                 v.code { v => v.text("--builtin name=arity") }
                 v.text(" (supporting 0 to 4 arguments):")
             }
-            snippet(mut v, "Shell", "./rego build -e app/allow --builtin inventory.lookup=1 \\\n  -o policy.wasm app.rego")
+            snippet(mut v, "Shell", "rego-blood build -e app/allow --builtin inventory.lookup=1 \\\n  -o policy.wasm app.rego")
             snippet(mut v, "host.mjs", r#"import { readFileSync } from "node:fs";
 import sdk from "@open-policy-agent/opa-wasm";
 
@@ -198,7 +204,7 @@ const policy = await sdk.loadPolicy(readFileSync("policy.wasm"), 5, {
             v.h2(id: "options") { v => v.text("Bundler options") }
             v.p { v =>
                 v.text("Pass options to ")
-                v.code { v => v.text("rego build") }
+                v.code { v => v.text("rego-blood build") }
                 v.text(" before or after the input ")
                 v.code { v => v.text(".rego") }
                 v.text(" files (the legacy Node.js script ")
@@ -232,7 +238,7 @@ const policy = await sdk.loadPolicy(readFileSync("policy.wasm"), 5, {
                 v.code { v => v.text("--explain") }
                 v.text(" to inspect which path each entrypoint uses:")
             }
-            snippet(mut v, "Shell", "./rego build --explain -e workload/allow -e workload/missing \\\n  -o policy.wasm examples/workload.rego\n# workload/allow wasm\n# workload/missing wasm")
+            snippet(mut v, "Shell", "rego-blood build --explain -e workload/allow -e workload/missing \\\n  -o policy.wasm examples/workload.rego\n# workload/allow wasm\n# workload/missing wasm")
 
             v.h2(id: "limits") { v => v.text("ABI, memory & limits") }
             definitions(mut v, [

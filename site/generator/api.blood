@@ -326,11 +326,30 @@ test "distinguish bad operands from a missing field" {
             language(mut v)
             v.h2(id: "cli") { v => v.text("Native CLI") }
             v.p { v =>
-                v.text("Build the native Blood CLI (")
+                v.text("Download a prebuilt ")
+                v.code { v => v.text("rego-blood") }
+                v.text(" release archive (Linux x86_64/arm64, macOS arm64, Windows x86_64) from ")
+                v.link("$REPO/releases") { v => v.text("GitHub Releases") }
+                v.text(", or build the native Blood CLI (")
                 v.code { v => v.text("rego_cli") }
-                v.text(") from a checkout of rego.blood—no OpenSSL or Node.js required:")
+                v.text(") from source—no OpenSSL or Node.js required:")
             }
-            snippet(mut v, "Shell", "blood build rego_cli.main --release -o rego\n./rego check examples/workload.rego\n./rego eval -i examples/workload.json data.workload.allow examples/workload.rego\n./rego build -e workload/allow -o policy.wasm examples/workload.rego\n./rego inspect policy.wasm")
+            snippet(mut v, "Shell", "blood build rego_cli.main --release -o rego-blood\n./rego-blood check examples/workload.rego\n./rego-blood eval -i examples/workload.json data.workload.allow examples/workload.rego\n./rego-blood build -e workload/allow -o policy.wasm examples/workload.rego\n./rego-blood inspect policy.wasm")
+            v.p { v =>
+                v.text("The binary is named ")
+                v.code { v => v.text("rego-blood") }
+                v.text(" to avoid colliding with other Rego CLI tools on your ")
+                v.code { v => v.text("PATH") }
+                v.text(". If you want a shorter command, run ")
+                v.code { v => v.text("rego-blood alias rego") }
+                v.text(" (creates a symlink on Unix or ")
+                v.code { v => v.text("rego.cmd") }
+                v.text(" on Windows, refusing to overwrite unrelated files unless ")
+                v.code { v => v.text("--force") }
+                v.text(" is passed), or ")
+                v.code { v => v.text("rego-blood alias --shell rego") }
+                v.text(" to print a shell alias snippet.")
+            }
             v.p { v =>
                 v.text("Subcommands include ")
                 v.code { v => v.text("build") }
@@ -350,11 +369,11 @@ test "distinguish bad operands from a missing field" {
                 v.code { v => v.text("--query-metadata") }
                 v.text(" and ")
                 v.code { v => v.text("--strict-builtin-errors") }
-                v.text(") and ")
+                v.text("), ")
                 v.code { v => v.text("inspect") }
-                v.text(" (show ABI version, imports and exports of a ")
-                v.code { v => v.text(".wasm") }
-                v.text(" policy).")
+                v.text(" and ")
+                v.code { v => v.text("alias") }
+                v.text(".")
             }
             v.p { v => v.text("For native RS256/RS384/RS512 JWT signing with OpenSSL 3 or 4, you can also run the OpenSSL-backed example evaluator directly:") }
             snippet(mut v, "Shell", r#"blood run eval.main -- examples/gate.rego data.host.gate.allow \

@@ -183,18 +183,30 @@ are omitted in this mode. The default formats stay unchanged.
 
 ## Native CLI & OPA Wasm policies
 
-Build the native Blood CLI (`cli/`) once with Blood 0.0.28, Clang and `wasm-ld`
+Download a prebuilt `rego-blood` release archive (Linux x86_64/arm64, macOS
+arm64, Windows x86_64—each includes `rego-blood` and `engine.wasm`) from
+[GitHub Releases](https://github.com/moonrockz/rego.blood/releases), or build
+the native Blood CLI (`cli/`) once with Blood 0.0.28, Clang and `wasm-ld`
 (no Node.js or OpenSSL required):
 
 ```sh
-blood build rego_cli.main --release -o rego
-./rego check examples/workload.rego
-./rego eval -i examples/workload.json data.workload.allow examples/workload.rego
-./rego build -e workload/allow -e workload/missing -o policy.wasm examples/workload.rego
-./rego inspect policy.wasm
+blood build rego_cli.main --release -o rego-blood
+./rego-blood check examples/workload.rego
+./rego-blood eval -i examples/workload.json data.workload.allow examples/workload.rego
+./rego-blood build -e workload/allow -e workload/missing -o policy.wasm examples/workload.rego
+./rego-blood inspect policy.wasm
 ```
 
-`rego build` compiles Rego ahead of time into a standalone `policy.wasm`
+The binary is named `rego-blood` so it won't clash with other Rego tools. If
+you want a shorter command, create a safe alias (it won't overwrite unrelated
+files without `--force`) or print a shell alias snippet:
+
+```sh
+./rego-blood alias rego           # symlink on Unix, rego.cmd on Windows
+./rego-blood alias --shell rego   # print a shell alias snippet instead
+```
+
+`rego-blood build` compiles Rego ahead of time into a standalone `policy.wasm`
 compatible with OPA Wasm ABI 1.3 (automatically building `wasm/target/engine.wasm`
 on first use inside a checkout). Load `policy.wasm` in an OPA Wasm
 SDK. The compiler generates Wasm functions for eligible entrypoints,

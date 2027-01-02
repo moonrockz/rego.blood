@@ -1,7 +1,7 @@
 namespace rego_cli
 
-priv fn build_usage() -> str {
-    "Usage: rego build -e <path> [-e <path> ...] [options] <file.rego> ...\n\nCompile Rego v1 policies into a standalone OPA Wasm ABI 1.3 policy.wasm.\n\nOptions:\n  -e, --entrypoint <path>  Slash-separated rule or document path without data/ (repeatable)\n  -o, --output <file>      Output Wasm file path (default: policy.wasm)\n  --builtin <name=arity>   Register a custom host built-in with arity 0..4 (repeatable)\n  --budget <steps>         Evaluation step budget per decision (default: 100000)\n  --heap-size <MiB>        SDK heap size in whole MiB from 1 to 256 (default: 2)\n  --engine <path>          Path to prebuilt engine.wasm (or set REGO_WASM_ENGINE)\n  --rebuild-engine         Rebuild wasm/target/engine.wasm via wasm/build.sh before bundling\n  --explain                Print whether each entrypoint compiled to wasm or plan\n  --plan-only              Disable direct Wasm code generation\n  -h, --help               Show this help\n"
+priv fn build_usage(prog: str) -> str {
+    "Usage: $prog build -e <path> [-e <path> ...] [options] <file.rego> ...\n\nCompile Rego v1 policies into a standalone OPA Wasm ABI 1.3 policy.wasm.\n\nOptions:\n  -e, --entrypoint <path>  Slash-separated rule or document path without data/ (repeatable)\n  -o, --output <file>      Output Wasm file path (default: policy.wasm)\n  --builtin <name=arity>   Register a custom host built-in with arity 0..4 (repeatable)\n  --budget <steps>         Evaluation step budget per decision (default: 100000)\n  --heap-size <MiB>        SDK heap size in whole MiB from 1 to 256 (default: 2)\n  --engine <path>          Path to prebuilt engine.wasm (or set REGO_WASM_ENGINE)\n  --rebuild-engine         Rebuild wasm/target/engine.wasm via wasm/build.sh before bundling\n  --explain                Print whether each entrypoint compiled to wasm or plan\n  --plan-only              Disable direct Wasm code generation\n  -h, --help               Show this help\n"
 }
 
 priv struct BuildConfig {
@@ -127,13 +127,12 @@ priv fn build_engine_script(script: str) needs { std.sys.Stdio, std.sys.Process 
 }
 
 priv fn find_build_script() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
-    let candidates: Vec<str> = ["wasm/build.sh", "build.sh"]
-    let exe = (try std.sys.Process.self_path()).ok()
-    if exe is .Some(self_path) {
-        if (try std.path.parent(self_path)).ok() is .Some(exe_dir) {
-            candidates.push(std.path.join(exe_dir, "wasm/build.sh"))
-            if (try std.path.parent(exe_dir)).ok() is .Some(parent) {
-                candidates.push(std.path.join(parent, "wasm/build.sh"))
+    let candidates: Vec<str> = [host_join("wasm", "build.sh"), "build.sh"]
+    if (try resolved_self_exe()).ok() is .Some(self_path) {
+        if (try host_parent(self_path)).ok() is .Some(exe_dir) {
+            candidates.push(host_join(host_join(exe_dir, "wasm"), "build.sh"))
+            if (try host_parent(exe_dir)).ok() is .Some(parent) {
+                candidates.push(host_join(host_join(parent, "wasm"), "build.sh"))
             }
         }
     }
@@ -158,14 +157,17 @@ priv fn locate_engine(explicit: Option<str>, rebuild: bool) -> str needs { std.s
             return env_path.clone()
         }
     }
-    let candidates: Vec<str> = ["wasm/target/engine.wasm", "target/engine.wasm"]
-    let exe = (try std.sys.Process.self_path()).ok()
-    if exe is .Some(self_path) {
-        if (try std.path.parent(self_path)).ok() is .Some(exe_dir) {
-            candidates.push(std.path.join(exe_dir, "engine.wasm"))
-            if (try std.path.parent(exe_dir)).ok() is .Some(parent) {
-                candidates.push(std.path.join(parent, "share/rego/engine.wasm"))
-                candidates.push(std.path.join(parent, "wasm/target/engine.wasm"))
+    let candidates: Vec<str> = [
+        host_join(host_join("wasm", "target"), "engine.wasm"),
+        host_join("target", "engine.wasm"),
+    ]
+    if (try resolved_self_exe()).ok() is .Some(self_path) {
+        if (try host_parent(self_path)).ok() is .Some(exe_dir) {
+            candidates.push(host_join(exe_dir, "engine.wasm"))
+            if (try host_parent(exe_dir)).ok() is .Some(parent) {
+                candidates.push(host_join(host_join(host_join(parent, "share"), "rego-blood"), "engine.wasm"))
+                candidates.push(host_join(host_join(host_join(parent, "share"), "rego"), "engine.wasm"))
+                candidates.push(host_join(host_join(host_join(parent, "wasm"), "target"), "engine.wasm"))
             }
         }
     }
@@ -178,7 +180,7 @@ priv fn locate_engine(explicit: Option<str>, rebuild: bool) -> str needs { std.s
             if file_exists(path) { return path.clone() }
         }
     }
-    fail .Fail("Wasm engine not found. Run 'wasm/build.sh', pass '--engine <path>', or set REGO_WASM_ENGINE.")
+    fail .Fail("Wasm engine not found. Place engine.wasm beside rego-blood, pass '--engine <path>', or set REGO_WASM_ENGINE.")
 }
 
 priv fn execute_build(cfg: BuildConfig) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
@@ -224,10 +226,10 @@ priv fn execute_build(cfg: BuildConfig) -> str needs { std.sys.Env, std.sys.Fs, 
     out
 }
 
-priv fn run_build(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+priv fn run_build(prog: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let cfg = parse_build_args(args) catch {
         CliError.Usage(msg) => {
-            std.sys.Stdio.eprintln("error: $msg\n\n${build_usage()}")
+            std.sys.Stdio.eprintln("error: $msg\n\n${build_usage(prog)}")
             return 2
         },
         CliError.Fail(msg) => {
@@ -235,7 +237,7 @@ priv fn run_build(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             return 1
         },
     }
-    if cfg.help { return print_out(build_usage()) }
+    if cfg.help { return print_out(build_usage(prog)) }
     let out = execute_build(cfg) catch {
         CliError.Usage(msg) => {
             std.sys.Stdio.eprintln("error: $msg")

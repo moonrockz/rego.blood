@@ -58,15 +58,15 @@ test "check and eval work end to end with temporary policy files" {
         let dir = std.r#test.TempDir.with_prefix("rego-cli-test-")?
         let root = dir.path().clone()
         let ok: Option<()> = try {
-            let policy_path = std.path.join(root, "gate.rego")
-            let input_path = std.path.join(root, "input.json")
-            let bad_path = std.path.join(root, "bad.rego")
+            let policy_path = host_join(root, "gate.rego")
+            let input_path = host_join(root, "input.json")
+            let bad_path = host_join(root, "bad.rego")
             std.sys.write_text(policy_path, "package gate\ndefault allow := false\nallow if input.role == \"admin\"\n")?
             std.sys.write_text(input_path, "{\"role\":\"admin\"}")?
             std.sys.write_text(bad_path, "package bad\nallow if {")?
 
-            assert run_check([policy_path.clone()]) == 0
-            assert run_check([bad_path]) == 1
+            assert run_check("rego-blood", [policy_path.clone()]) == 0
+            assert run_check("rego-blood", [bad_path]) == 1
 
             let eval_cfg = parse_eval_args(["-i", input_path, "data.gate.allow", policy_path])?
             assert execute_eval(eval_cfg)? == "true\n"
@@ -81,9 +81,9 @@ test "build_wasm rejects invalid engine bytes before touching output" {
         let dir = std.r#test.TempDir.with_prefix("rego-cli-build-")?
         let root = dir.path().clone()
         let ok: Option<()> = try {
-            let policy_path = std.path.join(root, "p.rego")
-            let engine_path = std.path.join(root, "bad.wasm")
-            let out_path = std.path.join(root, "out.wasm")
+            let policy_path = host_join(root, "p.rego")
+            let engine_path = host_join(root, "bad.wasm")
+            let out_path = host_join(root, "out.wasm")
             std.sys.write_text(policy_path, "package p\nallow := true\n")?
             std.sys.write_text(engine_path, "not wasm")?
             std.sys.write_text(out_path, "keep-me")?
@@ -91,6 +91,63 @@ test "build_wasm rejects invalid engine bytes before touching output" {
             let cfg = parse_build_args(["-e", "p/allow", "--engine", engine_path, "-o", out_path.clone(), policy_path])?
             assert (try execute_build(cfg)).is_err()
             assert std.sys.Fs.read_text(out_path)? == "keep-me"
+        }
+        dir.close()?
+        assert ok.is_some()
+    }
+}
+
+test "invoked_name_from strips path and Windows extensions and defaults safely" {
+    assert invoked_name_from(.Some("/usr/local/bin/rego")) == "rego"
+    assert invoked_name_from(.Some("rego-blood")) == "rego-blood"
+    assert invoked_name_from(.Some("rego.exe")) == "rego"
+    assert invoked_name_from(.Some("rego_cli")) == "rego-blood"
+    assert invoked_name_from(.None) == "rego-blood"
+}
+
+test "alias command parses options, prints shell snippets and manages symlinks safely" {
+    provide { std.sys.Host } {
+        let sh = parse_alias_args(["--shell", "rego"])?
+        assert execute_alias(sh)? == "alias rego='rego-blood'\n"
+        let fish = parse_alias_args(["--shell", "fish", "rego"])?
+        assert execute_alias(fish)? == "alias rego 'rego-blood'\n"
+        let pwsh = parse_alias_args(["--shell=pwsh", "rego"])?
+        assert execute_alias(pwsh)? == "function rego { & 'rego-blood' @args }\n"
+
+        assert (try parse_alias_args(["bad/name"])).is_err()
+        assert (try parse_alias_args([".."])).is_err()
+        assert (try parse_alias_args(["--remove"])).is_err()
+        assert (try parse_alias_args(["--list", "--remove", "rego"])).is_err()
+
+        let dir = std.r#test.TempDir.with_prefix("rego-cli-alias-")?
+        let root = dir.path().clone()
+        let ok: Option<()> = try {
+            let create = parse_alias_args(["rego", "--dir", root.clone()])?
+            let created_msg = execute_alias(create)?
+            assert created_msg.contains("Created alias")
+
+            // Idempotent when already pointing to this binary.
+            let again = parse_alias_args(["rego", "--dir", root.clone()])?
+            let again_msg = execute_alias(again)?
+            assert again_msg.contains("already points")
+
+            // Listing finds the alias we just created.
+            let list_cfg = parse_alias_args(["--list", "--dir", root.clone()])?
+            let listed = execute_alias(list_cfg)?
+            assert listed.contains("rego")
+
+            // Refuses to clobber an unrelated existing file without --force.
+            let foreign = host_join(root, if std.path.host_flavor() is .Windows { "other.cmd" } else { "other" })
+            std.sys.write_text(foreign, "some other tool")?
+            let conflict = parse_alias_args(["other", "--dir", root.clone()])?
+            assert (try execute_alias(conflict)).is_err()
+            let remove_foreign = parse_alias_args(["--remove", "other", "--dir", root.clone()])?
+            assert (try execute_alias(remove_foreign)).is_err()
+
+            // Removing our managed alias succeeds.
+            let remove_cfg = parse_alias_args(["--remove", "rego", "--dir", root.clone()])?
+            let removed = execute_alias(remove_cfg)?
+            assert removed.contains("Removed alias")
         }
         dir.close()?
         assert ok.is_some()

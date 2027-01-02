@@ -1,7 +1,7 @@
 namespace rego_cli
 
-priv fn inspect_usage() -> str {
-    "Usage: rego inspect <policy.wasm>\n\nInspect an OPA Wasm policy module's ABI version, imports, exports and size.\n\nOptions:\n  -h, --help  Show this help\n"
+priv fn inspect_usage(prog: str) -> str {
+    "Usage: $prog inspect <policy.wasm>\n\nInspect an OPA Wasm policy module's ABI version, imports, exports and size.\n\nOptions:\n  -h, --help  Show this help\n"
 }
 
 priv fn read_uleb(mut r: std.bytes.Reader) -> u64 fails { CliError } {
@@ -139,18 +139,18 @@ priv fn inspect_wasm_bytes(path: str, bytes: [u8]) -> str fails { CliError } {
     out
 }
 
-priv fn run_inspect(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn run_inspect(prog: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let files: Vec<str> = []
     for arg in args {
-        if arg == "-h" || arg == "--help" { return print_out(inspect_usage()) }
+        if arg == "-h" || arg == "--help" { return print_out(inspect_usage(prog)) }
         if arg.starts_with("-") && arg != "-" {
-            std.sys.Stdio.eprintln("error: unknown option '$arg'\n\n${inspect_usage()}")
+            std.sys.Stdio.eprintln("error: unknown option '$arg'\n\n${inspect_usage(prog)}")
             return 2
         }
         files.push(arg.clone())
     }
     if files.len() != 1 {
-        std.sys.Stdio.eprintln("error: expected one .wasm file\n\n${inspect_usage()}")
+        std.sys.Stdio.eprintln("error: expected one .wasm file\n\n${inspect_usage(prog)}")
         return 2
     }
     let bytes = std.sys.Fs.read(files[0]) catch {

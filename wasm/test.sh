@@ -48,17 +48,21 @@ java -Xss8m -cp 'target/jars/*' tests/PolicyTest.java target/policy.wasm target/
 # without Node.js and exercises check, eval and inspect.
 (
     cd ..
-    blood build rego_cli.main --release -o wasm/target/rego-cli
-    ./wasm/target/rego-cli check examples/workload.rego
-    test "$(./wasm/target/rego-cli eval -i examples/workload.json data.workload.allow examples/workload.rego)" = "true"
-    ./wasm/target/rego-cli build -e deploy/allow -e deploy/echo -e deploy/missing -e deploy/roles \
+    blood build rego_cli.main --release -o wasm/target/rego-blood
+    ./wasm/target/rego-blood check examples/workload.rego
+    test "$(./wasm/target/rego-blood eval -i examples/workload.json data.workload.allow examples/workload.rego)" = "true"
+    ./wasm/target/rego-blood build -e deploy/allow -e deploy/echo -e deploy/missing -e deploy/roles \
         -e deploy/response -e deploy/decision -o wasm/target/cli-policy.wasm \
         wasm/tests/policy.rego wasm/tests/helpers.rego
     cmp wasm/target/cli-policy.wasm wasm/target/policy.wasm
-    ./wasm/target/rego-cli build -e host/calls -e host/fallback -e host/typed -e host/empty -e host/long -e host/redirected \
+    ./wasm/target/rego-blood build -e host/calls -e host/fallback -e host/typed -e host/empty -e host/long -e host/redirected \
         --builtin test.redirect=1 --builtin test.zero=0 --builtin test.one=1 --builtin test.two=2 \
         --builtin test.three=3 --builtin test.four=4 --budget 1000 \
         -o wasm/target/cli-host.wasm wasm/tests/host.rego
     cmp wasm/target/cli-host.wasm wasm/target/host.wasm
-    ./wasm/target/rego-cli inspect wasm/target/cli-policy.wasm | grep -q "OPA Wasm ABI: 1.3"
+    ./wasm/target/rego-blood inspect wasm/target/cli-policy.wasm | grep -q "OPA Wasm ABI: 1.3"
+    ./wasm/target/rego-blood alias rego --dir wasm/target/alias-test
+    help_out="$(./wasm/target/alias-test/rego --help)"
+    printf '%s\n' "$help_out" | grep -q "rego <command>"
+    ./wasm/target/rego-blood alias --remove rego --dir wasm/target/alias-test
 )

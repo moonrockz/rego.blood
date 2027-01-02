@@ -9,17 +9,19 @@ access or OPA binary.
 
 ## Quick start
 
-### 1. Build the compiler and runtime once
+### 1. Build the native Blood CLI and Wasm runtime once
 
-From the repository root, with Blood 0.0.28, Clang, `wasm-ld` and Node.js 22+
-on `PATH`, run:
+From the repository root, with Blood 0.0.28, Clang and `wasm-ld` on `PATH`, run:
 
 ```sh
-wasm/build.sh
+blood build rego_cli.main --release -o rego
+wasm/build.sh --engine-only
 ```
 
-Run this once after cloning or updating `rego.blood` so the Blood compiler and
-runtime stay on the same internal plan format.
+Bundling runs in pure native Blood—no Node.js or OpenSSL required. If you skip
+`wasm/build.sh --engine-only` inside a repo checkout, `./rego build` builds
+`wasm/target/engine.wasm` automatically on first use. To install `rego`
+standalone, copy `engine.wasm` alongside the binary or set `REGO_WASM_ENGINE`.
 
 ### 2. Bundle a policy
 
@@ -27,7 +29,7 @@ Pass one or more `.rego` files (including imported modules) and list each
 decision with `-e` using slash-separated paths without `data/`:
 
 ```sh
-node wasm/bundle.mjs \
+./rego build \
   -e workload/allow \
   -e workload/missing \
   -o policy.wasm \
@@ -35,11 +37,14 @@ node wasm/bundle.mjs \
 ```
 
 - The first `-e` entrypoint has ID `0`.
-- The bundler validates the policy and checks that the runtime can load the
-  module before writing `policy.wasm`. A rejected policy leaves any existing
-  output file untouched.
+- The bundler validates the policy before writing `policy.wasm`. A rejected
+  policy leaves any existing output file untouched.
+- Run `./rego inspect policy.wasm` to view the ABI version, imports, exports
+  and direct-compiled entrypoint count.
 - **Deploy only `policy.wasm`.** Startup loads the precompiled policy without
   parsing or compiling Rego source.
+- For Node.js pipelines, `wasm/build.sh` followed by `node wasm/bundle.mjs ...`
+  accepts the same policy flags and emits byte-for-byte identical output.
 
 ### 3. Run with an OPA SDK
 
@@ -99,7 +104,7 @@ Register additional callbacks with `--builtin name=arity` for arities `0`
 through `4` (mapping to `env.opa_builtin0` .. `env.opa_builtin4`):
 
 ```sh
-node wasm/bundle.mjs -e app/allow --builtin inventory.lookup=1 \
+./rego build -e app/allow --builtin inventory.lookup=1 \
   -o policy.wasm app.rego
 ```
 
@@ -123,6 +128,8 @@ control their own side effects and any caching of time or randomness.
 | `--builtin <name=arity>` | — | Register a custom host callback with arity `0` to `4`. Repeatable. |
 | `--budget <steps>` | `100000` | Maximum evaluation steps per decision. |
 | `--heap-size <MiB>` | `2` | SDK heap size in whole MiB (`1` to `256`). Raise for large base data, inputs or results. |
+| `--engine <path>` | *(auto)* | Path to prebuilt `engine.wasm` (or set `REGO_WASM_ENGINE`). |
+| `--rebuild-engine` | `false` | Rebuild `wasm/target/engine.wasm` via `wasm/build.sh` before bundling. |
 | `--explain` | `false` | Print whether each entrypoint compiled to direct `wasm` or uses the compiled `plan`. |
 | `--plan-only` | `false` | Disable direct Wasm code generation and run all entrypoints on the compiled plan. |
 
@@ -133,7 +140,7 @@ generation in the same module. Pass `--explain` to see which path the compiler
 selected for each entrypoint:
 
 ```sh
-node wasm/bundle.mjs --explain -e shipping/charge -e shipping/tags \
+./rego build --explain -e shipping/charge -e shipping/tags \
   -e shipping/conflict -e shipping/range \
   -o policy.wasm wasm/tests/direct.rego
 # shipping/charge wasm
@@ -144,7 +151,7 @@ node wasm/bundle.mjs --explain -e shipping/charge -e shipping/tags \
 
 ### Ahead-of-time plan
 
-The bundler runs [the Blood compiler](compiler.blood) to parse, link, type-check
+The bundler runs [the Blood Wasm compiler](../pkg/rego/wasm_bundle.blood) to parse, link, type-check
 and validate variable safety, then encodes validated rules, ordered body steps,
 host IDs and document indexes into a versioned binary plan. At runtime, the
 start function [loads the plan](loader.blood) outside the SDK heap so each
@@ -156,7 +163,7 @@ policy source.
 
 ### Direct Wasm generation
 
-For eligible entrypoints, [the code generator](codegen.blood) emits a private
+For eligible entrypoints, [the code generator](../pkg/rego/wasm_codegen.blood) emits a private
 Wasm function backed by [shared Blood helpers](direct.blood):
 
 - **Control flow & bindings:** Wasm locals, guards, negation, independent

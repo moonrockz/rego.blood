@@ -1,0 +1,98 @@
+namespace rego_cli
+
+test "parse_build_args accepts short, long, inline and repeated options" {
+    let cfg = parse_build_args([
+        "-e", "workload/allow",
+        "--entrypoint=workload/missing",
+        "--builtin", "inventory.lookup=1",
+        "--budget=250000",
+        "--heap-size", "16",
+        "--explain",
+        "--plan-only",
+        "-o", "out.wasm",
+        "examples/workload.rego",
+    ])?
+    assert cfg.entrypoints.len() == 2
+    assert cfg.entrypoints[0] == "workload/allow"
+    assert cfg.entrypoints[1] == "workload/missing"
+    assert cfg.builtins.lookup("inventory.lookup") == .Some(1)
+    assert cfg.budget == 250000
+    assert cfg.heap_mib == 16
+    assert cfg.explain
+    assert cfg.plan_only
+    assert cfg.output == "out.wasm"
+    assert cfg.files.len() == 1
+    assert cfg.files[0] == "examples/workload.rego"
+}
+
+test "parse_build_args rejects invalid heap sizes, budgets and builtins" {
+    assert (try parse_build_args(["-e", "p/allow", "--heap-size", "0", "a.rego"])).is_err()
+    assert (try parse_build_args(["-e", "p/allow", "--heap-size", "257", "a.rego"])).is_err()
+    assert (try parse_build_args(["-e", "p/allow", "--budget", "0", "a.rego"])).is_err()
+    assert (try parse_build_args(["-e", "p/allow", "--builtin", "bad=5", "a.rego"])).is_err()
+    assert (try parse_build_args(["-e", "p/allow"])).is_err()
+    assert (try parse_build_args(["a.rego"])).is_err()
+}
+
+test "parse_eval_args handles options and positionals in any order" {
+    let cfg = parse_eval_args([
+        "data.host.gate.allow",
+        "examples/gate.rego",
+        "-i", "examples/request.json",
+        "--data=examples/permissions.json",
+        "--strict-builtin-errors",
+        "--query-metadata",
+    ])?
+    assert cfg.query == "data.host.gate.allow"
+    assert cfg.files.len() == 1
+    assert cfg.files[0] == "examples/gate.rego"
+    assert cfg.input_file == .Some("examples/request.json")
+    assert cfg.data_file == .Some("examples/permissions.json")
+    assert cfg.strict
+    assert cfg.metadata
+    assert (try parse_eval_args(["-i", "a.json", "--input-term", "b.rego", "data.p", "p.rego"])).is_err()
+}
+
+test "check and eval work end to end with temporary policy files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rego-cli-test-")?
+        let root = dir.path().clone()
+        let ok: Option<()> = try {
+            let policy_path = std.path.join(root, "gate.rego")
+            let input_path = std.path.join(root, "input.json")
+            let bad_path = std.path.join(root, "bad.rego")
+            std.sys.write_text(policy_path, "package gate\ndefault allow := false\nallow if input.role == \"admin\"\n")?
+            std.sys.write_text(input_path, "{\"role\":\"admin\"}")?
+            std.sys.write_text(bad_path, "package bad\nallow if {")?
+
+            assert run_check([policy_path.clone()]) == 0
+            assert run_check([bad_path]) == 1
+
+            let eval_cfg = parse_eval_args(["-i", input_path, "data.gate.allow", policy_path])?
+            assert execute_eval(eval_cfg)? == "true\n"
+        }
+        dir.close()?
+        assert ok.is_some()
+    }
+}
+
+test "build_wasm rejects invalid engine bytes before touching output" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rego-cli-build-")?
+        let root = dir.path().clone()
+        let ok: Option<()> = try {
+            let policy_path = std.path.join(root, "p.rego")
+            let engine_path = std.path.join(root, "bad.wasm")
+            let out_path = std.path.join(root, "out.wasm")
+            std.sys.write_text(policy_path, "package p\nallow := true\n")?
+            std.sys.write_text(engine_path, "not wasm")?
+            std.sys.write_text(out_path, "keep-me")?
+
+            let cfg = parse_build_args(["-e", "p/allow", "--engine", engine_path, "-o", out_path.clone(), policy_path])?
+            assert (try execute_build(cfg)).is_err()
+            assert std.sys.Fs.read_text(out_path)? == "keep-me"
+        }
+        dir.close()?
+        assert ok.is_some()
+    }
+}

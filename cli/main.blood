@@ -1,0 +1,70 @@
+namespace rego_cli
+
+priv const VERSION: str = "0.1.0"
+
+priv fn usage() -> str {
+    "rego $VERSION — Evaluate, check and compile Rego v1 policies in native Blood\n\nUsage:\n  rego <command> [options] [args...]\n\nCommands:\n  build    Compile Rego policies into a standalone OPA Wasm ABI 1.3 policy.wasm\n  check    Parse, link and validate Rego modules\n  eval     Evaluate a Rego query against JSON or literal Rego input\n  inspect  Inspect an OPA Wasm policy module\n  version  Print the CLI version\n  help     Show help for a command\n\nRun 'rego <command> --help' for command-specific options.\n"
+}
+
+priv fn split_option(arg: str) -> (str, Option<str>) {
+    if arg.starts_with("--") {
+        let eq = arg.find("=") ?? return (arg.clone(), .None)
+        return (arg[0..eq].clone(), .Some(arg[eq + 1..].clone()))
+    }
+    (arg.clone(), .None)
+}
+
+priv fn next_value(args: Vec<str>, mut i: u64, inline: Option<str>, flag: str) -> str fails { CliError } {
+    if inline is .Some(v) { return v.clone() }
+    if i + 1 >= args.len() { fail .Usage("missing value for $flag") }
+    i += 1
+    args[i].clone()
+}
+
+@derive(Show)
+priv enum CliError {
+    Usage(str)
+    Fail(str)
+}
+
+priv fn print_out(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn run_help(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.is_empty() { return print_out(usage()) }
+    match args[0] {
+        "build" => print_out(build_usage()),
+        "check" => print_out(check_usage()),
+        "eval" => print_out(eval_usage()),
+        "inspect" => print_out(inspect_usage()),
+        "version" => print_out("Usage: rego version\n\nPrint the rego.blood CLI version.\n"),
+        other => {
+            std.sys.Stdio.eprintln("Unknown command '$other'. Run 'rego --help' for usage.")
+            2
+        },
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if args.is_empty() { return print_out(usage()) }
+    let cmd = args[0].clone()
+    let rest = args.slice(1, args.len())
+    match cmd {
+        "-h" | "--help" | "help" => run_help(rest),
+        "-V" | "--version" | "version" => print_out("rego.blood $VERSION\n"),
+        "build" => run_build(rest),
+        "check" => run_check(rest),
+        "eval" => run_eval(rest),
+        "inspect" => run_inspect(rest),
+        other => {
+            std.sys.Stdio.eprintln("Unknown command '$other'. Run 'rego --help' for usage.")
+            2
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    run_cli(std.os.args())
+}

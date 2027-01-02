@@ -1,0 +1,9 @@
+Package {
+    name: "rego_cli"
+    version: "0.1.0"
+    entry: "rego_cli.main"
+    caps: [.Env, .Fs, .Stdio, .Clock, .Random, .Process]
+    deps: [
+        Dep { name: "rego", source: .Path { path: "../pkg/rego" } }
+    ]
+}

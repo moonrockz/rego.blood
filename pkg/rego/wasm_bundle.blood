@@ -1,0 +1,526 @@
+namespace rego
+
+/// Options for compiling Rego modules into an OPA Wasm ABI 1.3 policy bundle.
+pub struct WasmOptions {
+    pub entrypoints: Vec<str> = []
+    pub builtins: Map<str, u64> = Map.new()
+    pub budget: u64 = 100000
+    pub heap_mib: u64 = 2
+    pub plan_only: bool = false
+}
+
+/// Output of compiling and linking an OPA Wasm ABI 1.3 policy module.
+pub struct WasmBundle {
+    pub bytes: Vec<u8>
+    pub direct_entrypoints: Vec<str>
+    pub plan_entrypoints: Vec<str>
+}
+
+priv struct CompiledPlan {
+    plan: Vec<u8>
+    code: Vec<(u32, Vec<u8>)>
+    direct: Vec<str>
+    fallback: Vec<str>
+}
+
+/// Compile one or more Rego modules and link them with the Blood Wasm runtime
+/// into a standalone OPA Wasm ABI 1.3 policy.wasm module.
+pub fn build_wasm(sources: Vec<str>, engine: [u8], options: WasmOptions) -> WasmBundle fails { Error } {
+    if sources.is_empty() { fail invalid(0, "expected at least one Rego module") }
+    if options.entrypoints.is_empty() { fail invalid(0, "expected at least one entrypoint") }
+    if options.budget == 0 { fail invalid(0, "expected a positive step budget") }
+    if options.heap_mib < 1 || options.heap_mib > 256 {
+        fail invalid(0, "expected an SDK heap size of 1 to 256 MiB")
+    }
+    let seen: Set<str> = Set.new()
+    for path in options.entrypoints {
+        if !valid_entrypoint(path) || !seen.insert(path.clone()) {
+            fail invalid(0, "expected distinct slash-separated entrypoints")
+        }
+    }
+    let hosts = default_wasm_hosts()
+    for name in options.builtins.keys_view() {
+        let arity = options.builtins.lookup(name) ?? fail .Format
+        if !valid_builtin_name(name) || arity > 4 {
+            fail invalid(0, "expected --builtin name=arity (0 to 4)")
+        }
+        hosts.insert(name.clone(), arity)
+    }
+    let helper = if options.plan_only { 0u64 } else { wasm_helper_index(engine)? }
+    let compiled = compile_wasm_plan(sources, options.entrypoints, hosts, options.budget, helper)?
+    let bytes = link_wasm_module(engine, compiled.plan, options.heap_mib * 1024 * 1024, compiled.code)?
+    WasmBundle { bytes, direct_entrypoints: compiled.direct, plan_entrypoints: compiled.fallback }
+}
+
+priv fn default_wasm_hosts() -> Map<str, u64> {
+    let hosts: Map<str, u64> = Map.new()
+    hosts.insert("http.send", 1)
+    hosts.insert("net.lookup_ip_addr", 1)
+    hosts.insert("time.now_ns", 0)
+    hosts.insert("rand.intn", 2)
+    hosts.insert("uuid.rfc4122", 1)
+    hosts
+}
+
+priv fn valid_entrypoint(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.ends_with("/") { return false }
+    for seg in path.split("/") {
+        if seg.is_empty() { return false }
+        for i in 0..seg.len() {
+            let b = seg.byte(i)
+            if b == '.' || b == '/' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn valid_builtin_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for seg in name.split(".") {
+        if seg.is_empty() { return false }
+        let first = seg.byte(0)
+        if !std.text.is_ascii_alpha(first) && first != '_' { return false }
+        for i in 1..seg.len() {
+            let b = seg.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+        }
+    }
+    true
+}
+
+priv fn wasm_entry_expr(policy: Policy, name: str) -> Expr fails { Error } {
+    let path = "@${name.replace("/", ".")}"
+    let prefix = ""
+    for rule in policy.rules {
+        if !rule.params.is_empty() { continue }
+        if rule.name == path { return .Qualified(path) }
+        if rule.name.len() > prefix.len() && path.starts_with("${rule.name}.") && !policy.branches.contains(rule.name) {
+            prefix = rule.name.clone()
+        }
+    }
+    if prefix.is_empty() { fail .UnknownRule(name.clone()) }
+    let expr = Expr.Qualified(prefix.clone())
+    for key in path[prefix.len() + 1..].clone().split(".") {
+        expr = .Apply("index", [expr, .Literal(string(key))])
+    }
+    expr
+}
+
+priv fn compile_wasm_plan(
+    sources: Vec<str>,
+    entrypoints: Vec<str>,
+    hosts: Map<str, u64>,
+    budget: u64,
+    helper: u64,
+) -> CompiledPlan fails { Error } {
+    let arities: Map<str, u64> = Map.new()
+    let host_names: Vec<str> = []
+    for name in hosts.keys_view() { host_names.push(name.clone()) }
+    host_names.sort()
+    for name in host_names {
+        let n = hosts.lookup(name) ?? fail .Format
+        if n > 4 || (builtin_arity(name) is .Some(expected) && expected != n) {
+            fail invalid(1, "Invalid host arity for $name")
+        }
+        arities.insert(name.clone(), n)
+    }
+    let policy = link_modules(sources, arities)?
+    let out: Vec<u8> = []
+    out.push_u32_le(PLAN_VERSION)
+    out.push_u64_le(budget)
+    wasm_write_text(mut out, policy.package_name)
+    wasm_write_set(mut out, policy.roots)
+    wasm_write_set(mut out, policy.keyed)
+    wasm_write_set(mut out, policy.trees)
+    wasm_write_set(mut out, policy.branches)
+    wasm_write_set(mut out, policy.sets)
+    let hosts_used: Vec<str> = []
+    for name in policy.host_ids.keys_view() { hosts_used.push(name.clone()) }
+    hosts_used.sort()
+    out.push_u32_le(hosts_used.len().to_u32())
+    for name in hosts_used {
+        wasm_write_text(mut out, name)
+        out.push_u32_le((policy.host_ids.lookup(name) ?? fail .Format).to_u32())
+    }
+    out.push_u32_le(policy.rules.len().to_u32())
+    for rule in policy.rules { wasm_write_rule(mut out, rule) }
+    out.push_u32_le(entrypoints.len().to_u32())
+    let code: Vec<(u32, Vec<u8>)> = []
+    let direct: Vec<str> = []
+    let fallback: Vec<str> = []
+    let total = 0u64
+    for i in 0..entrypoints.len() {
+        let path = entrypoints[i].clone()
+        wasm_write_text(mut out, path)
+        let expr = wasm_entry_expr(policy, path)?
+        wasm_write_expr(mut out, expr)
+        if helper > 0 && total < 1048576 && i < 512 {
+            if (try generate(policy, expr, helper, budget)).ok() is .Some(c) {
+                let body: Vec<u8> = [1]
+                leb(mut body, c.locals - 2, false)
+                body.push(0x7f) // i32 locals
+                body.push_bytes(c.bytes)
+                let body_len = body.len()
+                code.push((i.to_u32(), body))
+                direct.push(path)
+                let start = out.len()
+                wasm_write_flag(mut out, true)
+                out.push_u32_le(c.literals.len().to_u32())
+                for v in c.literals { wasm_write_text(mut out, v.encode()) }
+                total += body_len + out.len() - start
+                continue
+            }
+        }
+        wasm_write_flag(mut out, false)
+        fallback.push(path)
+    }
+    CompiledPlan { plan: out, code, direct, fallback }
+}
+
+priv fn wasm_write_text(mut out: Vec<u8>, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_bytes(s)
+}
+
+priv fn wasm_write_names(mut out: Vec<u8>, names: Vec<str>) {
+    out.push_u32_le(names.len().to_u32())
+    for name in names { wasm_write_text(mut out, name) }
+}
+
+priv fn wasm_write_set(mut out: Vec<u8>, names: Set<str>) {
+    let sorted: Vec<str> = []
+    for name in names.items_view() { sorted.push(name.clone()) }
+    sorted.sort()
+    wasm_write_names(mut out, sorted)
+}
+
+priv fn wasm_write_flag(mut out: Vec<u8>, flag: bool) { out.push(if flag { 1 } else { 0 }) }
+
+priv fn wasm_write_rule(mut out: Vec<u8>, rule: Rule) {
+    wasm_write_text(mut out, rule.name)
+    out.push_u64_le(rule.line)
+    out.push_u64_le(rule.module_index)
+    wasm_write_flag(mut out, rule.fallback)
+    wasm_write_flag(mut out, rule.partial)
+    wasm_write_flag(mut out, rule.set_result)
+    wasm_write_flag(mut out, rule.keyed)
+    wasm_write_flag(mut out, rule.tree)
+    wasm_write_flag(mut out, rule.branch)
+    wasm_write_flag(mut out, rule.alternative)
+    wasm_write_names(mut out, rule.params)
+    wasm_write_expr(mut out, rule.head)
+    wasm_write_steps(mut out, rule.body)
+}
+
+priv fn wasm_write_steps(mut out: Vec<u8>, body: Vec<Step>) {
+    out.push_u32_le(body.len().to_u32())
+    for step in body {
+        match step {
+            .At(line) => { out.push(0); out.push_u64_le(line) },
+            .Declare(names) => { out.push(1); wasm_write_names(mut out, names) },
+            .Modified(inner, changes) => {
+                out.push(2)
+                wasm_write_steps(mut out, inner)
+                wasm_write_args(mut out, changes)
+            },
+            .Unify(a, b) => { out.push(3); wasm_write_expr(mut out, a); wasm_write_expr(mut out, b) },
+            .Bind(name, expr) => { out.push(4); wasm_write_text(mut out, name); wasm_write_expr(mut out, expr) },
+            .Each(name, expr) => { out.push(5); wasm_write_text(mut out, name); wasm_write_expr(mut out, expr) },
+            .Check(negated, expr) => { out.push(6); wasm_write_flag(mut out, negated); wasm_write_expr(mut out, expr) },
+        }
+    }
+}
+
+priv fn wasm_write_args(mut out: Vec<u8>, args: Vec<Expr>) {
+    out.push_u32_le(args.len().to_u32())
+    for arg in args { wasm_write_expr(mut out, arg) }
+}
+
+priv fn wasm_write_expr(mut out: Vec<u8>, expr: Expr) {
+    match expr {
+        .Literal(value) => { out.push(0); wasm_write_text(mut out, value.encode()) },
+        .Name(name) => { out.push(1); wasm_write_text(mut out, name) },
+        .Qualified(name) => { out.push(2); wasm_write_text(mut out, name) },
+        .Apply(op, args) => { out.push(3); wasm_write_text(mut out, op); wasm_write_args(mut out, args) },
+        .Query(kind, args, body, locals) => {
+            out.push(4)
+            wasm_write_text(mut out, kind)
+            wasm_write_args(mut out, args)
+            wasm_write_steps(mut out, body)
+            wasm_write_names(mut out, locals)
+        },
+        .Object(fields, args) => { out.push(5); wasm_write_names(mut out, fields); wasm_write_args(mut out, args) },
+        .Array(args) => { out.push(6); wasm_write_args(mut out, args) },
+    }
+}
+
+// --- Pure Blood Wasm ABI 1.3 linker (mirrors wasm/link.mjs byte-for-byte) ---
+
+priv struct WasmExports {
+    functions: Map<str, u64>
+    visible: Vec<Vec<u8>>
+}
+
+priv fn wasm_uint(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let n = 0u64
+    let shift = 0u64
+    loop {
+        let b = (r.u8() ?? fail .Format).to_u64()
+        if shift >= 35 { fail .Format }
+        n |= (b & 127) << shift
+        if (b & 128) == 0 { return n }
+        shift += 7
+    }
+}
+
+priv fn wasm_vec(mut r: std.bytes.Reader) -> Vec<u8> fails { Error } {
+    let n = wasm_uint(mut r)?
+    (r.take(n) ?? fail .Format).to_vec()
+}
+
+priv fn wasm_sized(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    leb(mut out, bytes.len(), false)
+    out.push_bytes(bytes)
+    out
+}
+
+priv fn wasm_name(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    leb(mut out, s.len(), false)
+    out.push_bytes(s)
+    out
+}
+
+priv fn wasm_const(mut out: Vec<u8>, n: u64) {
+    out.push(0x41)
+    leb(mut out, n, true)
+}
+
+priv fn wasm_read_sections(engine: [u8]) -> Map<u8, Vec<u8>> fails { Error } {
+    if engine.len() < 8 || engine[0] != 0x00 || engine[1] != 0x61 || engine[2] != 0x73 || engine[3] != 0x6d
+        || engine[4] != 0x01 || engine[5] != 0x00 || engine[6] != 0x00 || engine[7] != 0x00 {
+        fail invalid(0, "invalid Wasm engine header")
+    }
+    let file = std.bytes.Reader.new(engine[8..])
+    let sections: Map<u8, Vec<u8>> = Map.new()
+    let ids: Vec<u8> = []
+    while !file.is_empty() {
+        let id = file.u8() ?? fail .Format
+        let bytes = wasm_vec(mut file)?
+        if id != 0 {
+            if !sections.contains(id) { ids.push(id) }
+            sections.insert(id, bytes)
+        }
+    }
+    let expected: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 9, 10, 11]
+    if ids.len() != 10 { fail invalid(0, "unexpected Blood module layout") }
+    for i in 0..10 {
+        if ids[i] != expected[i] { fail invalid(0, "unexpected Blood module layout") }
+    }
+    sections
+}
+
+priv fn wasm_is_visible_export(key: str) -> bool {
+    key == "memory" || key == "entrypoints" || key == "builtins" || key == "eval" || key.starts_with("opa_")
+}
+
+priv fn wasm_read_exports(sections: Map<u8, Vec<u8>>) -> WasmExports fails { Error } {
+    let sec = sections.lookup(7) ?? fail .Format
+    let r = std.bytes.Reader.new(sec)
+    let count = wasm_uint(mut r)?
+    let functions: Map<str, u64> = Map.new()
+    let visible: Vec<Vec<u8>> = []
+    for _ in 0..count {
+        let raw_key = wasm_vec(mut r)?
+        let key = std.text.from_utf8(raw_key) ?? fail .Format
+        let kind = r.u8() ?? fail .Format
+        let index = wasm_uint(mut r)?
+        if kind == 0 { functions.insert(key.clone(), index) }
+        if wasm_is_visible_export(key) {
+            let entry = wasm_name(key)
+            entry.push(kind)
+            leb(mut entry, index, false)
+            visible.push(entry)
+        }
+    }
+    WasmExports { functions, visible }
+}
+
+priv fn wasm_helper_index(engine: [u8]) -> u64 fails { Error } {
+    let exports = wasm_read_exports(wasm_read_sections(engine)?)?
+    exports.functions.lookup("direct_value") ?? fail invalid(0, "rebuild the Wasm engine")
+}
+
+priv fn wasm_append(mut sections: Map<u8, Vec<u8>>, id: u8, entries: Vec<Vec<u8>>) -> u64 fails { Error } {
+    let old = sections.lookup(id) ?? fail .Format
+    let r = std.bytes.Reader.new(old)
+    let count = wasm_uint(mut r)?
+    let rest = r.take(r.remaining()) ?? fail .Format
+    let out: Vec<u8> = []
+    leb(mut out, count + entries.len(), false)
+    out.push_bytes(rest)
+    for entry in entries { out.push_bytes(entry) }
+    sections.insert(id, out)
+    count
+}
+
+priv fn wasm_call(mut out: Vec<u8>, functions: Map<str, u64>, key: str) fails { Error } {
+    let idx = functions.lookup(key) ?? fail invalid(0, "missing engine export $key")
+    out.push(0x10)
+    leb(mut out, idx, false)
+}
+
+priv fn wasm_install_code(mut sections: Map<u8, Vec<u8>>, stub: u64, start: u64, code: Vec<(u32, Vec<u8>)>) fails { Error } {
+    let fn_type = wasm_append(mut sections, 1, [[0x60u8, 2, 0x7e, 0x7f, 1, 0x7f]])?
+    let sec10 = sections.lookup(10) ?? fail .Format
+    let r = std.bytes.Reader.new(sec10)
+    let body_count = wasm_uint(mut r)?
+    let bodies: Vec<Vec<u8>> = []
+    for _ in 0..body_count {
+        bodies.push(wasm_sized(wasm_vec(mut r)?))
+    }
+    if bodies.len() <= 1 || stub >= bodies.len() - 1 { fail .Format }
+    let dispatch: Vec<u8> = [0] // no locals
+    let target = start + 1
+    let type_entries: Vec<Vec<u8>> = []
+    let fn_type_leb: Vec<u8> = []
+    leb(mut fn_type_leb, fn_type, false)
+    for (id, body) in code {
+        dispatch.push_bytes([0x20u8, 2])
+        wasm_const(mut dispatch, id.to_u64())
+        dispatch.push_bytes([0x46u8, 0x04, 0x40, 0x20, 0, 0x20, 1, 0x10])
+        leb(mut dispatch, target, false)
+        target += 1
+        dispatch.push_bytes([0x0fu8, 0x0b])
+        bodies.push(wasm_sized(body))
+        type_entries.push(fn_type_leb.clone())
+    }
+    dispatch.push_bytes([0x41u8, 0x7f, 0x0b])
+    bodies[stub] = wasm_sized(dispatch)
+    let _ = wasm_append(mut sections, 3, type_entries)?
+    let out: Vec<u8> = []
+    leb(mut out, bodies.len(), false)
+    for b in bodies { out.push_bytes(b) }
+    sections.insert(10, out)
+}
+
+priv fn link_wasm_module(engine: [u8], plan: Vec<u8>, heap_size: u64, code: Vec<(u32, Vec<u8>)>) -> Vec<u8> fails { Error } {
+    let sections = wasm_read_sections(engine)?
+    let mem_sec = sections.lookup(5) ?? fail .Format
+    let mem = std.bytes.Reader.new(mem_sec)
+    if wasm_uint(mut mem)? != 1 { fail .Format }
+    if (mem.u8() ?? fail .Format) != 0 { fail .Format }
+    let pages = wasm_uint(mut mem)?
+
+    let mem_import = wasm_name("env")
+    mem_import.push_bytes(wasm_name("memory"))
+    mem_import.push_bytes([2u8, 0, 1])
+    let imports = wasm_append(mut sections, 2, [mem_import])?
+    let signature = wasm_append(mut sections, 1, [[0x60u8, 0, 0]])?
+    let sig_leb: Vec<u8> = []
+    leb(mut sig_leb, signature, false)
+    let start = imports + wasm_append(mut sections, 3, [sig_leb])?
+    let start_sec: Vec<u8> = []
+    leb(mut start_sec, start, false)
+    sections.insert(8, start_sec)
+
+    let global = wasm_append(mut sections, 6, [[0x7fu8, 0, 0x41, 1, 0x0b], [0x7fu8, 0, 0x41, 3, 0x0b]])?
+    let exports = wasm_read_exports(sections)?
+    if exports.visible.len() != 24 { fail invalid(0, "unexpected engine export count") }
+    let visible = exports.visible
+    let v_major = wasm_name("opa_wasm_abi_version")
+    v_major.push(3)
+    leb(mut v_major, global, false)
+    visible.push(v_major)
+    let v_minor = wasm_name("opa_wasm_abi_minor_version")
+    v_minor.push(3)
+    leb(mut v_minor, global + 1, false)
+    visible.push(v_minor)
+    let sec7: Vec<u8> = []
+    leb(mut sec7, visible.len(), false)
+    for item in visible { sec7.push_bytes(item) }
+    sections.insert(7, sec7)
+
+    let body: Vec<u8> = [1, 1, 0x7f, 0x3f, 0]
+    wasm_const(mut body, pages)
+    body.push_bytes([0x49u8, 0x04, 0x40])
+    wasm_const(mut body, pages)
+    body.push_bytes([0x3fu8, 0, 0x6b, 0x40, 0, 0x1a, 0x0b])
+
+    let data_sec = sections.lookup(11) ?? fail .Format
+    let data = std.bytes.Reader.new(data_sec)
+    let data_count = wasm_uint(mut data)?
+    let segments: Vec<Vec<u8>> = []
+    for _ in 0..data_count {
+        if wasm_uint(mut data)? != 0 { fail .Format }
+        if (data.u8() ?? fail .Format) != 0x41 { fail .Format }
+        let offset = wasm_uint(mut data)?
+        if (data.u8() ?? fail .Format) != 0x0b { fail .Format }
+        let chunk = wasm_vec(mut data)?
+        let seg_id: Vec<u8> = []
+        leb(mut seg_id, segments.len(), false)
+        let seg: Vec<u8> = [1]
+        seg.push_bytes(wasm_sized(chunk))
+        segments.push(seg)
+        wasm_const(mut body, offset)
+        wasm_const(mut body, 0)
+        wasm_const(mut body, chunk.len())
+        body.push_bytes([0xfcu8, 8])
+        body.push_bytes(seg_id)
+        body.push_bytes([0u8, 0xfc, 9])
+        body.push_bytes(seg_id)
+    }
+
+    wasm_call(mut body, exports.functions, "__wasm_call_ctors")?
+    wasm_const(mut body, plan.len())
+    wasm_const(mut body, 16)
+    wasm_call(mut body, exports.functions, "blood_alloc")?
+    body.push_bytes([0x21u8, 0, 0x20, 0, 0x45, 0x04, 0x40, 0x00, 0x0b])
+
+    let plan_seg_id: Vec<u8> = []
+    leb(mut plan_seg_id, segments.len(), false)
+    let plan_seg: Vec<u8> = [1]
+    plan_seg.push_bytes(wasm_sized(plan))
+    segments.push(plan_seg)
+    body.push_bytes([0x20u8, 0])
+    wasm_const(mut body, 0)
+    wasm_const(mut body, plan.len())
+    body.push_bytes([0xfcu8, 8])
+    body.push_bytes(plan_seg_id)
+    body.push_bytes([0u8, 0xfc, 9])
+    body.push_bytes(plan_seg_id)
+
+    body.push_bytes([0x20u8, 0])
+    wasm_const(mut body, plan.len())
+    wasm_const(mut body, heap_size)
+    wasm_call(mut body, exports.functions, "initialize")?
+    body.push(0x0b)
+
+    let sec12: Vec<u8> = []
+    leb(mut sec12, segments.len(), false)
+    sections.insert(12, sec12)
+    let sec11: Vec<u8> = []
+    leb(mut sec11, segments.len(), false)
+    for seg in segments { sec11.push_bytes(seg) }
+    sections.insert(11, sec11)
+    let _ = wasm_append(mut sections, 10, [wasm_sized(body)])?
+
+    if !code.is_empty() {
+        let pe = exports.functions.lookup("policy_execute") ?? fail invalid(0, "missing engine export policy_execute")
+        if pe < imports { fail .Format }
+        wasm_install_code(mut sections, pe - imports, start, code)?
+    }
+
+    let order: [u8; 11] = [1, 2, 3, 4, 6, 7, 8, 9, 12, 10, 11]
+    let out: Vec<u8> = []
+    out.push_bytes(engine[0..8])
+    for id in order {
+        let payload = sections.lookup(id) ?? fail .Format
+        out.push(id)
+        out.push_bytes(wasm_sized(payload))
+    }
+    out
+}

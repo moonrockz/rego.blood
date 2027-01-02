@@ -1,0 +1,224 @@
+namespace rego_cli
+
+priv fn check_usage() -> str {
+    "Usage: rego check <file.rego> ...\n\nParse, link and validate one or more Rego v1 modules without evaluating.\n\nOptions:\n  -h, --help  Show this help\n"
+}
+
+priv fn eval_usage() -> str {
+    "Usage: rego eval [options] <query> <file.rego> ...\n\nEvaluate a Rego query against one or more policy files.\n\nOptions:\n  -i, --input <file>       JSON input file (omit to leave input undefined)\n  --input-term <file>      Literal Rego input file (preserves sets)\n  -d, --data <file>        Base data JSON file (default: {})\n  --budget <steps>         Evaluation step budget (default: 100000)\n  --query-results          Return OPA solution rows with expressions and bindings\n  --query-metadata         Include source text and row/column locations\n  --strict-builtin-errors  Report supported built-in errors instead of undefined\n  --merge-base-data        Share package roots with base data\n  --test-sleep             Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help               Show this help\n"
+}
+
+priv fn run_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let files: Vec<str> = []
+    let positional_only = false
+    for arg in args {
+        if !positional_only && arg == "--" {
+            positional_only = true
+            continue
+        }
+        if !positional_only && (arg == "-h" || arg == "--help") {
+            return print_out(check_usage())
+        }
+        if !positional_only && arg.starts_with("-") && arg != "-" {
+            std.sys.Stdio.eprintln("error: unknown option '$arg'\n\n${check_usage()}")
+            return 2
+        }
+        files.push(arg.clone())
+    }
+    if files.is_empty() {
+        std.sys.Stdio.eprintln("error: expected at least one .rego file\n\n${check_usage()}")
+        return 2
+    }
+    let sources: Vec<str> = []
+    for file in files {
+        let text = std.sys.Fs.read_text(file) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: cannot read '$file'"); return 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("error: invalid UTF-8 in '$file'"); return 1 },
+        }
+        sources.push(text)
+    }
+    let _ = rego.compile_modules(sources) catch {
+        error => {
+            std.sys.Stdio.eprintln("$error")
+            return 1
+        },
+    }
+    0
+}
+
+priv struct EvalConfig {
+    query: str = ""
+    files: Vec<str> = []
+    input_file: Option<str> = .None
+    input_term_file: Option<str> = .None
+    data_file: Option<str> = .None
+    budget: u64 = 100000
+    strict: bool = false
+    merge: bool = false
+    rows: bool = false
+    metadata: bool = false
+    test_sleep: bool = false
+    help: bool = false
+}
+
+priv fn parse_eval_args(args: Vec<str>) -> EvalConfig fails { CliError } {
+    let cfg = EvalConfig {}
+    let positionals: Vec<str> = []
+    let i = 0u64
+    let positional_only = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        if !positional_only && arg == "--" {
+            positional_only = true
+            i += 1
+            continue
+        }
+        if !positional_only && arg.starts_with("-") && arg != "-" {
+            let (flag, inline) = split_option(arg)
+            match flag {
+                "-h" | "--help" => { cfg.help = true; return cfg },
+                "-i" | "--input" => { cfg.input_file = .Some(next_value(args, mut i, inline, flag)?) },
+                "--input-term" => { cfg.input_term_file = .Some(next_value(args, mut i, inline, flag)?) },
+                "-d" | "--data" => { cfg.data_file = .Some(next_value(args, mut i, inline, flag)?) },
+                "--budget" => {
+                    let raw = next_value(args, mut i, inline, flag)?
+                    let n = std.num.parse_u64(raw) catch {
+                        _ => fail .Usage("expected a positive step budget")
+                    }
+                    if n == 0 { fail .Usage("expected a positive step budget") }
+                    cfg.budget = n
+                },
+                "--query-results" => { cfg.rows = true },
+                "--query-metadata" => { cfg.metadata = true },
+                "--strict-builtin-errors" => { cfg.strict = true },
+                "--merge-base-data" => { cfg.merge = true },
+                "--test-sleep" => { cfg.test_sleep = true },
+                _ => fail .Usage("unknown option '$flag'"),
+            }
+        } else {
+            positionals.push(arg)
+        }
+        i += 1
+    }
+    if cfg.input_file.is_some() && cfg.input_term_file.is_some() {
+        fail .Usage("cannot combine --input and --input-term")
+    }
+    if positionals.len() < 2 {
+        fail .Usage("expected a query and at least one .rego file")
+    }
+    cfg.query = positionals[0].clone()
+    cfg.files = positionals.slice(1, positionals.len())
+    cfg
+}
+
+priv fn query_seed() -> Option<[u8; 16]> needs { std.sys.Random } {
+    let entropy = std.sys.Random.bytes(16) ?? return .None
+    let seed = [0u8; 16]
+    for i in 0..16 { seed[i] = entropy[i] }
+    .Some(seed)
+}
+
+priv fn execute_eval(cfg: EvalConfig) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+    let sources: Vec<str> = []
+    for file in cfg.files {
+        let text = std.sys.Fs.read_text(file) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
+            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
+        }
+        sources.push(text)
+    }
+    let policy = rego.compile_modules(sources) catch {
+        error => fail .Fail("$error")
+    }
+    let input: Option<std.json.Value> = if cfg.input_file is .Some(path) {
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot read '$path'"),
+            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$path'"),
+        }
+        let parsed = std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => fail .Fail("invalid JSON in '$path'")
+        }
+        .Some(parsed)
+    } else { .None }
+    let ground = if cfg.input_term_file is .Some(path) {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot read '$path'"),
+            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$path'"),
+        }
+    } else { "" }
+    let data = if cfg.data_file is .Some(path) {
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot read '$path'"),
+            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$path'"),
+        }
+        std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => fail .Fail("invalid JSON in '$path'")
+        }
+    } else { std.json.object().finish() }
+
+    let options = rego.Options {
+        budget: cfg.budget,
+        random_seed: query_seed(),
+        now_ns: .Some(std.time.wall_ns()),
+        strict_builtin_errors: cfg.strict,
+        detailed_conflicts: true,
+        merge_base_data: cfg.merge,
+        query_results: cfg.rows,
+        query_metadata: cfg.metadata,
+    }
+    let completed = 0u64
+    let available = 100000000u64
+    loop {
+        if cfg.test_sleep { options.completed_test_sleeps = .Some(completed) }
+        let result = try {
+            if cfg.input_term_file.is_some() {
+                rego.evaluate_with_input_term(policy, cfg.query, ground, data, options)?
+            } else {
+                rego.evaluate_with_options(policy, cfg.query, input, data, options)?
+            }
+        }
+        match result {
+            .Ok(.Some(value)) => return "${value.encode()}\n",
+            .Ok(.None) => return "undefined\n",
+            .Err(.TestSleep(ns)) => {
+                if !cfg.test_sleep || completed >= 16 || ns > available { fail .Fail("Limit") }
+                std.time.sleep(std.time.nanos(ns))
+                available -= ns
+                completed += 1
+            },
+            .Err(.Evaluation { code, message, module_index, line }) => {
+                if module_index == 64 { fail .Fail("query:$line: $code: $message") }
+                if line > 0 && module_index < cfg.files.len() {
+                    fail .Fail("${cfg.files[module_index]}:$line: $code: $message")
+                }
+                fail .Fail("$code: $message")
+            },
+            .Err(error) => fail .Fail("$error"),
+        }
+    }
+}
+
+priv fn run_eval(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let cfg = parse_eval_args(args) catch {
+        CliError.Usage(msg) => {
+            std.sys.Stdio.eprintln("error: $msg\n\n${eval_usage()}")
+            return 2
+        },
+        CliError.Fail(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1
+        },
+    }
+    if cfg.help { return print_out(eval_usage()) }
+    let out = execute_eval(cfg) catch {
+        CliError.Usage(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2
+        },
+        CliError.Fail(msg) => {
+            std.sys.Stdio.eprintln("$msg")
+            return 1
+        },
+    }
+    print_out(out)
+}

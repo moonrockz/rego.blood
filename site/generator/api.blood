@@ -47,9 +47,9 @@ priv fn reference(mut v: web.View<()>) {
             ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"),
             ("query", "query"), ("query-expressions", "Expressions and bindings"), ("query-metadata", "Source locations"), ("evaluate", "evaluate"), ("evaluate_optional", "evaluate_optional"),
             ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("evaluate_with_signer", "evaluate_with_signer"),
-            ("evaluate_term_with_signer", "evaluate_term_with_signer"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
+            ("evaluate_term_with_signer", "evaluate_term_with_signer"), ("build_wasm", "build_wasm"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
             ("collections", "Collections"), ("overrides", "Overrides"), ("wasm", "OPA Wasm policies"),
-            ("limits", "Limits and coverage"), ("cli", "Example CLI")
+            ("limits", "Limits and coverage"), ("cli", "Native CLI")
         ], "Rego built-ins →", "$ROOT/reference/builtins/")
         v.el("article", class: "prose") { v =>
             v.h1 { v => v.text("API reference") }
@@ -294,6 +294,25 @@ test "distinguish bad operands from a missing field" {
 }"#)
             signature(mut v, "evaluate_term_with_signer", "policy: Policy, query: str,\n    input_term: str, data: std.json.Value, options: Options", "Option<std.json.Value>", true)
             v.p { v => v.text("Use the same signing service with a literal Rego input. The parsing limits and budget match evaluate_with_input_term.") }
+            signature(mut v, "build_wasm", "sources: Vec<str>, engine: [u8],\n    options: WasmOptions", "WasmBundle")
+            v.p { v =>
+                v.text("Compile one or more Rego modules and link them with the prebuilt Blood Wasm runtime bytes (")
+                v.code { v => v.text("wasm/target/engine.wasm") }
+                v.text(") into a standalone OPA Wasm ABI 1.3 ")
+                v.code { v => v.text("policy.wasm") }
+                v.text(". The function is pure and requires no host capabilities or Node.js. See the ")
+                v.link("$ROOT/wasm/") { v => v.text("OPA Wasm guide") }
+                v.text(" for end-to-end CLI and SDK usage.")
+            }
+            definitions(mut v, [
+                ("WasmOptions.entrypoints: Vec<str>", "Required list of distinct slash-separated document or rule paths without data/. The first entrypoint has ID 0."),
+                ("WasmOptions.builtins: Map<str, u64>", "Optional custom host built-ins mapping dotted names to arities 0 through 4. The five standard host built-ins are registered automatically."),
+                ("WasmOptions.budget: u64", "Maximum evaluation steps per decision. Defaults to 100,000."),
+                ("WasmOptions.heap_mib: u64", "SDK heap size in whole MiB from 1 to 256. Defaults to 2."),
+                ("WasmOptions.plan_only: bool", "Defaults to false. Set true to disable direct Wasm generation and run every entrypoint on the compiled plan."),
+                ("WasmBundle.bytes: Vec<u8>", "Standalone OPA Wasm ABI 1.3 binary ready to load in an OPA SDK."),
+                ("WasmBundle.direct_entrypoints / plan_entrypoints", "Lists of entrypoints compiled directly to Wasm functions versus those running on the compiled plan.")
+            ])
             v.h2(id: "results") { v => v.text("Decision values") }
             definitions(mut v, [
                 (".Some(.Bool { value: true })", "The rule explicitly returned true. Require this result to authorize a request."),
@@ -305,11 +324,42 @@ test "distinguish bad operands from a missing field" {
             v.p { v => v.text("A partial set exports distinct values as an array. Treat the order as unspecified. With no matches, a partial set returns an empty array and a keyed object rule returns an empty object.") }
             errors(mut v)
             language(mut v)
-            v.h2(id: "cli") { v => v.text("Example CLI") }
-            v.p { v => v.text("Run from a checkout of rego.blood with OpenSSL 3 or 4 development headers and libcrypto installed. Pass the first module, a quoted query and an input file, followed by optional base data and additional modules. For linked modules without external data, supply a file containing {}.") }
+            v.h2(id: "cli") { v => v.text("Native CLI") }
+            v.p { v =>
+                v.text("Build the native Blood CLI (")
+                v.code { v => v.text("rego_cli") }
+                v.text(") from a checkout of rego.blood—no OpenSSL or Node.js required:")
+            }
+            snippet(mut v, "Shell", "blood build rego_cli.main --release -o rego\n./rego check examples/workload.rego\n./rego eval -i examples/workload.json data.workload.allow examples/workload.rego\n./rego build -e workload/allow -o policy.wasm examples/workload.rego\n./rego inspect policy.wasm")
+            v.p { v =>
+                v.text("Subcommands include ")
+                v.code { v => v.text("build") }
+                v.text(" (compile OPA Wasm ABI 1.3 bundles), ")
+                v.code { v => v.text("check") }
+                v.text(" (validate modules), ")
+                v.code { v => v.text("eval") }
+                v.text(" (evaluate queries with ")
+                v.code { v => v.text("-i") }
+                v.text(", ")
+                v.code { v => v.text("-d") }
+                v.text(", ")
+                v.code { v => v.text("--input-term") }
+                v.text(", ")
+                v.code { v => v.text("--query-results") }
+                v.text(", ")
+                v.code { v => v.text("--query-metadata") }
+                v.text(" and ")
+                v.code { v => v.text("--strict-builtin-errors") }
+                v.text(") and ")
+                v.code { v => v.text("inspect") }
+                v.text(" (show ABI version, imports and exports of a ")
+                v.code { v => v.text(".wasm") }
+                v.text(" policy).")
+            }
+            v.p { v => v.text("For native RS256/RS384/RS512 JWT signing with OpenSSL 3 or 4, you can also run the OpenSSL-backed example evaluator directly:") }
             snippet(mut v, "Shell", r#"blood run eval.main -- examples/gate.rego data.host.gate.allow \
   examples/request.json examples/permissions.json"#)
-            v.p { v => v.text("This prints true. Add --query-results for compact rows or --query-metadata for rows with source locations. Place --strict-builtin-errors before the policy path for strict diagnostics. The CLI uses fresh randomness and a single timestamp per query. Pass --test-sleep only for tests. It permits up to 16 waits and 100 ms total requested delay. The CLI requests detailed conflicts by default. Pass --merge-base-data to share package roots with trusted base data. Pass --input-term to read a Rego literal from the input file. Use --no-input in place of the request file to omit input. Exit 0 covers any successful evaluation, including false and the unquoted word undefined. Exit 1 reports an error on stderr. Exit 2 indicates incorrect usage.") }
+            v.p { v => v.text("Exit 0 covers any successful evaluation, including false and the unquoted word undefined. Exit 1 reports an error on stderr. Exit 2 indicates incorrect usage.") }
             v.link("$ROOT/#playground", class: "btn primary") { v => v.text("Try the playground →") }
         }
     }

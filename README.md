@@ -181,17 +181,22 @@ even if a later binding must run first. The text spans the first through
 last token, preserving internal whitespace and comments. Empty `bindings`
 are omitted in this mode. The default formats stay unchanged.
 
-## Build an OPA Wasm policy
+## Native CLI & OPA Wasm policies
 
-Use Blood 0.0.28, Clang, `wasm-ld` and Node.js 22 or newer. Run the build
-once, then bundle one or more policy modules from the repository root.
+Build the native Blood CLI (`cli/`) once with Blood 0.0.28, Clang and `wasm-ld`
+(no Node.js or OpenSSL required):
 
 ```sh
-wasm/build.sh
-node wasm/bundle.mjs -e workload/allow -e workload/missing -o policy.wasm examples/workload.rego
+blood build rego_cli.main --release -o rego
+./rego check examples/workload.rego
+./rego eval -i examples/workload.json data.workload.allow examples/workload.rego
+./rego build -e workload/allow -e workload/missing -o policy.wasm examples/workload.rego
+./rego inspect policy.wasm
 ```
 
-The bundler compiles Rego ahead of time. Load `policy.wasm` in an OPA Wasm
+`rego build` compiles Rego ahead of time into a standalone `policy.wasm`
+compatible with OPA Wasm ABI 1.3 (automatically building `wasm/target/engine.wasm`
+on first use inside a checkout). Load `policy.wasm` in an OPA Wasm
 SDK. The compiler generates Wasm functions for eligible entrypoints,
 including both workload decisions above. It emits loops for iteration
 and comprehensions and builds arrays, sets and objects. Generated functions

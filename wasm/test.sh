@@ -43,3 +43,22 @@ done < tests/jars.sha256
 java -Xss8m -cp 'target/jars/*' tests/PolicyTest.java target/policy.wasm target/opa.wasm target/direct.wasm target/direct-opa.wasm \
     target/collections.wasm target/collections-opa.wasm target/dispatch.wasm target/dispatch-opa.wasm \
     target/trees.wasm target/trees-opa.wasm
+
+# Verify the native Blood CLI produces byte-for-byte identical Wasm bundles
+# without Node.js and exercises check, eval and inspect.
+(
+    cd ..
+    blood build rego_cli.main --release -o wasm/target/rego-cli
+    ./wasm/target/rego-cli check examples/workload.rego
+    test "$(./wasm/target/rego-cli eval -i examples/workload.json data.workload.allow examples/workload.rego)" = "true"
+    ./wasm/target/rego-cli build -e deploy/allow -e deploy/echo -e deploy/missing -e deploy/roles \
+        -e deploy/response -e deploy/decision -o wasm/target/cli-policy.wasm \
+        wasm/tests/policy.rego wasm/tests/helpers.rego
+    cmp wasm/target/cli-policy.wasm wasm/target/policy.wasm
+    ./wasm/target/rego-cli build -e host/calls -e host/fallback -e host/typed -e host/empty -e host/long -e host/redirected \
+        --builtin test.redirect=1 --builtin test.zero=0 --builtin test.one=1 --builtin test.two=2 \
+        --builtin test.three=3 --builtin test.four=4 --budget 1000 \
+        -o wasm/target/cli-host.wasm wasm/tests/host.rego
+    cmp wasm/target/cli-host.wasm wasm/target/host.wasm
+    ./wasm/target/rego-cli inspect wasm/target/cli-policy.wasm | grep -q "OPA Wasm ABI: 1.3"
+)

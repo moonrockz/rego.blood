@@ -9,7 +9,7 @@ build_target() (
     shift 4
     rm -rf "$directory/rego"
     cp -R ../pkg/rego "$directory/rego"
-    cp plan.blood "$@" "$directory/rego/"
+    cp "$@" "$directory/rego/"
     cp "$manifest" "$directory/rego/package.blood"
     cd "$directory"
     echo 'Workspace { members: ["rego"], toolchain: "0.0.28" }' > workspace.blood
@@ -18,5 +18,7 @@ build_target() (
     BLOOD_CPU=-mno-simd128 blood build "rego.$entry" --emit cdylib --target wasm32-unknown-unknown \
         --opt z --wasm-stack-size 1048576 -o "$output"
 )
-build_target target/compiler compile_policy ../compiler.wasm compiler-package.blood compiler.blood codegen.blood
+if [[ "${1:-}" != "--engine-only" ]]; then
+    build_target target/compiler compile_policy ../compiler.wasm compiler-package.blood compiler.blood
+fi
 build_target target bridge engine.wasm package.blood engine.blood direct.blood loader.blood abi.c

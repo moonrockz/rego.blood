@@ -33,11 +33,11 @@ See the [OPA conformance report](conformance/) for measured coverage and remaini
 
 ## Try the examples
 
-The example CLI requires Blood 0.0.28, a native build toolchain and the
+The example CLI requires Blood 0.0.30, a native build toolchain and the
 OpenSSL 3 or 4 development headers and libcrypto. On Ubuntu install
 `libssl-dev`. The standalone `rego` package needs no OpenSSL installation.
 With mise, prefix each command
-with `mise x github:anomalyco/blood@0.0.28 --` if Blood is absent from your PATH.
+with `mise x github:anomalyco/blood@0.0.30 --` if Blood is absent from your PATH.
 Run from the repository root.
 
 ```sh
@@ -110,7 +110,7 @@ blood run eval.main -- "$dir/gate.rego" data.launch.allow "$dir/request.json" "$
 ```
 
 > [!WARNING]
-> The cryptographic built-ins are experimental. [Blood 0.0.28](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/jwt/README.md)
+> The cryptographic built-ins are experimental. [Blood 0.0.30](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/jwt/README.md)
 > documents its unaudited cryptography. Use test data only and keep real keys
 > and tokens out of the playground. Do not use these built-ins for production authentication.
 
@@ -201,7 +201,7 @@ curl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh
 irm https://moonrockz.github.io/rego.blood/install.ps1 | iex
 ```
 
-Or build from source with Blood 0.0.28, Clang and `wasm-ld`:
+Or build from source with Blood 0.0.30, Clang and `wasm-ld`:
 
 ```sh
 blood build rego_cli.main --release -o rego-blood
@@ -245,7 +245,7 @@ limits and the ABI 1.3 compatibility tests.
 
 ## Use from another Blood package
 
-Run this command in a Blood 0.0.28 package. Commit the generated dependency
+Run this command in a Blood 0.0.30 package. Commit the generated dependency
 and lock file.
 
 ```sh

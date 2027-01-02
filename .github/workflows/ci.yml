@@ -23,9 +23,9 @@ jobs:
       - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
           version: 2026.12.4
-          install_args: github:anomalyco/blood@0.0.28 aqua:open-policy-agent/opa@1.23.0
+          install_args: github:anomalyco/blood@0.0.30 aqua:open-policy-agent/opa@1.23.0
       - name: Activate pinned tools
-        run: mise bin-paths github:anomalyco/blood@0.0.28 aqua:open-policy-agent/opa@1.23.0 >> "$GITHUB_PATH"
+        run: mise bin-paths github:anomalyco/blood@0.0.30 aqua:open-policy-agent/opa@1.23.0 >> "$GITHUB_PATH"
       - name: Install the Wasm linker
         run: |
           if ! command -v wasm-ld; then
@@ -48,9 +48,9 @@ jobs:
       - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
         with:
           version: 2026.12.4
-          install_args: github:anomalyco/blood@0.0.28 aqua:open-policy-agent/opa@1.23.0
+          install_args: github:anomalyco/blood@0.0.30 aqua:open-policy-agent/opa@1.23.0
       - name: Activate pinned tools
-        run: mise bin-paths github:anomalyco/blood@0.0.28 aqua:open-policy-agent/opa@1.23.0 >> "$GITHUB_PATH"
+        run: mise bin-paths github:anomalyco/blood@0.0.30 aqua:open-policy-agent/opa@1.23.0 >> "$GITHUB_PATH"
       - name: Check and test
         run: |
           blood --version

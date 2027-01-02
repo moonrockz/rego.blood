@@ -12,7 +12,7 @@ build_target() (
     cp "$@" "$directory/rego/"
     cp "$manifest" "$directory/rego/package.blood"
     cd "$directory"
-    echo 'Workspace { members: ["rego"], toolchain: "0.0.28" }' > workspace.blood
+    echo 'Workspace { members: ["rego"], toolchain: "0.0.30" }' > workspace.blood
     blood check
     blood lint
     BLOOD_CPU=-mno-simd128 blood build "rego.$entry" --emit cdylib --target wasm32-unknown-unknown \

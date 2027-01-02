@@ -222,7 +222,7 @@ with this operation.
 
 ## Run locally
 
-Use Blood 0.0.28, OPA 1.23.0, Python 3.10+ with venv, OpenSSL 3 or 4 with development headers, and Git. From the repository root run
+Use Blood 0.0.30, OPA 1.23.0, Python 3.10+ with venv, OpenSSL 3 or 4 with development headers, and Git. From the repository root run
 
 ```sh
 work=$(mktemp -d)

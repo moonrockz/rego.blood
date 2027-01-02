@@ -71,7 +71,7 @@ priv fn wasm_guide(mut v: web.View<()>) {
             snippet(mut v, "Shell", "rego-blood alias rego\n# or print a shell alias (recommended with mise):\nrego-blood alias --shell rego")
             v.p { v =>
                 v.text("To build from a source checkout instead (requires ")
-                v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
+                v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.30") { v => v.text("Blood 0.0.30") }
                 v.text(", Clang and ")
                 v.code { v => v.text("wasm-ld") }
                 v.text("):")

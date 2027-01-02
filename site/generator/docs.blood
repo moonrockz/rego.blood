@@ -45,7 +45,7 @@ priv fn start(mut v: web.View<()>) {
         v.h2 { v => v.text("1. Add the library") }
         v.p { v =>
             v.text("Use ")
-            v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
+            v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.30") { v => v.text("Blood 0.0.30") }
             v.text(" and Git. Create a library package or skip the first two lines in an existing project. The ")
             v.code { v => v.text(LIB_TAG) }
             v.text(" release includes the Rego features in the reference.")

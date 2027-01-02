@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.30"
   BLOOD_TOOLCHAIN_AUTO: "0"
   BLOOD_NO_VERDICT_CACHE: "1"
 
@@ -59,10 +59,10 @@ jobs:
               assert m and m.group(1) == ver, f"{path}: expected {ver}, got {m.group(1) if m else None}"
           print(f"All workspace versions match v{ver}")
           PY
-      - name: Install Blood 0.0.28
+      - name: Install Blood 0.0.30
         run: |
           asset="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
-          sha="6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+          sha="634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
           curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${asset}" -o "$RUNNER_TEMP/$asset"
           echo "${sha}  $RUNNER_TEMP/$asset" | sha256sum --check --status
           mkdir -p "$RUNNER_TEMP/blood"
@@ -95,26 +95,26 @@ jobs:
         include:
           - target: linux-x86_64
             os: ubuntu-24.04
-            blood_asset: blood-0.0.28-linux-x86_64.tar.gz
-            blood_sha256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+            blood_asset: blood-0.0.30-linux-x86_64.tar.gz
+            blood_sha256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
             archive: tar.gz
             windows: false
           - target: linux-arm64
             os: ubuntu-24.04-arm
-            blood_asset: blood-0.0.28-linux-arm64.tar.gz
-            blood_sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+            blood_asset: blood-0.0.30-linux-arm64.tar.gz
+            blood_sha256: db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
             archive: tar.gz
             windows: false
           - target: macos-arm64
             os: macos-15
-            blood_asset: blood-0.0.28-macos-arm64.tar.gz
-            blood_sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+            blood_asset: blood-0.0.30-macos-arm64.tar.gz
+            blood_sha256: 302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed
             archive: tar.gz
             windows: false
           - target: windows-x86_64
             os: windows-2025
-            blood_asset: blood-0.0.28-windows-x86_64.zip
-            blood_sha256: 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b
+            blood_asset: blood-0.0.30-windows-x86_64.zip
+            blood_sha256: cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec
             archive: zip
             windows: true
     steps:
@@ -135,7 +135,7 @@ jobs:
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Install Blood 0.0.28 (Unix)
+      - name: Install Blood 0.0.30 (Unix)
         if: ${{ !matrix.windows }}
         shell: bash
         run: |
@@ -155,7 +155,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/blood"
           dirname "$(find "$RUNNER_TEMP/blood" -maxdepth 3 -name blood -type f | head -n 1)" >> "$GITHUB_PATH"
 
-      - name: Install Blood 0.0.28 (Windows)
+      - name: Install Blood 0.0.30 (Windows)
         if: ${{ matrix.windows }}
         shell: pwsh
         run: |

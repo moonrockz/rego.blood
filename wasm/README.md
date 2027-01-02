@@ -34,7 +34,7 @@ curl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh
 irm https://moonrockz.github.io/rego.blood/install.ps1 | iex
 ```
 
-**Or build from source** (requires Blood 0.0.28, Clang and `wasm-ld`):
+**Or build from source** (requires Blood 0.0.30, Clang and `wasm-ld`):
 
 ```sh
 blood build rego_cli.main --release -o rego-blood

@@ -1,4 +1,4 @@
 Workspace {
     members: ["pkg/rego", "pkg/rego_openssl", "cli", "examples/eval"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }

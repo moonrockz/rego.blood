@@ -10,7 +10,7 @@ interactive examples in a browser WebAssembly module. Input stays local.
 
 ## Build and preview
 
-Use Blood 0.0.28, Clang, Git, Bash and wasm-ld on PATH. Run from the repository root.
+Use Blood 0.0.30, Clang, Git, Bash and wasm-ld on PATH. Run from the repository root.
 
 ```sh
 site/build.sh

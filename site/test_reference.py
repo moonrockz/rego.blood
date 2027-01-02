@@ -83,7 +83,7 @@ def run_examples(pages):
         root = Path(tmp)
         shutil.copytree(LIB, root / "rego", ignore=shutil.ignore_patterns("*_tests.blood"))
         (root / "workspace.blood").write_text(
-            'Workspace { members: ["rego", "shipping"], toolchain: "0.0.28" }')
+            'Workspace { members: ["rego", "shipping"], toolchain: "0.0.30" }')
         client = root / "shipping"
         client.mkdir()
         (client / "package.blood").write_text(

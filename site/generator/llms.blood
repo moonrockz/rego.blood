@@ -3,7 +3,7 @@ namespace generator
 priv fn llms_index() -> str {
     let base = "$ORIGIN$ROOT"
     let out = "# rego.blood\n\n"
-    out.push("> Evaluate OPA Rego v1 policies in pure Blood, compile standalone OPA Wasm ABI 1.3 `policy.wasm` modules, or use the native `rego-blood` CLI. The `pkg/rego` library requires no host capabilities or external dependencies (Blood 0.0.28).\n\n")
+    out.push("> Evaluate OPA Rego v1 policies in pure Blood, compile standalone OPA Wasm ABI 1.3 `policy.wasm` modules, or use the native `rego-blood` CLI. The `pkg/rego` library requires no host capabilities or external dependencies (Blood 0.0.30).\n\n")
     out.push("Add the Blood library (`$LIB_TAG`):\n\n")
     out.push("```sh\nblood pkg add $REPO.git --tag $LIB_TAG --path pkg/rego\n```\n\n")
     out.push("Install the standalone native CLI (`rego-blood` + `engine.wasm`, no Blood toolchain or Node.js required):\n\n")
@@ -34,14 +34,14 @@ priv fn llms_full() -> str {
     out.push("> Website: $base/ | Repository: $REPO\n\n")
 
     out.push("## Quickstart (Blood library)\n\n")
-    out.push("Requires Blood 0.0.28 and Git. `pkg/rego` needs no host capabilities or dependencies.\n\n")
+    out.push("Requires Blood 0.0.30 and Git. `pkg/rego` needs no host capabilities or dependencies.\n\n")
     out.push("```sh\nblood new shipping --lib\ncd shipping\nblood pkg add $REPO.git --tag $LIB_TAG --path pkg/rego\n```\n\n")
     out.push("```blood\nnamespace shipping\n\ntest \"only reviewers may approve\" {\n    let policy = rego.compile(r#\"package shipping\n        default allow := false\n        allow if \"reviewer\" in input.roles\n    \"#)?\n    let path = \"data.shipping.allow\"\n    let request = std.json.Value.parse(r#\"{\"roles\":[\"reviewer\"]}\"#)?\n    assert rego.query(policy, path, request)? is .Some(.Bool { value: true })\n    assert rego.query(policy, path, .Null)? is .Some(.Bool { value: false })\n}\n```\n\n")
 
     out.push("## CLI Reference (`rego-blood`)\n\n")
     out.push("Prebuilt releases bundle `rego-blood` and `engine.wasm` for Linux (`x86_64`, `arm64`), macOS (`arm64`) and Windows (`x86_64`)—no Blood toolchain, Node.js or OpenSSL required.\n\n")
     out.push("### Install\n\n")
-    out.push("```sh\n# With mise\nmise use -g github:moonrockz/rego.blood\n\n# With installer script (macOS / Linux)\ncurl -fsSL $base/install.sh | sh\n\n# Build from source (requires Blood 0.0.28, Clang, wasm-ld)\nblood build rego_cli.main --release -o rego-blood\n```\n\n")
+    out.push("```sh\n# With mise\nmise use -g github:moonrockz/rego.blood\n\n# With installer script (macOS / Linux)\ncurl -fsSL $base/install.sh | sh\n\n# Build from source (requires Blood 0.0.30, Clang, wasm-ld)\nblood build rego_cli.main --release -o rego-blood\n```\n\n")
     out.push("```powershell\n# Windows (PowerShell)\nirm $base/install.ps1 | iex\n```\n\n")
     out.push("### Commands\n\n")
     out.push("- `rego-blood build -e <path> [-e ...] [options] <file.rego> ...`: Compile Rego modules into a standalone OPA Wasm ABI 1.3 `policy.wasm`.\n")

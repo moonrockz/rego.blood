@@ -83,7 +83,7 @@ priv fn cli_docs(mut v: web.View<()>) {
             v.p { v =>
                 v.text("From a checkout of ")
                 v.link(REPO) { v => v.text("rego.blood") }
-                v.text(" with Blood 0.0.28, Clang and ")
+                v.text(" with Blood 0.0.30, Clang and ")
                 v.code { v => v.text("wasm-ld") }
                 v.text(":")
             }

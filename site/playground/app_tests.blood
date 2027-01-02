@@ -100,3 +100,30 @@ test "source locations use the untrimmed query and toggle back to decisions" {
     assert t.click("locations")
     assert t.state().output == "undefined"
 }
+
+test "highlighting supports JavaScript and Java snippets without altering text" {
+    let js = "import sdk from \"@open-policy-agent/opa-wasm\";\n// Evaluate once loaded\nconst ok = await sdk.loadPolicy(bytes);"
+    let joined_js = ""
+    let js_styles: Map<str, str> = Map.new()
+    for (style, token) in tokens(js, "js") {
+        joined_js.push(token)
+        js_styles.insert(token.clone(), style.clone())
+    }
+    assert joined_js == js
+    assert js_styles.get("import")? == "keyword"
+    assert js_styles.get("await")? == "keyword"
+    assert js_styles.get("// Evaluate once loaded")? == "comment"
+    assert js_styles.get("loadPolicy")? == "call"
+
+    let java = "var policy = OpaPolicy.builder().withPolicy(Path.of(\"policy.wasm\")).build();\n// Check result"
+    let joined_java = ""
+    let java_styles: Map<str, str> = Map.new()
+    for (style, token) in tokens(java, "java") {
+        joined_java.push(token)
+        java_styles.insert(token.clone(), style.clone())
+    }
+    assert joined_java == java
+    assert java_styles.get("var")? == "keyword"
+    assert java_styles.get("// Check result")? == "comment"
+    assert java_styles.get("build")? == "call"
+}

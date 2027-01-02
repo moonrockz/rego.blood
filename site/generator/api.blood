@@ -48,8 +48,8 @@ priv fn reference(mut v: web.View<()>) {
             ("query", "query"), ("query-expressions", "Expressions and bindings"), ("query-metadata", "Source locations"), ("evaluate", "evaluate"), ("evaluate_optional", "evaluate_optional"),
             ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("evaluate_with_signer", "evaluate_with_signer"),
             ("evaluate_term_with_signer", "evaluate_term_with_signer"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
-            ("collections", "Collections"), ("overrides", "Overrides"), ("limits", "Limits and coverage"),
-            ("cli", "Example CLI")
+            ("collections", "Collections"), ("overrides", "Overrides"), ("wasm", "OPA Wasm policies"),
+            ("limits", "Limits and coverage"), ("cli", "Example CLI")
         ], "Rego built-ins →", "$ROOT/reference/builtins/")
         v.el("article", class: "prose") { v =>
             v.h1 { v => v.text("API reference") }

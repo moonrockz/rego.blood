@@ -111,7 +111,9 @@ def run_examples(pages):
 
 if __name__ == "__main__":
     quickstart = Page("start")
+    wasm = Page("wasm")
     api = Page("reference")
     builtins = Page("reference/builtins")
     check_inventory(api, builtins)
-    run_examples([quickstart, api, builtins])
+    run_examples([quickstart, wasm, api, builtins])
+    assert "playground.wasm" not in (WWW / "wasm/index.html").read_text()

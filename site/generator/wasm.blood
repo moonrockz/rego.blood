@@ -1,0 +1,247 @@
+namespace generator
+
+priv fn wasm_guide(mut v: web.View<()>) {
+    v.div(class: "manual") { v =>
+        contents(mut v, "OPA Wasm guide", [
+            ("setup", "1. Build once"),
+            ("bundle", "2. Bundle a policy"),
+            ("sdks", "3. Run with an SDK"),
+            ("host-functions", "Host functions"),
+            ("options", "Bundler options"),
+            ("compilation", "How compilation works"),
+            ("limits", "ABI & limits"),
+            ("testing", "Verify & benchmark")
+        ], "API reference →", "$ROOT/reference/")
+        v.el("article", class: "prose") { v =>
+            v.h1 { v => v.text("OPA Wasm guide") }
+            v.p { v =>
+                v.text("Compile Rego v1 policies into a standalone ")
+                v.code { v => v.text("policy.wasm") }
+                v.text(" that implements ")
+                v.link("https://www.openpolicyagent.org/docs/wasm") { v => v.text("OPA Wasm ABI 1.3") }
+                v.text(". Load the output directly in the official JavaScript or Java OPA SDKs—no OPA binary, filesystem, WASI or network access required at runtime.")
+            }
+            v.div(class: "note") { v =>
+                v.p { v =>
+                    v.el("strong") { v => v.text("Deploy only ") }
+                    v.code { v => v.text("policy.wasm") }
+                    v.text(". Policies are parsed, validated and compiled ahead of time during bundling, so fresh Wasm instances start fast without compiling Rego source.")
+                }
+            }
+
+            v.h2(id: "setup") { v => v.text("1. Build once") }
+            v.p { v =>
+                v.text("From a checkout of ")
+                v.link(REPO) { v => v.text("rego.blood") }
+                v.text(" with ")
+                v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
+                v.text(", Clang, ")
+                v.code { v => v.text("wasm-ld") }
+                v.text(" and Node.js 22+ on your ")
+                v.code { v => v.text("PATH") }
+                v.text(", build the compiler and runtime engine:")
+            }
+            snippet(mut v, "Shell", "wasm/build.sh")
+            v.p { v =>
+                v.text("Run this once after cloning or updating ")
+                v.code { v => v.text("rego.blood") }
+                v.text(". It compiles both the Blood policy compiler and the Wasm runtime together so their internal plan format stays in sync.")
+            }
+
+            v.h2(id: "bundle") { v => v.text("2. Bundle a policy") }
+            v.p { v =>
+                v.text("Pass one or more ")
+                v.code { v => v.text(".rego") }
+                v.text(" files and list each rule or document you want to query with ")
+                v.code { v => v.text("-e") }
+                v.text(". Entrypoint paths use slashes without the leading ")
+                v.code { v => v.text("data/") }
+                v.text(" prefix:")
+            }
+            snippet(mut v, "Shell", "node wasm/bundle.mjs \\\n  -e workload/allow \\\n  -e workload/missing \\\n  -o policy.wasm \\\n  examples/workload.rego")
+            v.el("ul") { v =>
+                v.el("li") { v =>
+                    v.text("Pass imported modules as extra files on the same command line.")
+                }
+                v.el("li") { v =>
+                    v.text("The first ")
+                    v.code { v => v.text("-e") }
+                    v.text(" entrypoint receives ID ")
+                    v.code { v => v.text("0") }
+                    v.text(", and every entrypoint can also be selected by name.")
+                }
+                v.el("li") { v =>
+                    v.text("The bundler validates the policy and verifies the runtime can load the emitted module before writing ")
+                    v.code { v => v.text("policy.wasm") }
+                    v.text(". If compilation fails, any existing output file stays untouched.")
+                }
+            }
+
+            v.h2(id: "sdks") { v => v.text("3. Run with an OPA SDK") }
+            v.h3(id: "sdk-js") { v => v.text("JavaScript / Node.js") }
+            v.p { v =>
+                v.text("Install ")
+                v.code { v => v.text("@open-policy-agent/opa-wasm") }
+                v.text(" (tested with 1.10.0) and load ")
+                v.code { v => v.text("policy.wasm") }
+                v.text(" like any OPA-built bundle:")
+            }
+            snippet(mut v, "eval.mjs", r#"import { readFileSync } from "node:fs";
+import sdk from "@open-policy-agent/opa-wasm";
+
+const policy = await sdk.loadPolicy(readFileSync("policy.wasm"));
+const input = JSON.parse(readFileSync("examples/workload.json", "utf8"));
+
+console.log(policy.evaluate(input, "workload/allow"));   // [{ result: true }]
+console.log(policy.evaluate(input, "workload/missing")); // [{ result: [] }]"#)
+            v.el("ul") { v =>
+                v.el("li") { v =>
+                    v.text("Use ")
+                    v.code { v => v.text("policy.setData(document)") }
+                    v.text(" to load or replace base data at any time.")
+                }
+                v.el("li") { v =>
+                    v.text("A defined decision returns one row (")
+                    v.code { v => v.text("[{ result: ... }]") }
+                    v.text("), even for ")
+                    v.code { v => v.text("false") }
+                    v.text(", ")
+                    v.code { v => v.text("null") }
+                    v.text(" or empty collections. An undefined rule returns ")
+                    v.code { v => v.text("[]") }
+                    v.text(".")
+                }
+                v.el("li") { v =>
+                    v.text("An evaluation error aborts the call—handle exceptions separately from a deny decision.")
+                }
+                v.el("li") { v =>
+                    v.text("Reuse the loaded ")
+                    v.code { v => v.text("policy") }
+                    v.text(" instance across requests. Switching entrypoints, updating data and resetting the heap all reuse the precompiled module.")
+                }
+            }
+
+            v.h3(id: "sdk-java") { v => v.text("Java") }
+            v.p { v =>
+                v.text("The same ")
+                v.code { v => v.text("policy.wasm") }
+                v.text(" works with ")
+                v.code { v => v.text("org.openpolicyagent:opa-java-wasm:2.1.1") }
+                v.text(" in both compiler and interpreter modes:")
+            }
+            snippet(mut v, "Policy.java", r#"import java.nio.file.Path;
+import org.openpolicyagent.wasm.OpaPolicy;
+
+var policy = OpaPolicy.builder()
+    .withPolicy(Path.of("policy.wasm"))
+    .build()
+    .data("{\"roles\":{\"ana\":[\"publish\"]}}");
+
+policy.entrypoint("deploy/allow");
+String result = policy.evaluate("{\"user\":\"ana\"}");
+// [{"result":true}]"#)
+            v.p { v =>
+                v.text("See ")
+                v.link("$REPO/blob/main/wasm/tests/PolicyTest.java") { v => v.text("PolicyTest.java") }
+                v.text(" for a complete Java example including host callbacks.")
+            }
+
+            v.h2(id: "host-functions") { v => v.text("Host functions & custom built-ins") }
+            v.p { v =>
+                v.text("Because the Wasm module has no direct network, clock or random source, it automatically delegates five standard built-ins to the host whenever a policy calls them: ")
+                v.code { v => v.text("http.send") }
+                v.text(", ")
+                v.code { v => v.text("net.lookup_ip_addr") }
+                v.text(", ")
+                v.code { v => v.text("time.now_ns") }
+                v.text(", ")
+                v.code { v => v.text("rand.intn") }
+                v.text(" and ")
+                v.code { v => v.text("uuid.rfc4122") }
+                v.text(".")
+            }
+            v.p { v =>
+                v.text("You can also register custom host functions with ")
+                v.code { v => v.text("--builtin name=arity") }
+                v.text(" (supporting 0 to 4 arguments):")
+            }
+            snippet(mut v, "Shell", "node wasm/bundle.mjs -e app/allow --builtin inventory.lookup=1 \\\n  -o policy.wasm app.rego")
+            snippet(mut v, "host.mjs", r#"import { readFileSync } from "node:fs";
+import sdk from "@open-policy-agent/opa-wasm";
+
+const policy = await sdk.loadPolicy(readFileSync("policy.wasm"), 5, {
+  "inventory.lookup": (key) => ({ key, available: true }),
+});"#)
+            v.p { v =>
+                v.text("Only callbacks actually referenced by the policy appear in ")
+                v.code { v => v.text("builtins()") }
+                v.text(". Grant only the callbacks your policy needs; the host controls caching and side effects.")
+            }
+
+            v.h2(id: "options") { v => v.text("Bundler options") }
+            v.p { v =>
+                v.text("All flags are passed to ")
+                v.code { v => v.text("node wasm/bundle.mjs") }
+                v.text(" before or after the input ")
+                v.code { v => v.text(".rego") }
+                v.text(" files:")
+            }
+            definitions(mut v, [
+                ("-e, --entrypoint <path>", "Slash-separated rule or document path without data/. Repeat to expose multiple entrypoints; the first has ID 0."),
+                ("-o, --output <file>", "Output file path. Defaults to policy.wasm and stays untouched if bundling fails."),
+                ("--builtin <name=arity>", "Register a custom host built-in with 0 to 4 arguments (repeatable)."),
+                ("--budget <steps>", "Maximum evaluation steps per decision. Defaults to 100000."),
+                ("--heap-size <MiB>", "SDK heap capacity in whole MiB from 1 to 256. Defaults to 2; raise it for large base data, inputs or results."),
+                ("--explain", "Print whether each entrypoint compiled to direct wasm or runs on the compiled plan."),
+                ("--plan-only", "Disable direct Wasm code generation and run every entrypoint on the compiled plan. Useful for debugging or comparing artifacts.")
+            ])
+
+            v.h2(id: "compilation") { v => v.text("How compilation works") }
+            v.p { v =>
+                v.text("Every bundled ")
+                v.code { v => v.text("policy.wasm") }
+                v.text(" uses a two-tier ahead-of-time pipeline inside one module:")
+            }
+            definitions(mut v, [
+                ("Direct Wasm functions", "Eligible entrypoints compile directly to private WebAssembly instructions. This covers comparisons, inline small-integer arithmetic, loops (some, every, comprehensions), arrays, sets, objects, nested rule trees, independent clauses, scoped with overrides, built-in calls and host callbacks."),
+                ("Compiled execution plan", "Every module also carries a versioned binary plan of validated rules and expressions. Entrypoints that exceed compiler size limits, use very tight budgets or receive typed Rego input metadata run on the Blood plan evaluator automatically.")
+            ])
+            v.p { v =>
+                v.text("Entry IDs, SDK calls and results are identical across both paths, and evaluation never replays a decision after invoking a host callback. Pass ")
+                v.code { v => v.text("--explain") }
+                v.text(" to inspect which path each entrypoint uses:")
+            }
+            snippet(mut v, "Shell", "node wasm/bundle.mjs --explain -e workload/allow -e workload/missing \\\n  -o policy.wasm examples/workload.rego\n# workload/allow wasm\n# workload/missing wasm")
+
+            v.h2(id: "limits") { v => v.text("ABI, memory & limits") }
+            definitions(mut v, [
+                ("OPA Wasm ABI 1.3", "Supports both the context API (opa_eval_ctx_new and eval) and the one-shot opa_eval API (format 0 for JSON, 1 for Rego). opa_value_parse and opa_value_dump preserve sets and non-string keys; JSON serializes sets as arrays."),
+                ("Memory & SDK heap", "Supply fresh, growable Wasm memory with bulk memory support. The default build uses a 1 MiB stack and a 2 MiB SDK heap (a typical small policy fits within ~4 MiB). Larger data or inputs can grow Blood's allocator or use a higher --heap-size."),
+                ("Base data path updates", "Path edits take a nonempty array of string keys up to 48 segments long and copy the inserted value (status 0 = ok, 2 = non-object parent, 3 = invalid path)."),
+                ("Raw ABI hosts", "Save a heap checkpoint after loading base data and reset it before each decision; pointers above the checkpoint expire. Rewind after an allocation failure and discard the instance after a Wasm trap or escaping host exception."),
+                ("Build & security limits", "Combined build-time configuration fits in 3 MiB of JSON alongside the library limits. Source comments are omitted, but names, literals and rule metadata can remain in the binary—keep secrets out of policies and load trusted Wasm artifacts only.")
+            ])
+            v.p { v =>
+                v.text("Note that the browser playground on the ")
+                v.link("$ROOT/#playground") { v => v.text("home page") }
+                v.text(" uses its own WebAssembly interface rather than OPA Wasm ABI 1.3. See ")
+                v.link("$ROOT/reference/#limits") { v => v.text("Limits and compatibility") }
+                v.text(" for Rego engine limits.")
+            }
+
+            v.h2(id: "testing") { v => v.text("Verify & benchmark") }
+            v.p { v =>
+                v.text("To run the full ABI conformance suite against OPA 1.23.0, the npm SDK and the Java SDK, run:")
+            }
+            snippet(mut v, "Shell", "wasm/test.sh\nnode wasm/bench.mjs")
+            v.p { v =>
+                v.code { v => v.text("wasm/bench.mjs") }
+                v.text(" reports bundle size, cold SDK instance startup, repeated evaluation latency and Wasm linear memory usage. See the ")
+                v.link("$REPO/tree/main/wasm") { v => v.text("wasm directory on GitHub") }
+                v.text(" for the compiler source, fixtures and test harnesses.")
+            }
+
+            v.link("$ROOT/reference/", class: "btn primary") { v => v.text("Read the API reference →") }
+        }
+    }
+}

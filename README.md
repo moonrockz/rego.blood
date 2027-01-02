@@ -10,6 +10,7 @@
   <a href="https://moonrockz.github.io/rego.blood/">Website</a> ·
   <a href="https://moonrockz.github.io/rego.blood/start/">Quickstart</a> ·
   <a href="https://moonrockz.github.io/rego.blood/#playground">Playground</a> ·
+  <a href="https://moonrockz.github.io/rego.blood/wasm/">Wasm guide</a> ·
   <a href="https://moonrockz.github.io/rego.blood/reference/">API reference</a> ·
   <a href="https://moonrockz.github.io/rego.blood/reference/builtins/">Rego built-ins</a> ·
   <a href="docs/assets/brand/">Brand kit</a>
@@ -201,8 +202,9 @@ Other entrypoints use the compiled plan in the same module. Add
 code generation. Reuse the loaded policy for successive decisions. The default SDK
 heap is 2 MiB. Pass `--heap-size 16` to keep the previous capacity. No OPA
 installation is needed to build or run it.
-See the [Wasm guide](wasm/) for SDK examples, host built-ins, memory limits
-and the ABI 1.3 compatibility tests.
+See the [Wasm guide](https://moonrockz.github.io/rego.blood/wasm/) (or
+[wasm/README.md](wasm/)) for SDK examples, host built-ins, bundler flags, memory
+limits and the ABI 1.3 compatibility tests.
 
 ## Use from another Blood package
 

@@ -2,8 +2,8 @@
 
 [Blood Web](https://github.com/anomalyco/blood-web/tree/e0bcb2ca9cf91076653179434d17bd2b7ecc718e)
 renders the [home page](generator/main.blood), [quickstart](generator/docs.blood),
-[API reference](generator/api.blood), [built-in catalog](generator/builtins.blood)
-and 404 page as static HTML. The home page also mounts the [policy playground](playground/app.blood).
+[Wasm guide](generator/wasm.blood), [API reference](generator/api.blood),
+[built-in catalog](generator/builtins.blood) and 404 page as static HTML. The home page also mounts the [policy playground](playground/app.blood).
 The same Blood code draws the initial result at build time and runs the
 interactive examples in a browser WebAssembly module. Input stays local.
 

@@ -20,7 +20,10 @@ pub fn tokens(source: str, language: str) -> Vec<(str, str)> {
             out.push(("", source[end..i].clone()))
             continue
         }
-        if c == '#' || (language == "blood" && c == '/' && i < source.len() && source.byte(i) == '/') {
+        let is_c_comment = (language == "blood" || language == "js" || language == "java")
+            && c == '/' && i < source.len() && source.byte(i) == '/'
+        let is_hash_comment = language != "js" && language != "java" && c == '#'
+        if is_hash_comment || is_c_comment {
             while i < source.len() && source.byte(i) != '\n' { i += 1 }
             style = "comment"
         } else if c == '"' || c == 96 {
@@ -48,7 +51,23 @@ pub fn tokens(source: str, language: str) -> Vec<(str, str)> {
             let word = source[start..i].clone()
             style = if i < source.len() && source.byte(i) == '(' { "call" }
             else if start > 0 && source.byte(start - 1) == '.' { "prop" }
-            else {
+            else if language == "js" {
+                match word {
+                    "false" | "true" | "null" | "undefined" => "constant",
+                    "import" | "from" | "const" | "let" | "var" | "await" | "async" |
+                    "return" | "function" | "if" | "else" | "new" | "try" | "catch" |
+                    "throw" => "keyword",
+                    _ => "",
+                }
+            } else if language == "java" {
+                match word {
+                    "false" | "true" | "null" => "constant",
+                    "import" | "public" | "private" | "class" | "static" | "final" |
+                    "void" | "var" | "new" | "return" | "if" | "else" | "try" |
+                    "catch" | "throws" => "keyword",
+                    _ => "",
+                }
+            } else {
                 match word {
                     "false" | "true" | "null" => "constant",
                     "input" | "data" => "prop",

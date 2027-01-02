@@ -94,6 +94,17 @@ footer a:last-child { margin-left:auto }
 .prose h2 { margin-top:52px }
 .prose h3 { margin-top:32px; font-size:22px }
 .prose p { margin:14px 0 }
+.prose :is(ul,ol) { margin:16px 0 20px; padding-left:22px }
+.prose li { margin:8px 0 }
+.prose li::marker { color:var(--red) }
+.prose strong { color:var(--ink); font-weight:750 }
+.note {
+  margin:24px 0; padding:16px 20px; border-radius:10px;
+  border-left:3px solid var(--red); background:var(--wash);
+  font-size:15px; line-height:1.65; color:var(--ink);
+}
+.note p { margin:0 }
+.note p+p { margin-top:8px }
 .prose pre { margin:0; padding:22px; overflow:auto; font:14px/1.7 var(--mono); color:#e9eeff; white-space:pre }
 .snippet { background:#11192c; border-radius:12px; overflow:hidden; margin:24px 0 }
 .snippet div { display:flex; justify-content:space-between; align-items:center; background:#1b243a; color:#d6dff7; padding:12px 22px; font:13px var(--mono) }

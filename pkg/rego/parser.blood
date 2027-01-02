@@ -711,6 +711,19 @@ pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error } {
     link_modules(sources, Map.new())?
 }
 
+/// Compile a single Rego module with custom host-provided built-in declarations (`name -> arity`).
+/// Evaluate the resulting policy with `evaluate_with_builtins` and a `CustomBuiltins` layer.
+pub fn compile_with_builtins(source: str, builtins: Map<str, u64>) -> Policy fails { Error } {
+    compile_modules_with_builtins([source.clone()], builtins)?
+}
+
+/// Compile one or more Rego modules with custom host-provided built-in declarations (`name -> arity`).
+/// Supports arities 0..=16 and may override unmocked built-ins such as `http.send`.
+pub fn compile_modules_with_builtins(sources: Vec<str>, builtins: Map<str, u64>) -> Policy fails { Error } {
+    validate_custom_builtins(builtins)?
+    link_modules(sources, builtins)?
+}
+
 priv fn link_modules(sources: Vec<str>, host_arities: Map<str, u64>) -> Policy fails { Error } {
     if sources.is_empty() || sources.len() > 64 { fail .Limit }
     let metadata = MetadataIndex {}
@@ -776,7 +789,10 @@ priv fn link_modules(sources: Vec<str>, host_arities: Map<str, u64>) -> Policy f
     }
     lower_paths(mut rules)?
     add_parents(mut rules)
-    let policy = Policy { package_name: packages[0].clone(), packages, rules, roots, host_ids }
+    let policy = Policy {
+        package_name: packages[0].clone(), packages, rules, roots, host_ids,
+        host_arities: host_arities.clone(),
+    }
     validate(mut policy, metadata, imports, host_arities)?
     policy
 }

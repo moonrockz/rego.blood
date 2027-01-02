@@ -1,7 +1,23 @@
 namespace rego
 
-// Only the Wasm linker registers host calls. Keep ordinary policies and the
-// browser playground capability-free, even for names such as http.send.
+/// Host-provided custom built-in functions for native Blood evaluation.
+/// Receives the registered Rego built-in name (such as `"inventory.lookup"` or
+/// `"http.send"`) and its evaluated JSON arguments. Return `.None` for undefined,
+/// `.Some(value)` for a JSON result, or fail with `Error.Evaluation` (which
+/// becomes undefined unless `Options.strict_builtin_errors` is true).
+pub service CustomBuiltins {
+    fn call(name: str, args: Vec<std.json.Value>) -> Option<std.json.Value> fails { Error };
+}
+
+/// Default layer rejecting host built-in calls when no custom provider is supplied.
+pub layer CustomBuiltins.Disabled: CustomBuiltins {
+    fn call(name: str, _args: Vec<std.json.Value>) -> Option<std.json.Value> fails { Error } {
+        fail .UnmockedBuiltin(name.clone())
+    }
+}
+
+// Internal hook shared by the Wasm linker and native CustomBuiltins.
+// Keeps ordinary policies and the browser playground capability-free.
 priv service BuiltinHost {
     fn call(id: u64, args: Vec<std.json.Value>, types: Map<u64, Ground>) -> Option<Ground> fails { Error };
 }
@@ -10,4 +26,73 @@ priv layer NoBuiltins: BuiltinHost {
     fn call(_id: u64, _args: Vec<std.json.Value>, _types: Map<u64, Ground>) -> Option<Ground> fails { Error } {
         fail .Format
     }
+}
+
+priv layer NativeBuiltins(names: Vec<str>): BuiltinHost needs { CustomBuiltins } {
+    fn call(id: u64, args: Vec<std.json.Value>, _types: Map<u64, Ground>) -> Option<Ground> fails { Error } {
+        let name = names.get(id) ?? fail .Format
+        let value = CustomBuiltins.call(name, args)? ?? return .None
+        check_document(value, 0)?
+        let budget = 1000000u64
+        .Some(json_ground(value, mut budget, 0)?)
+    }
+}
+
+priv fn valid_custom_builtin_segment(seg: str) -> bool {
+    if seg.is_empty() || !letter(seg.byte(0)) { return false }
+    for i in 1..seg.len() {
+        let b = seg.byte(i)
+        if !letter(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    match seg {
+        "as" | "contains" | "default" | "else" | "every" | "if" | "import" |
+        "in" | "not" | "package" | "some" | "with" | "data" | "input" |
+        "true" | "false" | "null" => false,
+        _ => true,
+    }
+}
+
+priv fn validate_custom_builtins(builtins: Map<str, u64>) fails { Error } {
+    for name in builtins.keys_view() {
+        if name.is_empty() || name.len() > 128 {
+            fail invalid(1, "Invalid custom built-in name '$name'")
+        }
+        let segs = name.split(".")
+        for seg in segs {
+            if !valid_custom_builtin_segment(seg) {
+                fail invalid(1, "Invalid custom built-in name '$name'")
+            }
+        }
+        let arity = builtins.get(name) ?? fail .Format
+        if arity > 16 {
+            fail invalid(1, "Custom built-in '$name' arity must be 0..=16")
+        }
+        if builtin_arity(name) is .Some(expected) && expected != arity {
+            fail invalid(1, "Custom built-in '$name' expects arity $expected, got $arity")
+        }
+    }
+}
+
+priv fn prepare_native_builtins(policy: Policy) -> (Policy, Vec<str>) {
+    let names: Vec<str> = []
+    let count = policy.host_ids.len()
+    for _ in 0..count { names.push("") }
+    for name in policy.host_ids.keys_view() {
+        if policy.host_ids.lookup(name) is .Some(id) && id < names.len() {
+            names[id] = name.clone()
+        }
+    }
+    let extra: Vec<str> = []
+    for name in policy.host_arities.keys_view() {
+        if !policy.host_ids.contains(name) { extra.push(name.clone()) }
+    }
+    if extra.is_empty() { return (policy.clone(), names) }
+    extra.sort()
+    let updated = policy.clone()
+    for name in extra {
+        let id = names.len()
+        updated.host_ids.insert(name.clone(), id)
+        names.push(name.clone())
+    }
+    (updated, names)
 }

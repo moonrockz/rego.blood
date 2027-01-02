@@ -197,7 +197,13 @@ priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, 
                     }
                 }
                 if policy.host_ids.lookup(op) is .Some(id) {
-                    let term = BuiltinHost.call(id, values, types)? ?? return .None
+                    let term = BuiltinHost.call(id, values, types) catch {
+                        Error.Evaluation { code, message, module_index, line } => {
+                            if !state.options.strict_builtin_errors { return .None }
+                            fail .Evaluation { code, message, module_index, line }
+                        },
+                        err => fail err,
+                    } ?? return .None
                     return emit_term(term, mut output)
                 }
                 if op.starts_with("call:") { return invoke(policy, mut state, op[5..].clone(), values, types, depth + 1, mut output)? }
@@ -445,8 +451,21 @@ pub fn evaluate_with_options(policy: Policy, query: str, input: Option<std.json.
 
 /// Evaluate with options and return any `print(...)` or `trace(...)` diagnostics.
 pub fn evaluate_with_diagnostics(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options) -> EvalReport fails { Error } {
+    provide { CustomBuiltins.Disabled } {
+        evaluate_with_builtins(policy, query, input, data, options)?
+    }
+}
+
+/// Evaluate with options and host-provided custom built-in functions.
+/// Returns both the decision value and any `print(...)` or `trace(...)` diagnostics.
+pub fn evaluate_with_builtins(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options) -> EvalReport needs { CustomBuiltins } fails { Error } {
     provide { RsaSigner.Disabled } {
-        let report = provide { NoBuiltins } { query_report(policy, query, input, data, options, .None)? }
+        let report = if policy.host_ids.is_empty() && policy.host_arities.is_empty() {
+            provide { NoBuiltins } { query_report(policy, query, input, data, options, .None)? }
+        } else {
+            let (eval_policy, names) = prepare_native_builtins(policy)
+            provide { NativeBuiltins(names) } { query_report(eval_policy, query, input, data, options, .None)? }
+        }
         if report.value is .Some(value) { check_document(value, 0)? }
         report
     }
@@ -458,7 +477,14 @@ pub fn evaluate_with_signer(policy: Policy, query: str, input: Option<std.json.V
 }
 
 priv fn run_query(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options, move input_term: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
-    let result = provide { NoBuiltins } { query_value(policy, query, input, data, options, input_term)? }
+    let result = if policy.host_ids.is_empty() && policy.host_arities.is_empty() {
+        provide { NoBuiltins } { query_value(policy, query, input, data, options, input_term)? }
+    } else {
+        let (eval_policy, names) = prepare_native_builtins(policy)
+        provide { CustomBuiltins.Disabled } {
+            provide { NativeBuiltins(names) } { query_value(eval_policy, query, input, data, options, input_term)? }
+        }
+    }
     // JSON cannot represent two distinct Rego keys with the same spelling.
     if result is .Some(value) { check_document(value, 0)? }
     result

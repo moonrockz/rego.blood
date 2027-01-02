@@ -94,9 +94,10 @@ priv fn located_expression(move value: Expr, source: str, span: SourceSpan) -> E
 priv fn query_rule(policy: Policy, source: str, options: Options) -> Rule fails { Error } {
     let p = module_parser(source)?
     p.query = true
+    p.host_arities = policy.host_arities.clone()
     p.package_path = policy.package_name.split(".")
     p.roots = policy.roots.clone()
-    let scope = Scope { line: line(p), fallback: false }
+    let scope = Scope { host_arities: policy.host_arities.clone(), line: line(p), fallback: false }
     if p.roots.is_empty() {
         let _ = p.roots.insert(p.package_path[0].clone())
         scope.query_prefix = "@${policy.package_name}."

@@ -1,0 +1,187 @@
+namespace rego
+
+priv layer InventoryHost(default_zone: str): CustomBuiltins {
+    fn call(name: str, args: Vec<std.json.Value>) -> Option<std.json.Value> fails { Error } {
+        match name {
+            "env.region" => .Some(string(default_zone)),
+            "inventory.lookup" => {
+                let sku = args[0].as_str() ?? return .None
+                let zone = args[1].as_str() ?? return .None
+                if sku == "bad" {
+                    fail .Evaluation { code: "eval_builtin_error", message: "inventory.lookup: invalid sku", module_index: 0, line: 0 }
+                }
+                if sku == "missing" { return .None }
+                let obj = std.json.object()
+                obj.push("sku", string(sku))
+                obj.push("zone", string(zone))
+                obj.push("stock", std.json.Value.from_i64(if zone == "us" { 12 } else { 0 }))
+                obj.push("tags", array([string("active"), string(zone)]))
+                .Some(obj.finish())
+            },
+            "math.sum5" => {
+                let total = 0i64
+                for v in args {
+                    total += v.as_i64() ?? return .None
+                }
+                .Some(std.json.Value.from_i64(total))
+            },
+            "http.send" => {
+                let req = args[0]
+                let url = (try req.get("url")).ok()?.as_str() ?? return .None
+                let resp = std.json.object()
+                resp.push("status_code", std.json.Value.from_i64(200))
+                resp.push("body", string("ok:$url"))
+                .Some(resp.finish())
+            },
+            _ => fail .UnmockedBuiltin(name.clone()),
+        }
+    }
+}
+
+test "native custom built-ins support arities 0..16, nested objects, overrides and ad-hoc queries" {
+    let builtins: Map<str, u64> = Map.new()
+    builtins.insert("env.region", 0)
+    builtins.insert("inventory.lookup", 2)
+    builtins.insert("math.sum5", 5)
+    builtins.insert("http.send", 1)
+
+    let policy = compile_with_builtins(r#"package store
+default allow := false
+
+item := inventory.lookup(input.sku, env.region())
+
+allow if {
+    item.stock > 0
+    "us" in item.tags
+    print("checked", item.sku, item.stock)
+}
+
+total := math.sum5(1, 2, 3, 4, 5)
+
+fetched := http.send({"method": "GET", "url": input.url}).body
+
+mocked if {
+    allow with inventory.lookup as {"stock": 5, "tags": ["us"]} with env.region as "us"
+}
+"#, builtins)?
+
+    let data = std.json.object().finish()
+    let input_ok = std.json.Value.parse(r#"{"sku":"widget","url":"https://api.example"}"#)?
+    let input_missing = std.json.Value.parse(r#"{"sku":"missing","url":"https://api.example"}"#)?
+    let input_bad = std.json.Value.parse(r#"{"sku":"bad","url":"https://api.example"}"#)?
+
+    provide { InventoryHost("us") } {
+        let rep = evaluate_with_builtins(policy, "data.store.allow", .Some(input_ok.clone()), data, Options {})?
+        assert rep.value == .Some(boolean(true))
+        assert rep.diagnostics.len() == 1
+        assert rep.diagnostics[0].kind == .Print && rep.diagnostics[0].message == "checked widget 12"
+
+        // 5-argument custom built-in works natively (not capped at Wasm's 4-arg limit)
+        let sum_rep = evaluate_with_builtins(policy, "data.store.total", .None, data, Options {})?
+        assert sum_rep.value == .Some(std.json.Value.from_i64(15))
+
+        // Overriding unmocked OPA built-in http.send from native Blood
+        let http_rep = evaluate_with_builtins(policy, "data.store.fetched", .Some(input_ok.clone()), data, Options {})?
+        assert http_rep.value == .Some(string("ok:https://api.example"))
+
+        // Undefined return from custom built-in cleanly yields default false
+        let miss_rep = evaluate_with_builtins(policy, "data.store.allow", .Some(input_missing), data, Options {})?
+        assert miss_rep.value == .Some(boolean(false))
+
+        // Error.Evaluation becomes undefined in default mode, and surfaces with call-site line in strict mode
+        let soft = evaluate_with_builtins(policy, "data.store.item", .Some(input_bad.clone()), data, Options {})?
+        assert soft.value.is_none()
+        let strict = try evaluate_with_builtins(
+            policy, "data.store.item", .Some(input_bad), data, Options { strict_builtin_errors: true },
+        )
+        assert strict is .Err(.Evaluation { code: "eval_builtin_error", line: 4, .. })
+
+        // Ad-hoc query expressions can call registered custom built-ins directly
+        let adhoc = evaluate_with_builtins(
+            policy, "inventory.lookup(input.sku, \"eu\").stock", .Some(input_ok.clone()), data, Options {},
+        )?
+        assert adhoc.value == .Some(std.json.Value.from_i64(0))
+    }
+
+    // Without CustomBuiltins provider, calling a custom built-in fails with UnmockedBuiltin,
+    // while `with` mocks still work without any provider.
+    assert (try query(policy, "data.store.total", .Null)) is .Err(.UnmockedBuiltin("math.sum5"))
+    assert query(policy, "data.store.mocked", input_ok)? == .Some(boolean(true))
+}
+
+test "compile_modules_with_builtins links across modules and validates names and arities" {
+    let builtins: Map<str, u64> = Map.new()
+    builtins.insert("env.region", 0)
+    builtins.insert("math.sum5", 5)
+
+    let m1 = "package a\nimport data.b\nres := b.val\n"
+    let m2 = "package b\nval := env.region()\n"
+    let linked = compile_modules_with_builtins([m1, m2], builtins)?
+    provide { InventoryHost("eu") } {
+        let rep = evaluate_with_builtins(linked, "data.a.res", .None, std.json.object().finish(), Options {})?
+        assert rep.value == .Some(string("eu"))
+        // math.sum5 was not referenced in either module, yet can still be called in an ad-hoc query
+        let q = evaluate_with_builtins(linked, "math.sum5(10, 20, 30, 40, 50)", .None, std.json.object().finish(), Options {})?
+        assert q.value == .Some(std.json.Value.from_i64(150))
+    }
+
+    // Reject wrong call arity in policy
+    assert (try compile_with_builtins("package p\nr := env.region(1)\n", builtins)) is .Err(.Invalid { .. })
+
+    // Reject invalid custom built-in names
+    for bad_name in ["", "1bad", "a..b", "a.", "if.foo", "data.foo"] {
+        let bad: Map<str, u64> = Map.new()
+        bad.insert(bad_name.clone(), 1)
+        assert (try compile_with_builtins("package p\nr := 1\n", bad)) is .Err(.Invalid { .. })
+    }
+
+    // Reject arity > 16
+    let huge: Map<str, u64> = Map.new()
+    huge.insert("custom.too_many", 17)
+    assert (try compile_with_builtins("package p\nr := 1\n", huge)) is .Err(.Invalid { .. })
+
+    // Reject mismatched arity when overriding an existing OPA built-in
+    let mismatch: Map<str, u64> = Map.new()
+    mismatch.insert("http.send", 2)
+    assert (try compile_with_builtins("package p\nr := 1\n", mismatch)) is .Err(.Invalid { .. })
+}
+
+test "native custom built-ins support output operands, function redirects and plain policies" {
+    let builtins: Map<str, u64> = Map.new()
+    builtins.insert("env.region", 0)
+    builtins.insert("inventory.lookup", 2)
+    builtins.insert("math.sum5", 5)
+
+    let policy = compile_with_builtins(r#"package store
+fake_lookup(sku, zone) := {"sku": sku, "zone": zone, "stock": 99}
+
+out_sum := x if {
+    math.sum5(2, 4, 6, 8, 10, x)
+}
+
+redirected := item.stock if {
+    item := inventory.lookup("bolt", "eu") with inventory.lookup as fake_lookup
+}
+
+plain := 42
+"#, builtins)?
+
+    let data = std.json.object().finish()
+    provide { InventoryHost("us") } {
+        let out = evaluate_with_builtins(policy, "data.store.out_sum", .None, data, Options {})?
+        assert out.value == .Some(std.json.Value.from_i64(30))
+    }
+
+    // Function redirect and non-host rules work even with CustomBuiltins.Disabled
+    let redir = evaluate_with_diagnostics(policy, "data.store.redirected", .None, data, Options {})?
+    assert redir.value == .Some(std.json.Value.from_i64(99))
+    let plain = evaluate_with_diagnostics(policy, "data.store.plain", .None, data, Options {})?
+    assert plain.value == .Some(std.json.Value.from_i64(42))
+
+    // evaluate_with_builtins also works on policies compiled without custom built-ins
+    let standard = compile("package p\nok := true\n")?
+    provide { CustomBuiltins.Disabled } {
+        let res = evaluate_with_builtins(standard, "data.p.ok", .None, data, Options {})?
+        assert res.value == .Some(boolean(true))
+    }
+}

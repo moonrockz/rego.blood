@@ -201,7 +201,13 @@ priv fn mocked(policy: Policy, mut state: Evaluation, op: str, args: Vec<std.jso
     if mock is .Constant(value) { return .Some(value.clone()) }
     let .Function(other) = mock else { fail .Format }
     if policy.host_ids.lookup(other) is .Some(id) {
-        let term = BuiltinHost.call(id, args, types)? ?? return .None
+        let term = BuiltinHost.call(id, args, types) catch {
+            Error.Evaluation { code, message, module_index, line } => {
+                if !state.options.strict_builtin_errors { return .None }
+                fail .Evaluation { code, message, module_index, line }
+            },
+            err => fail err,
+        } ?? return .None
         return emit_term(term, mut output)
     }
     if !other.starts_with("call:") { return apply_values(other, args, types, mut state, mut output)? }

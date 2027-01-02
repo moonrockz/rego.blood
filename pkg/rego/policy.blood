@@ -123,6 +123,7 @@ pub struct Policy {
     priv packages: Vec<str> = []
     priv rules: Vec<Rule>
     priv host_ids: Map<str, u64> = Map.new()
+    priv host_arities: Map<str, u64> = Map.new()
     priv types: TypeChecker = TypeChecker {}
     priv keyed: Set<str> = Set.new()
     priv sets: Set<str> = Set.new()

@@ -45,9 +45,9 @@ priv fn signature(mut v: web.View<()>, name: str, params: str, result: str, sign
 priv fn reference(mut v: web.View<()>) {
     v.div(class: "manual") { v =>
         contents(mut v, "API reference", [
-            ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"), ("check_modules", "check_modules"), ("format_source", "format_source"), ("test_cases", "test_cases"),
+            ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"), ("compile_with_builtins", "Custom built-ins"), ("check_modules", "check_modules"), ("format_source", "format_source"), ("test_cases", "test_cases"),
             ("query", "query"), ("query-expressions", "Expressions and bindings"), ("query-metadata", "Source locations"), ("evaluate", "evaluate"), ("evaluate_optional", "evaluate_optional"),
-            ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("evaluate_with_diagnostics", "evaluate_with_diagnostics"), ("evaluate_with_signer", "evaluate_with_signer"),
+            ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("evaluate_with_diagnostics", "evaluate_with_diagnostics"), ("evaluate_with_builtins", "evaluate_with_builtins"), ("evaluate_with_signer", "evaluate_with_signer"),
             ("evaluate_term_with_signer", "evaluate_term_with_signer"), ("build_wasm", "build_wasm"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
             ("collections", "Collections"), ("overrides", "Overrides"), ("wasm", "OPA Wasm policies"),
             ("limits", "Limits and coverage"), ("cli", "Native CLI")
@@ -98,6 +98,48 @@ test "a gate can call a shared rule" {
     assert policy.package_name == "release"
     assert rego.query(policy, "data.release.allow", input)?
         is .Some(.Bool { value: true })
+}"##)
+            signature(mut v, "compile_with_builtins", "source: str, builtins: Map<str, u64>", "Policy")
+            signature(mut v, "compile_modules_with_builtins", "sources: Vec<str>, builtins: Map<str, u64>", "Policy")
+            v.p { v =>
+                v.text("Register custom host-provided Rego built-ins (")
+                v.code { v => v.text("name -> arity") }
+                v.text(", arities 0..=16) or override unmocked OPA built-ins such as ")
+                v.code { v => v.text("http.send") }
+                v.text(". Evaluate the compiled policy with ")
+                v.link("#evaluate_with_builtins") { v => v.text("rego.evaluate_with_builtins") }
+                v.text(" under a ")
+                v.code { v => v.text("rego.CustomBuiltins") }
+                v.text(" layer, keeping ")
+                v.code { v => v.text("pkg/rego") }
+                v.text(" free of host capabilities.")
+            }
+            snippet(mut v, "custom_builtins_tests.blood", r##"namespace shipping
+
+priv layer Stock: rego.CustomBuiltins {
+    fn call(name: str, args: Vec<std.json.Value>) -> Option<std.json.Value> fails { rego.Error } {
+        if name == "inventory.in_stock" && args[0].as_str() == .Some("widget") {
+            return .Some(.Bool { value: true })
+        }
+        .Some(.Bool { value: false })
+    }
+}
+
+test "a policy can call a native Blood custom built-in" {
+    let builtins: Map<str, u64> = Map.new()
+    builtins.insert("inventory.in_stock", 1)
+    let policy = rego.compile_with_builtins(
+        "package shop\nallow if inventory.in_stock(input.sku)\n",
+        builtins,
+    )?
+    let req = std.json.Value.parse(r#"{"sku":"widget"}"#)?
+    let report = provide { Stock } {
+        rego.evaluate_with_builtins(
+            policy, "data.shop.allow", .Some(req),
+            std.json.object().finish(), rego.Options {},
+        )?
+    }
+    assert report.value is .Some(.Bool { value: true })
 }"##)
             signature(mut v, "check_modules", "sources: Vec<str>, strict: bool", "Vec<CheckIssue>", false, false)
             v.p { v =>
@@ -338,6 +380,27 @@ test "distinguish bad operands from a missing field" {
 }"##)
             v.p { v => v.text("Strict checks run only when the operands are defined and the call is reached. A missing field remains undefined. Diagnostic coverage is partial. Some unsupported operations still return undefined or a library-specific error.") }
             signature(mut v, "evaluate_with_diagnostics", "policy: Policy, query: str,\n    input: Option<std.json.Value>, data: std.json.Value, options: Options", "EvalReport")
+            v.h3(id: "evaluate_with_builtins", class: "function") { v =>
+                v.link("#evaluate_with_builtins") { v => v.text("rego.evaluate_with_builtins") }
+            }
+            v.pre(class: "signature") { v =>
+                v.code(class: "language-blood") { v =>
+                    highlight(mut v, "pub fn evaluate_with_builtins(policy: Policy, query: str,\n    input: Option<std.json.Value>, data: std.json.Value, options: Options) -> EvalReport needs { CustomBuiltins } fails { Error }", "blood")
+                }
+            }
+            v.p { v =>
+                v.text("Evaluate a policy compiled with ")
+                v.code { v => v.text("compile_with_builtins") }
+                v.text(" or ")
+                v.code { v => v.text("compile_modules_with_builtins") }
+                v.text(" against a caller-supplied ")
+                v.code { v => v.text("rego.CustomBuiltins") }
+                v.text(" layer (or ")
+                v.code { v => v.text("rego.CustomBuiltins.Disabled") }
+                v.text(" to reject unmocked calls). Custom built-ins work in module rules, ad-hoc query expressions and ")
+                v.code { v => v.text("with") }
+                v.text(" overrides.")
+            }
             v.p { v =>
                 v.text("Evaluate with ")
                 v.code { v => v.text("rego.Options") }

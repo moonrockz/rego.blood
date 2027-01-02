@@ -325,3 +325,84 @@ test "check command supports --strict and --format json" {
         assert ok.is_some()
     }
 }
+
+test "bundle support works end to end across build, inspect, check, eval and test" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rego-cli-bundle-")?
+        let root = dir.path().clone()
+        let ok: Option<()> = try {
+            let bdir = host_join(root, "authz-bundle")
+            let authz_dir = host_join(bdir, "authz")
+            let roles_dir = host_join(authz_dir, "roles")
+            let cfg_dir = host_join(authz_dir, "config")
+            std.sys.Fs.make_dir_all(roles_dir.clone())?
+            std.sys.Fs.make_dir_all(cfg_dir.clone())?
+
+            std.sys.write_text(host_join(bdir, ".manifest"), r#"{"revision":"v1","roots":["authz"],"rego_version":1}"#)?
+            std.sys.write_text(host_join(authz_dir, "policy.rego"), r#"package authz
+default allow := false
+allow if {
+    input.role in data.authz.roles.allowed
+    input.region == data.authz.config.region
+}
+"#)?
+            std.sys.write_text(host_join(authz_dir, "policy_test.rego"), r#"package authz
+test_admin_allowed if {
+    allow with input as {"role": "admin", "region": "us-east"}
+}
+test_guest_denied if {
+    not allow with input as {"role": "guest", "region": "us-east"}
+}
+"#)?
+            std.sys.write_text(host_join(roles_dir, "data.json"), r#"{"allowed":["admin","operator"]}"#)?
+            std.sys.write_text(host_join(cfg_dir, "data.yaml"), "region: us-east\n")?
+
+            let archive_path = host_join(root, "out.tar.gz")
+            let build_cfg = parse_build_args(["-b", "-t", "rego", "--revision", "v2", "-o", archive_path.clone(), bdir.clone()])?
+            assert execute_build(build_cfg)? == ""
+
+            // Inspect directory and archive bundles
+            let dir_report = execute_inspect(bdir.clone())?
+            assert dir_report.contains("Revision: v1")
+            assert dir_report.contains("data.authz  /authz/policy.rego")
+            assert dir_report.contains("data.authz.config  /authz/config/data.yaml")
+            let arc_report = execute_inspect(archive_path.clone())?
+            assert arc_report.contains("Revision: v2")
+            assert arc_report.contains("Roots: authz")
+            assert arc_report.contains("data  /data.json")
+            assert arc_report.contains("data.authz  /authz/policy.rego")
+
+            // Check bundle archive
+            let check_cfg = parse_check_args(["-b", "-S", archive_path.clone()])?
+            let (_, check_code) = execute_check(check_cfg)?
+            assert check_code == 0
+
+            // Eval bundle archive with JSON input
+            let input_path = host_join(root, "input.json")
+            std.sys.write_text(input_path.clone(), r#"{"role":"operator","region":"us-east"}"#)?
+            let eval_cfg = parse_eval_args(["-b", archive_path.clone(), "-i", input_path.clone(), "data.authz.allow"])?
+            assert execute_eval(eval_cfg)? == "true\n"
+
+            // Test bundle archive and directory
+            let test_arc = parse_test_args(["-b", archive_path.clone()])?
+            let (t_out, t_code) = execute_test(test_arc)?
+            assert t_code == 0
+            assert t_out.contains("PASS: 2/2")
+
+            let test_dir = parse_test_args(["-b", bdir])?
+            let (_, td_code) = execute_test(test_dir)?
+            assert td_code == 0
+
+            // Second bundle with disjoint root merges cleanly in eval
+            let b2 = host_join(root, "billing-bundle")
+            let bill_dir = host_join(b2, "billing")
+            std.sys.Fs.make_dir_all(bill_dir.clone())?
+            std.sys.write_text(host_join(b2, ".manifest"), r#"{"roots":["billing"]}"#)?
+            std.sys.write_text(host_join(bill_dir, "data.json"), r#"{"tier":"pro"}"#)?
+            let merge_eval = parse_eval_args(["-b", archive_path, "-b", b2, "data.billing.tier"])?
+            assert execute_eval(merge_eval)? == "\"pro\"\n"
+        }
+        dir.close()?
+        assert ok.is_some()
+    }
+}

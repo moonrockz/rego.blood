@@ -1,0 +1,523 @@
+namespace rego
+
+priv const MAX_BUNDLE_BYTES: u64 = 32 * 1024 * 1024
+
+/// Mapping from a slash-separated entrypoint to a Wasm module inside an OPA bundle.
+@derive(Eq, Show)
+pub struct WasmResolver {
+    pub entrypoint: str
+    pub module: str
+}
+
+/// Parsed `.manifest` metadata for an OPA bundle.
+@derive(Eq, Show)
+pub struct BundleManifest {
+    pub revision: str = ""
+    pub roots: Vec<str> = []
+    pub metadata: Option<std.json.Value> = .None
+    pub rego_version: u64 = 1
+    pub wasm: Vec<WasmResolver> = []
+}
+
+/// One Rego source module contained in an OPA bundle.
+@derive(Eq, Show)
+pub struct BundleModule {
+    pub path: str
+    pub source: str
+}
+
+/// One raw file entry used to construct or validate an OPA bundle in memory.
+pub struct BundleFile {
+    pub path: str
+    pub bytes: Vec<u8>
+}
+
+/// A validated OPA bundle holding its manifest, Rego modules, merged base data and optional Wasm modules.
+pub struct Bundle {
+    pub manifest: BundleManifest
+    pub modules: Vec<BundleModule>
+    pub data: std.json.Value
+    pub data_files: Vec<str>
+    pub wasm_modules: Map<str, Vec<u8>>
+}
+
+priv fn normalize_bundle_path(raw: str) -> str fails { Error } {
+    let cleaned = raw.replace("\\", "/")
+    let segs: Vec<str> = []
+    for part in cleaned.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            fail invalid(1, "Invalid bundle path '$raw': path traversal is not allowed")
+        }
+        segs.push(part.clone())
+    }
+    if segs.is_empty() {
+        fail invalid(1, "Invalid empty bundle path")
+    }
+    "/${std.text.join(segs, "/")}"
+}
+
+priv fn normalize_root(raw: str) -> str fails { Error } {
+    let cleaned = raw.replace("\\", "/")
+    let trimmed = cleaned
+    while trimmed.starts_with("/") { trimmed = trimmed[1..].clone() }
+    while trimmed.ends_with("/") { trimmed = trimmed[..trimmed.len() - 1].clone() }
+    if trimmed.is_empty() { return "" }
+    let segs: Vec<str> = []
+    for part in trimmed.split("/") {
+        if part.is_empty() || part == "." || part == ".." {
+            fail invalid(1, "Invalid manifest root '$raw'")
+        }
+        segs.push(part.clone())
+    }
+    std.text.join(segs, "/")
+}
+
+priv fn root_contains(root: str, target: str) -> bool {
+    if root.is_empty() { return true }
+    target == root || target.starts_with("$root/")
+}
+
+priv fn roots_overlap(a: str, b: str) -> bool {
+    root_contains(a, b) || root_contains(b, a)
+}
+
+priv fn validate_roots_list(roots: Vec<str>) fails { Error } {
+    for i in 0..roots.len() {
+        for j in i + 1..roots.len() {
+            if roots_overlap(roots[i], roots[j]) {
+                fail invalid(1, "Overlapping manifest roots '${roots[i]}' and '${roots[j]}'")
+            }
+        }
+    }
+}
+
+priv fn effective_roots(manifest: BundleManifest) -> Vec<str> {
+    if manifest.roots.is_empty() { return [""] }
+    manifest.roots.clone()
+}
+
+priv fn path_within_roots(roots: Vec<str>, target: str) -> bool {
+    for root in roots {
+        if root_contains(root, target) { return true }
+    }
+    false
+}
+
+priv fn validate_data_within_roots(roots: Vec<str>, path: str, value: std.json.Value) fails { Error } {
+    if path_within_roots(roots, path) { return }
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let child = if path.is_empty() { keys[i].clone() } else { "$path/${keys[i]}" }
+                validate_data_within_roots(roots, child, values[i])?
+            }
+        },
+        _ => fail invalid(1, "Bundle data path '$path' is outside manifest roots"),
+    }
+}
+
+priv fn parse_manifest_bytes(bytes: [u8]) -> BundleManifest fails { Error } {
+    let text = std.text.from_utf8_slice(bytes) ?? fail invalid(1, "Manifest '.manifest' is not valid UTF-8")
+    let parsed = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail invalid(1, "Manifest '.manifest' is not valid JSON")
+    }
+    if !parsed.is_object() {
+        fail invalid(1, "Manifest '.manifest' must be a JSON object")
+    }
+    let manifest = BundleManifest {}
+    if (try parsed.get("revision")).ok() is .Some(rev) {
+        if !rev.is_null() {
+            manifest.revision = rev.as_str() ?? fail invalid(1, "Manifest 'revision' must be a string")
+        }
+    }
+    if (try parsed.get("roots")).ok() is .Some(roots_val) {
+        if !roots_val.is_null() {
+            match roots_val {
+                .List { items } => {
+                    let roots: Vec<str> = []
+                    for i in 0..items.len() {
+                        let raw = items.get(i).as_str() ?? fail invalid(1, "Manifest 'roots' entries must be strings")
+                        roots.push(normalize_root(raw)?)
+                    }
+                    validate_roots_list(roots)?
+                    manifest.roots = roots
+                },
+                _ => fail invalid(1, "Manifest 'roots' must be an array of strings"),
+            }
+        }
+    }
+    if (try parsed.get("metadata")).ok() is .Some(meta) {
+        if !meta.is_null() {
+            if !meta.is_object() { fail invalid(1, "Manifest 'metadata' must be a JSON object") }
+            manifest.metadata = .Some(meta.clone())
+        }
+    }
+    if (try parsed.get("rego_version")).ok() is .Some(ver) {
+        if !ver.is_null() {
+            let n = ver.as_i64() ?? fail invalid(1, "Manifest 'rego_version' must be an integer")
+            if n != 1 { fail invalid(1, "Unsupported bundle rego_version $n (expected 1)") }
+            manifest.rego_version = 1
+        }
+    }
+    if (try parsed.get("wasm")).ok() is .Some(wasm_val) {
+        if !wasm_val.is_null() {
+            match wasm_val {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        let entry = items.get(i)
+                        if !entry.is_object() { fail invalid(1, "Manifest 'wasm' entries must be objects") }
+                        let ep = ((try entry.get("entrypoint")).ok() ?? fail invalid(1, "Manifest 'wasm' entry missing 'entrypoint'"))
+                            .as_str() ?? fail invalid(1, "Manifest 'wasm' entrypoint must be a string")
+                        let mod_raw = ((try entry.get("module")).ok() ?? fail invalid(1, "Manifest 'wasm' entry missing 'module'"))
+                            .as_str() ?? fail invalid(1, "Manifest 'wasm' module must be a string")
+                        if ep.is_empty() { fail invalid(1, "Manifest 'wasm' entrypoint must not be empty") }
+                        manifest.wasm.push(WasmResolver {
+                            entrypoint: ep.clone(),
+                            module: normalize_bundle_path(mod_raw)?,
+                        })
+                    }
+                },
+                _ => fail invalid(1, "Manifest 'wasm' must be an array"),
+            }
+        }
+    }
+    manifest
+}
+
+priv fn bundle_merge_json(base: std.json.Value, overlay: std.json.Value, source: str) -> std.json.Value fails { Error } {
+    let order: Vec<str> = []
+    let merged: Map<str, std.json.Value> = Map.new()
+    match base {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if !merged.contains(k) { order.push(k.clone()) }
+                merged.insert(k, values[i].clone())
+            }
+        },
+        _ => fail invalid(1, "Bundle data in '$source' must be a JSON object"),
+    }
+    match overlay {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let v = values[i].clone()
+                if merged.lookup(k) is .Some(existing) {
+                    match (existing, v) {
+                        (.Object { .. }, .Object { .. }) => {
+                            merged.insert(k, bundle_merge_json(existing, v, source)?)
+                        },
+                        _ => fail invalid(1, "Conflicting bundle data key '$k' in '$source'"),
+                    }
+                } else {
+                    order.push(k.clone())
+                    merged.insert(k, v)
+                }
+            }
+        },
+        _ => fail invalid(1, "Bundle data in '$source' must be a JSON object"),
+    }
+    let obj = std.json.object()
+    for k in order {
+        let v = merged.get(k) ?? std.json.Value.Null
+        obj.push(k, v)
+    }
+    obj.finish()
+}
+
+priv fn bundle_wrap_dir(dir_path: str, value: std.json.Value) -> std.json.Value {
+    if dir_path.is_empty() { return value.clone() }
+    let parts = dir_path.split("/")
+    let cur = value.clone()
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let obj = std.json.object()
+        obj.push(parts[i].clone(), cur)
+        cur = obj.finish()
+    }
+    cur
+}
+
+priv fn bundle_dir_and_name(norm_path: str) -> (str, str) {
+    // norm_path always begins with '/'.
+    let inner = norm_path[1..].clone()
+    let parts = inner.split("/")
+    if parts.len() == 1 { return ("", parts[0].clone()) }
+    let dir = std.text.join(parts.slice(0, parts.len() - 1), "/")
+    (dir, parts[parts.len() - 1].clone())
+}
+
+priv fn module_package_path(source: str) -> str fails { Error } {
+    let p = module_parser(source)?
+    let pkg = header(mut p)?
+    pkg.replace(".", "/")
+}
+
+/// Construct and validate an OPA bundle from raw file entries (such as files read from a directory).
+/// Loads `.manifest`, `.rego` modules, hierarchical `data.json`/`data.yaml` files and `.wasm` modules.
+pub fn load_bundle_files(files: Vec<BundleFile>) -> Bundle fails { Error } {
+    let by_path: Map<str, Vec<u8>> = Map.new()
+    let paths: Vec<str> = []
+    for f in files {
+        let norm = normalize_bundle_path(f.path)?
+        if by_path.contains(norm) {
+            fail invalid(1, "Duplicate file '$norm' in bundle")
+        }
+        paths.push(norm.clone())
+        by_path.insert(norm, f.bytes.clone())
+    }
+    paths.sort()
+
+    let manifest = if by_path.lookup("/.manifest") is .Some(raw) {
+        parse_manifest_bytes(raw.view_of())?
+    } else {
+        BundleManifest { roots: [""] }
+    }
+    let roots = effective_roots(manifest)
+    validate_roots_list(roots)?
+
+    let modules: Vec<BundleModule> = []
+    let data = std.json.object().finish()
+    let data_files: Vec<str> = []
+    let data_dirs: Set<str> = Set.new()
+    let wasm_modules: Map<str, Vec<u8>> = Map.new()
+
+    for path in paths {
+        if path == "/.manifest" { continue }
+        let bytes = by_path.get(path) ?? fail .Format
+        let (dir, name) = bundle_dir_and_name(path)
+        if name.ends_with(".rego") {
+            let source = std.text.from_utf8_slice(bytes.view_of()) ?? fail invalid(1, "Rego file '$path' is not valid UTF-8")
+            let pkg_path = module_package_path(source)?
+            if !path_within_roots(roots, pkg_path) {
+                fail invalid(1, "Module '$path' (package '${pkg_path.replace("/", ".")}') is outside manifest roots")
+            }
+            modules.push(BundleModule { path: path.clone(), source })
+        } else if name == "data.json" || name == "data.yaml" {
+            if !data_dirs.insert(dir.clone()) {
+                fail invalid(1, "Multiple data files in bundle directory '/$dir'")
+            }
+            let text = std.text.from_utf8_slice(bytes.view_of()) ?? fail invalid(1, "Data file '$path' is not valid UTF-8")
+            let value = if name == "data.json" {
+                std.json.Value.parse(text) catch {
+                    std.json.Bad { .. } => fail invalid(1, "Invalid JSON in bundle data file '$path'")
+                }
+            } else {
+                let budget = 1000000u64
+                yaml_read(text, mut budget)?
+            }
+            if dir.is_empty() && !value.is_object() {
+                fail invalid(1, "Root bundle data file '$path' must contain an object")
+            }
+            check_document(value, 0)?
+            let wrapped = bundle_wrap_dir(dir, value)
+            validate_data_within_roots(roots, "", wrapped)?
+            data = bundle_merge_json(data, wrapped, path)?
+            data_files.push(path.clone())
+        } else if name.ends_with(".wasm") {
+            wasm_modules.insert(path.clone(), bytes)
+        }
+    }
+
+    for w in manifest.wasm {
+        if !wasm_modules.contains(w.module) {
+            fail invalid(1, "Manifest references missing Wasm module '${w.module}'")
+        }
+    }
+
+    Bundle { manifest, modules, data, data_files, wasm_modules }
+}
+
+/// Parse an OPA bundle from a `.tar.gz` (or uncompressed `.tar`) archive in memory.
+pub fn parse_bundle(bytes: [u8]) -> Bundle fails { Error } {
+    let tar_bytes = if is_gzip(bytes) {
+        gzip_decompress(bytes, MAX_BUNDLE_BYTES)?
+    } else {
+        let copy: Vec<u8> = []
+        if bytes.len() > MAX_BUNDLE_BYTES { fail .Limit }
+        for b in bytes { copy.push(b) }
+        copy
+    }
+    let entries = tar_read(tar_bytes.view_of(), MAX_BUNDLE_BYTES)?
+    let files: Vec<BundleFile> = []
+    for entry in entries {
+        files.push(BundleFile { path: entry.path.clone(), bytes: entry.bytes.clone() })
+    }
+    load_bundle_files(files)?
+}
+
+/// Merge multiple OPA bundles, rejecting overlapping manifest roots, conflicting data keys or duplicate modules.
+pub fn merge_bundles(bundles: Vec<Bundle>) -> Bundle fails { Error } {
+    if bundles.is_empty() {
+        return Bundle {
+            manifest: BundleManifest { roots: [""] },
+            modules: [],
+            data: std.json.object().finish(),
+            data_files: [],
+            wasm_modules: Map.new(),
+        }
+    }
+    if bundles.len() == 1 { return bundles[0].clone() }
+
+    let merged_roots: Vec<str> = []
+    let modules: Vec<BundleModule> = []
+    let seen_modules: Set<str> = Set.new()
+    let data = std.json.object().finish()
+    let data_files: Vec<str> = []
+    let wasm_modules: Map<str, Vec<u8>> = Map.new()
+    let wasm_resolvers: Vec<WasmResolver> = []
+    let revision = ""
+    let metadata: Option<std.json.Value> = .None
+
+    for b in bundles {
+        let roots = effective_roots(b.manifest)
+        for r in roots {
+            for existing in merged_roots {
+                if roots_overlap(existing, r) {
+                    fail invalid(1, "Cannot merge bundles with overlapping roots '$existing' and '$r'")
+                }
+            }
+            merged_roots.push(r.clone())
+        }
+        if !b.manifest.revision.is_empty() { revision = b.manifest.revision.clone() }
+        if b.manifest.metadata is .Some(m) { metadata = .Some(m.clone()) }
+        for m in b.modules {
+            if !seen_modules.insert(m.path.clone()) {
+                fail invalid(1, "Duplicate module path '${m.path}' across bundles")
+            }
+            modules.push(m.clone())
+        }
+        data = bundle_merge_json(data, b.data, "merged bundle")?
+        for df in b.data_files { data_files.push(df.clone()) }
+        for w in b.manifest.wasm { wasm_resolvers.push(w.clone()) }
+        for k in b.wasm_modules.keys_view() {
+            if wasm_modules.contains(k) {
+                fail invalid(1, "Duplicate Wasm module '$k' across bundles")
+            }
+            if b.wasm_modules.lookup(k) is .Some(v) {
+                wasm_modules.insert(k.clone(), v)
+            }
+        }
+    }
+
+    modules.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    merged_roots.sort()
+    Bundle {
+        manifest: BundleManifest {
+            revision,
+            roots: merged_roots,
+            metadata,
+            rego_version: 1,
+            wasm: wasm_resolvers,
+        },
+        modules,
+        data,
+        data_files,
+        wasm_modules,
+    }
+}
+
+/// Compile all Rego modules in a validated bundle into a `Policy`.
+pub fn compile_bundle(bundle: Bundle) -> Policy fails { Error } {
+    compile_bundle_with_builtins(bundle, Map.new())?
+}
+
+/// Compile all Rego modules in a validated bundle with custom built-in declarations (`name -> arity`).
+pub fn compile_bundle_with_builtins(bundle: Bundle, builtins: Map<str, u64>) -> Policy fails { Error } {
+    if bundle.modules.is_empty() {
+        fail invalid(1, "Bundle contains no Rego modules")
+    }
+    let sources: Vec<str> = []
+    for m in bundle.modules { sources.push(m.source.clone()) }
+    if builtins.is_empty() {
+        return compile_modules(sources)?
+    }
+    compile_modules_with_builtins(sources, builtins)?
+}
+
+priv fn encode_manifest_json(manifest: BundleManifest) -> str {
+    let obj = std.json.object()
+    obj.push("revision", string(manifest.revision))
+    let roots = effective_roots(manifest)
+    let root_vals: Vec<std.json.Value> = []
+    for r in roots { root_vals.push(string(r)) }
+    obj.push("roots", array(root_vals))
+    if manifest.metadata is .Some(meta) {
+        obj.push("metadata", meta)
+    }
+    if !manifest.wasm.is_empty() {
+        let wasm_vals: Vec<std.json.Value> = []
+        for w in manifest.wasm {
+            let item = std.json.object()
+            item.push("entrypoint", string(w.entrypoint))
+            item.push("module", string(w.module))
+            wasm_vals.push(item.finish())
+        }
+        obj.push("wasm", array(wasm_vals))
+    }
+    obj.push("rego_version", std.json.Value.from_u64(manifest.rego_version))
+    obj.finish().encode()
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// Encode a `Bundle` into a deterministic OPA-compatible `.tar.gz` archive.
+/// Includes `/.manifest`, `/data.json` (when non-empty), sorted `.rego` modules and embedded `.wasm` modules.
+pub fn build_bundle_archive(bundle: Bundle) -> Vec<u8> fails { Error } {
+    if !bundle.data.is_object() {
+        fail invalid(1, "Bundle data must be a JSON object")
+    }
+    check_document(bundle.data, 0)?
+    let raw_roots = effective_roots(bundle.manifest)
+    let roots: Vec<str> = []
+    for r in raw_roots { roots.push(normalize_root(r)?) }
+    validate_roots_list(roots)?
+    validate_data_within_roots(roots, "", bundle.data)?
+    let manifest = bundle.manifest.clone()
+    manifest.roots = roots.clone()
+
+    let entries: Vec<TarEntry> = []
+    // Write /data.json when bundle data has fields (or always as {} if present).
+    let has_data = match bundle.data {
+        .Object { keys, .. } => keys.len() > 0,
+        _ => false,
+    }
+    if has_data {
+        entries.push(TarEntry {
+            path: "/data.json",
+            bytes: str_to_bytes(bundle.data.encode()),
+        })
+    }
+
+    let sorted_mods = bundle.modules.clone()
+    sorted_mods.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    for m in sorted_mods {
+        let norm = normalize_bundle_path(m.path)?
+        let pkg_path = module_package_path(m.source)?
+        if !path_within_roots(roots, pkg_path) {
+            fail invalid(1, "Module '$norm' is outside manifest roots")
+        }
+        entries.push(TarEntry { path: norm, bytes: str_to_bytes(m.source) })
+    }
+
+    let wasm_keys: Vec<str> = []
+    for k in bundle.wasm_modules.keys_view() { wasm_keys.push(k.clone()) }
+    wasm_keys.sort()
+    for k in wasm_keys {
+        if bundle.wasm_modules.lookup(k) is .Some(wbytes) {
+            entries.push(TarEntry { path: normalize_bundle_path(k)?, bytes: wbytes })
+        }
+    }
+
+    entries.push(TarEntry {
+        path: "/.manifest",
+        bytes: str_to_bytes(encode_manifest_json(manifest)),
+    })
+
+    let tar_bytes = tar_write(entries)
+    gzip_compress(tar_bytes.view_of())
+}

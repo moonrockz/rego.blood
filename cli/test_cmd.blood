@@ -1,11 +1,12 @@
 namespace rego_cli
 
 priv fn test_usage(prog: str) -> str {
-    "Usage: $prog test [options] <path> ...\n\nDiscover and run Rego unit tests (rules prefixed with test_ or todo_test_).\nPaths may be .rego files, .json data files or directories searched recursively.\n\nOptions:\n  -v, --verbose                Show all test results instead of only failures\n  -f, --format <pretty|json>   Output format (default: pretty)\n  -r, --run <regex>            Run only tests whose path matches <regex>\n  -z, --exit-zero-on-skipped   Exit 0 when tests are skipped and none fail\n  --fail-on-empty              Exit 1 if no tests were discovered or run\n  --budget <steps>             Evaluation step budget per test (default: 1000000)\n  --strict-builtin-errors      Report supported built-in errors as test errors\n  --merge-base-data            Share package roots with base data\n  --trace                      Include trace() notes in verbose or failing output\n  --test-sleep                 Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help                   Show this help\n"
+    "Usage: $prog test [options] <path> ...\n\nDiscover and run Rego unit tests (rules prefixed with test_ or todo_test_).\nPaths may be .rego files, .json data files, directories or (with -b) OPA bundles.\n\nOptions:\n  -b, --bundle                 Load paths as OPA bundles (.tar.gz archives or bundle directories)\n  -v, --verbose                Show all test results instead of only failures\n  -f, --format <pretty|json>   Output format (default: pretty)\n  -r, --run <regex>            Run only tests whose path matches <regex>\n  -z, --exit-zero-on-skipped   Exit 0 when tests are skipped and none fail\n  --fail-on-empty              Exit 1 if no tests were discovered or run\n  --budget <steps>             Evaluation step budget per test (default: 1000000)\n  --strict-builtin-errors      Report supported built-in errors as test errors\n  --merge-base-data            Share package roots with base data\n  --trace                      Include trace() notes in verbose or failing output\n  --test-sleep                 Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help                   Show this help\n"
 }
 
 priv struct TestConfig {
     paths: Vec<str> = []
+    bundle: bool = false
     verbose: bool = false
     format: str = "pretty"
     run_filter: Option<str> = .None
@@ -34,6 +35,10 @@ priv fn parse_test_args(args: Vec<str>) -> TestConfig fails { CliError } {
             let (flag, inline) = split_option(arg)
             match flag {
                 "-h" | "--help" => { cfg.help = true; return cfg },
+                "-b" | "--bundle" => {
+                    if inline.is_some() { fail .Usage("$flag takes no value") }
+                    cfg.bundle = true
+                },
                 "-v" | "--verbose" => {
                     if inline.is_some() { fail .Usage("$flag takes no value") }
                     cfg.verbose = true
@@ -223,19 +228,34 @@ priv fn format_test_pretty(records: Vec<TestRecord>, verbose: bool, show_trace: 
 }
 
 priv fn execute_test(cfg: TestConfig) -> (str, u8) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { CliError } {
-    let discovered = discover_paths(cfg.paths, true)?
-    if discovered.rego_files.is_empty() {
-        fail .Fail("no .rego files found")
-    }
+    let rego_files: Vec<str> = []
     let sources: Vec<str> = []
-    for file in discovered.rego_files {
-        let text = std.sys.Fs.read_text(file) catch {
-            std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
-            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
+    let data = std.json.object().finish()
+    if cfg.bundle {
+        let bundle = load_bundles(cfg.paths)?
+        if bundle.modules.is_empty() {
+            fail .Fail("no .rego files found")
         }
-        sources.push(text)
+        for m in bundle.modules {
+            rego_files.push(m.path.clone())
+            sources.push(m.source.clone())
+        }
+        data = bundle.data
+    } else {
+        let discovered = discover_paths(cfg.paths, true)?
+        if discovered.rego_files.is_empty() {
+            fail .Fail("no .rego files found")
+        }
+        for file in discovered.rego_files {
+            let text = std.sys.Fs.read_text(file) catch {
+                std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
+                std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
+            }
+            rego_files.push(file.clone())
+            sources.push(text)
+        }
+        data = load_data_entries(discovered.data_files)?
     }
-    let data = load_data_entries(discovered.data_files)?
     let policy = rego.compile_modules(sources) catch {
         error => fail .Fail("$error")
     }
@@ -263,8 +283,8 @@ priv fn execute_test(cfg: TestConfig) -> (str, u8) needs { std.sys.Fs, std.sys.S
     let errored = 0u64
 
     for tc in filtered {
-        let file = if tc.module_index < discovered.rego_files.len() {
-            discovered.rego_files[tc.module_index].clone()
+        let file = if tc.module_index < rego_files.len() {
+            rego_files[tc.module_index].clone()
         } else { "" }
         if tc.skipped {
             skipped += 1
@@ -300,7 +320,7 @@ priv fn execute_test(cfg: TestConfig) -> (str, u8) needs { std.sys.Fs, std.sys.S
             now_ns: .Some(std.time.wall_ns()),
             strict_builtin_errors: cfg.strict,
             detailed_conflicts: true,
-            merge_base_data: cfg.merge,
+            merge_base_data: cfg.merge || cfg.bundle,
         }
         let completed = 0u64
         let available = 100000000u64
@@ -329,8 +349,8 @@ priv fn execute_test(cfg: TestConfig) -> (str, u8) needs { std.sys.Fs, std.sys.S
                     completed += 1
                 },
                 .Err(.Evaluation { code, message, module_index, line }) => {
-                    let msg = if line > 0 && module_index < discovered.rego_files.len() {
-                        "${discovered.rego_files[module_index]}:$line: $code: $message"
+                    let msg = if line > 0 && module_index < rego_files.len() {
+                        "${rego_files[module_index]}:$line: $code: $message"
                     } else {
                         "$code: $message"
                     }

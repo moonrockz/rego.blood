@@ -1,14 +1,18 @@
 namespace rego_cli
 
 priv fn build_usage(prog: str) -> str {
-    "Usage: $prog build -e <path> [-e <path> ...] [options] <path> ...\n\nCompile Rego v1 policies (files or directories) into a standalone OPA Wasm ABI 1.3 policy.wasm.\n\nOptions:\n  -e, --entrypoint <path>  Slash-separated rule or document path without data/ (repeatable)\n  -o, --output <file>      Output Wasm file path (default: policy.wasm)\n  --builtin <name=arity>   Register a custom host built-in with arity 0..4 (repeatable)\n  --budget <steps>         Evaluation step budget per decision (default: 10000000)\n  --heap-size <MiB>        SDK heap size in whole MiB from 1 to 256 (default: 2)\n  --engine <path>          Path to prebuilt engine.wasm (or set REGO_WASM_ENGINE)\n  --rebuild-engine         Rebuild wasm/target/engine.wasm via wasm/build.sh before bundling\n  --explain                Print whether each entrypoint compiled to wasm or plan\n  --plan-only              Disable direct Wasm code generation\n  -h, --help               Show this help\n"
+    "Usage: $prog build [options] <path> ...\n\nCompile Rego v1 policies into a standalone OPA Wasm ABI 1.3 policy.wasm\nor package policies and data into an OPA .tar.gz bundle.\n\nOptions:\n  -b, --bundle             Load input paths as OPA bundles (.tar.gz or bundle directories)\n  -t, --target <rego|wasm> Build target: wasm (default for -e) or rego (.tar.gz bundle)\n  -e, --entrypoint <path>  Slash-separated rule or document path without data/ (repeatable)\n  -o, --output <file>      Output path (default: policy.wasm, or bundle.tar.gz for -t rego)\n  --revision <rev>         Set the .manifest revision field for bundle output\n  --root <path>            Set a .manifest root path for bundle output (repeatable)\n  --builtin <name=arity>   Register a custom host built-in with arity 0..4 (repeatable)\n  --budget <steps>         Evaluation step budget per decision (default: 10000000)\n  --heap-size <MiB>        SDK heap size in whole MiB from 1 to 256 (default: 2)\n  --engine <path>          Path to prebuilt engine.wasm (or set REGO_WASM_ENGINE)\n  --rebuild-engine         Rebuild wasm/target/engine.wasm via wasm/build.sh before bundling\n  --explain                Print whether each entrypoint compiled to wasm or plan\n  --plan-only              Disable direct Wasm code generation\n  -h, --help               Show this help\n"
 }
 
 priv struct BuildConfig {
     entrypoints: Vec<str> = []
     files: Vec<str> = []
     builtins: Map<str, u64> = Map.new()
-    output: str = "policy.wasm"
+    output: str = ""
+    target: str = ""
+    bundle_input: bool = false
+    revision: Option<str> = .None
+    roots: Vec<str> = []
     engine_path: Option<str> = .None
     budget: u64 = 10000000
     heap_mib: u64 = 2
@@ -47,6 +51,23 @@ priv fn parse_build_args(args: Vec<str>) -> BuildConfig fails { CliError } {
             let (flag, inline) = split_option(arg)
             match flag {
                 "-h" | "--help" => { cfg.help = true; return cfg },
+                "-b" | "--bundle" => {
+                    if inline.is_some() { fail .Usage("$flag takes no value") }
+                    cfg.bundle_input = true
+                },
+                "-t" | "--target" => {
+                    let t = next_value(args, mut i, inline, flag)?
+                    if t != "rego" && t != "wasm" {
+                        fail .Usage("invalid target '$t' (expected 'rego' or 'wasm')")
+                    }
+                    cfg.target = t
+                },
+                "--revision" => {
+                    cfg.revision = .Some(next_value(args, mut i, inline, flag)?)
+                },
+                "--root" => {
+                    cfg.roots.push(next_value(args, mut i, inline, flag)?)
+                },
                 "-e" | "--entrypoint" => {
                     let val = next_value(args, mut i, inline, flag)?
                     cfg.entrypoints.push(val)
@@ -99,7 +120,23 @@ priv fn parse_build_args(args: Vec<str>) -> BuildConfig fails { CliError } {
         }
         i += 1
     }
-    if cfg.files.is_empty() || cfg.entrypoints.is_empty() {
+    let archive_output = cfg.output.ends_with(".tar.gz") || cfg.output.ends_with(".tgz")
+    if cfg.target.is_empty() {
+        if archive_output && cfg.entrypoints.is_empty() {
+            cfg.target = "rego"
+        } else if cfg.bundle_input && cfg.entrypoints.is_empty() {
+            cfg.target = "rego"
+        } else {
+            cfg.target = "wasm"
+        }
+    }
+    if cfg.output.is_empty() {
+        cfg.output = if cfg.target == "rego" { "bundle.tar.gz" } else { "policy.wasm" }
+    }
+    if cfg.files.is_empty() {
+        fail .Usage("expected at least one .rego file, directory or bundle")
+    }
+    if cfg.target == "wasm" && cfg.entrypoints.is_empty() {
         fail .Usage("expected at least one -e entrypoint and one .rego file")
     }
     cfg
@@ -183,20 +220,87 @@ priv fn locate_engine(explicit: Option<str>, rebuild: bool) -> str needs { std.s
     fail .Fail("Wasm engine not found. Place engine.wasm beside rego-blood, pass '--engine <path>', or set REGO_WASM_ENGINE.")
 }
 
+priv fn rel_bundle_path(root: str, full: str) -> str {
+    let r = root.replace("\\", "/")
+    let f = full.replace("\\", "/")
+    if f == r {
+        let parts = f.split("/")
+        return "/${parts[parts.len() - 1]}"
+    }
+    let prefix = if r.ends_with("/") { r.clone() } else { "$r/" }
+    let rel = if f.starts_with(prefix) { f[prefix.len()..].clone() } else {
+        let parts = f.split("/")
+        parts[parts.len() - 1].clone()
+    }
+    while rel.starts_with("./") || rel.starts_with("/") {
+        rel = if rel.starts_with("./") { rel[2..].clone() } else { rel[1..].clone() }
+    }
+    "/$rel"
+}
+
+priv fn collect_build_bundle(cfg: BuildConfig) -> rego.Bundle needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let bundle = if cfg.bundle_input {
+        load_bundles(cfg.files)?
+    } else {
+        let modules: Vec<rego.BundleModule> = []
+        let data_entries: Vec<DataEntry> = []
+        for spec in cfg.files {
+            let discovered = discover_paths([spec.clone()], true)?
+            for file in discovered.rego_files {
+                let text = std.sys.Fs.read_text(file) catch {
+                    std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
+                    std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
+                }
+                modules.push(rego.BundleModule { path: rel_bundle_path(spec, file), source: text })
+            }
+            for de in discovered.data_files { data_entries.push(de.clone()) }
+        }
+        let data = load_data_entries(data_entries)?
+        rego.Bundle {
+            manifest: rego.BundleManifest { roots: [""] },
+            modules,
+            data,
+            data_files: [],
+            wasm_modules: Map.new(),
+        }
+    }
+    if cfg.revision is .Some(rev) {
+        bundle.manifest.revision = rev.clone()
+    }
+    if !cfg.roots.is_empty() {
+        bundle.manifest.roots = cfg.roots.clone()
+    }
+    bundle
+}
+
 priv fn execute_build(cfg: BuildConfig) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { CliError } {
-    let discovered = discover_paths(cfg.files, false)?
-    if discovered.rego_files.is_empty() {
+    let out_is_archive = cfg.target == "rego" || cfg.output.ends_with(".tar.gz") || cfg.output.ends_with(".tgz")
+    let bundle = collect_build_bundle(cfg)?
+    if bundle.modules.is_empty() && cfg.target == "wasm" {
         fail .Fail("no .rego files found")
     }
     let sources: Vec<str> = []
     let total_bytes = 0u64
-    for file in discovered.rego_files {
-        let text = std.sys.Fs.read_text(file) catch {
-            std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
-            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
+    for m in bundle.modules {
+        total_bytes += m.source.len()
+        sources.push(m.source.clone())
+    }
+    if !sources.is_empty() {
+        // Validate modules compile cleanly before writing any bundle or Wasm output.
+        if cfg.target == "rego" {
+            let _ = rego.compile_modules(sources) catch {
+                error => fail .Fail("$error")
+            }
         }
-        total_bytes += text.len()
-        sources.push(text)
+    }
+    if cfg.target == "rego" {
+        let archive = rego.build_bundle_archive(bundle) catch {
+            error => fail .Fail("$error")
+        }
+        std.sys.Fs.write(cfg.output, archive) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot write '${cfg.output}'")
+        }
+        return ""
     }
     if total_bytes > 3 * 1024 * 1024 {
         fail .Fail("policy configuration exceeds 3 MiB")
@@ -212,16 +316,31 @@ priv fn execute_build(cfg: BuildConfig) -> str needs { std.sys.Env, std.sys.Fs, 
         heap_mib: cfg.heap_mib,
         plan_only: cfg.plan_only,
     }
-    let bundle = rego.build_wasm(sources, engine, options) catch {
+    let wasm_bundle = rego.build_wasm(sources, engine, options) catch {
         error => fail .Fail("$error")
     }
-    std.sys.Fs.write(cfg.output, bundle.bytes) catch {
-        std.sys.IoError { .. } => fail .Fail("cannot write '${cfg.output}'")
+    if out_is_archive {
+        let resolvers: Vec<rego.WasmResolver> = []
+        for ep in cfg.entrypoints {
+            resolvers.push(rego.WasmResolver { entrypoint: ep.clone(), module: "/policy.wasm" })
+        }
+        bundle.manifest.wasm = resolvers
+        bundle.wasm_modules.insert("/policy.wasm", wasm_bundle.bytes)
+        let archive = rego.build_bundle_archive(bundle) catch {
+            error => fail .Fail("$error")
+        }
+        std.sys.Fs.write(cfg.output, archive) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot write '${cfg.output}'")
+        }
+    } else {
+        std.sys.Fs.write(cfg.output, wasm_bundle.bytes) catch {
+            std.sys.IoError { .. } => fail .Fail("cannot write '${cfg.output}'")
+        }
     }
     let out = ""
     if cfg.explain {
         let direct_set: Set<str> = Set.new()
-        for ep in bundle.direct_entrypoints { let _ = direct_set.insert(ep.clone()) }
+        for ep in wasm_bundle.direct_entrypoints { let _ = direct_set.insert(ep.clone()) }
         for ep in cfg.entrypoints {
             let mode = if direct_set.contains(ep) { "wasm" } else { "plan" }
             out.push("$ep $mode\n")

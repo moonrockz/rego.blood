@@ -48,7 +48,7 @@ priv fn reference(mut v: web.View<()>) {
             ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"), ("compile_with_builtins", "Custom built-ins"), ("check_modules", "check_modules"), ("format_source", "format_source"), ("test_cases", "test_cases"),
             ("query", "query"), ("query-expressions", "Expressions and bindings"), ("query-metadata", "Source locations"), ("evaluate", "evaluate"), ("evaluate_optional", "evaluate_optional"),
             ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("evaluate_with_diagnostics", "evaluate_with_diagnostics"), ("evaluate_with_builtins", "evaluate_with_builtins"), ("evaluate_with_signer", "evaluate_with_signer"),
-            ("evaluate_term_with_signer", "evaluate_term_with_signer"), ("build_wasm", "build_wasm"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
+            ("evaluate_term_with_signer", "evaluate_term_with_signer"), ("bundles", "OPA bundles"), ("build_wasm", "build_wasm"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
             ("collections", "Collections"), ("overrides", "Overrides"), ("wasm", "OPA Wasm policies"),
             ("limits", "Limits and coverage"), ("cli", "Native CLI")
         ], "Rego built-ins →", "$ROOT/reference/builtins/")
@@ -427,6 +427,42 @@ test "distinguish bad operands from a missing field" {
 }"#)
             signature(mut v, "evaluate_term_with_signer", "policy: Policy, query: str,\n    input_term: str, data: std.json.Value, options: Options", "Option<std.json.Value>", true)
             v.p { v => v.text("Use the same signing service with a literal Rego input. The parsing limits and budget match evaluate_with_input_term.") }
+            v.h2(id: "bundles") { v => v.text("OPA bundles") }
+            v.p { v =>
+                v.text("Load, validate, merge, compile and package standard OPA ")
+                v.code { v => v.text(".tar.gz") }
+                v.text(" bundles in pure Blood with zero host capabilities. Bundles support ")
+                v.code { v => v.text(".manifest") }
+                v.text(" roots, revisions, metadata, hierarchical ")
+                v.code { v => v.text("data.json") }
+                v.text(" and ")
+                v.code { v => v.text("data.yaml") }
+                v.text(" files, and embedded ")
+                v.code { v => v.text(".wasm") }
+                v.text(" modules.")
+            }
+            signature(mut v, "parse_bundle", "bytes: [u8]", "Bundle")
+            signature(mut v, "load_bundle_files", "files: Vec<BundleFile>", "Bundle")
+            signature(mut v, "merge_bundles", "bundles: Vec<Bundle>", "Bundle")
+            signature(mut v, "compile_bundle", "bundle: Bundle", "Policy")
+            signature(mut v, "compile_bundle_with_builtins", "bundle: Bundle, builtins: Map<str, u64>", "Policy")
+            signature(mut v, "build_bundle_archive", "bundle: Bundle", "Vec<u8>")
+            snippet(mut v, "bundle_tests.blood", r##"namespace shipping
+
+test "OPA bundles round-trip through .tar.gz archives and evaluate with base data" {
+    let files: Vec<rego.BundleFile> = [
+        rego.BundleFile { path: ".manifest", bytes: std.bytes.of_str(r#"{"revision":"r1","roots":["authz"]}"#) },
+        rego.BundleFile { path: "authz/policy.rego", bytes: std.bytes.of_str("package authz\nallow if input.role in data.authz.roles.allowed\n") },
+        rego.BundleFile { path: "authz/roles/data.yaml", bytes: std.bytes.of_str("allowed:\n  - operator\n") },
+    ]
+    let bundle = rego.load_bundle_files(files)?
+    let archive = rego.build_bundle_archive(bundle)?
+    let loaded = rego.parse_bundle(archive.view_of())?
+    let policy = rego.compile_bundle(loaded)?
+    let input = std.json.Value.parse(r#"{"role":"operator"}"#)?
+    let opts = rego.Options { merge_base_data: true }
+    assert rego.evaluate_with_options(policy, "data.authz.allow", .Some(input), loaded.data, opts)? == .Some(.Bool { value: true })
+}"##)
             signature(mut v, "build_wasm", "sources: Vec<str>, engine: [u8],\n    options: WasmOptions", "WasmBundle")
             v.p { v =>
                 v.text("Compile one or more Rego modules and link them with the prebuilt Blood Wasm runtime bytes (")

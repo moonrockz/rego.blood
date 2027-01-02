@@ -1,0 +1,488 @@
+namespace rego
+
+priv fn crc32_table() -> Vec<u64> {
+    let table: Vec<u64> = []
+    for i in 0u64..256 {
+        let c = i
+        for _ in 0..8 {
+            if (c & 1) != 0 { c = 0xedb88320u64 ^ (c >> 1) }
+            else { c = c >> 1 }
+        }
+        table.push(c)
+    }
+    table
+}
+
+priv fn crc32(bytes: [u8]) -> u64 {
+    let table = crc32_table()
+    let c = 0xffffffffu64
+    for b in bytes {
+        c = table[(c ^ b.to_u64()) & 255] ^ (c >> 8)
+    }
+    (c ^ 0xffffffffu64) & 0xffffffffu64
+}
+
+priv fn u16_le(bytes: [u8], offset: u64) -> u64 {
+    bytes[offset].to_u64() | (bytes[offset + 1].to_u64() << 8)
+}
+
+priv fn u32_le(bytes: [u8], offset: u64) -> u64 {
+    bytes[offset].to_u64()
+        | (bytes[offset + 1].to_u64() << 8)
+        | (bytes[offset + 2].to_u64() << 16)
+        | (bytes[offset + 3].to_u64() << 24)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, val: u64) {
+    out.push((val & 255).to_u8())
+    out.push(((val >> 8) & 255).to_u8())
+    out.push(((val >> 16) & 255).to_u8())
+    out.push(((val >> 24) & 255).to_u8())
+}
+
+priv struct BitReader {
+    data: Vec<u8>
+    pos: u64 = 0
+    buf: u64 = 0
+    bits: u64 = 0
+}
+
+priv fn read_bits(mut r: BitReader, count: u64) -> u64 fails { Error } {
+    if count == 0 { return 0 }
+    while r.bits < count {
+        if r.pos >= r.data.len() { fail .Format }
+        r.buf |= r.data[r.pos].to_u64() << r.bits
+        r.pos += 1
+        r.bits += 8
+    }
+    let val = r.buf & ((1u64 << count) - 1)
+    r.buf >>= count
+    r.bits -= count
+    val
+}
+
+priv fn align_byte(mut r: BitReader) {
+    let drop = r.bits & 7
+    r.buf >>= drop
+    r.bits -= drop
+}
+
+priv fn read_aligned_byte(mut r: BitReader) -> u8 fails { Error } {
+    if r.bits >= 8 {
+        let b = (r.buf & 255).to_u8()
+        r.buf >>= 8
+        r.bits -= 8
+        return b
+    }
+    if r.pos >= r.data.len() { fail .Format }
+    let b = r.data[r.pos]
+    r.pos += 1
+    b
+}
+
+priv struct HuffTable {
+    counts: Vec<u64>
+    symbols: Vec<u64>
+}
+
+priv fn huff_build(lengths: Vec<u64>) -> HuffTable fails { Error } {
+    let counts: Vec<u64> = []
+    for _ in 0..16 { counts.push(0) }
+    for len in lengths {
+        if len >= 16 { fail .Format }
+        counts[len] = counts[len] + 1
+    }
+    let left = 1i64
+    for len in 1..16 {
+        left = (left << 1) - counts[len].to_i64()
+        if left < 0 { fail .Format }
+    }
+    let offsets: Vec<u64> = []
+    for _ in 0..16 { offsets.push(0) }
+    let total = 0u64
+    for len in 1..16 {
+        offsets[len] = total
+        total += counts[len]
+    }
+    let symbols: Vec<u64> = []
+    for _ in 0..total { symbols.push(0) }
+    for sym in 0..lengths.len() {
+        let len = lengths[sym]
+        if len > 0 {
+            let idx = offsets[len]
+            symbols[idx] = sym
+            offsets[len] = idx + 1
+        }
+    }
+    HuffTable { counts, symbols }
+}
+
+priv fn huff_decode(mut r: BitReader, table: HuffTable) -> u64 fails { Error } {
+    let code = 0u64
+    let first = 0u64
+    let index = 0u64
+    for len in 1..16 {
+        code |= read_bits(mut r, 1)?
+        let count = table.counts[len]
+        if code < first + count {
+            return table.symbols[index + (code - first)]
+        }
+        index += count
+        first = (first + count) << 1
+        code <<= 1
+    }
+    fail .Format
+}
+
+priv fn fixed_litlen_table() -> HuffTable fails { Error } {
+    let lengths: Vec<u64> = []
+    for i in 0..288 {
+        if i < 144 { lengths.push(8) }
+        else if i < 256 { lengths.push(9) }
+        else if i < 280 { lengths.push(7) }
+        else { lengths.push(8) }
+    }
+    huff_build(lengths)?
+}
+
+priv fn fixed_dist_table() -> HuffTable fails { Error } {
+    let lengths: Vec<u64> = []
+    for _ in 0..32 { lengths.push(5) }
+    huff_build(lengths)?
+}
+
+priv fn len_base(idx: u64) -> u64 {
+    match idx {
+        0 => 3, 1 => 4, 2 => 5, 3 => 6, 4 => 7, 5 => 8, 6 => 9, 7 => 10,
+        8 => 11, 9 => 13, 10 => 15, 11 => 17, 12 => 19, 13 => 23, 14 => 27, 15 => 31,
+        16 => 35, 17 => 43, 18 => 51, 19 => 59, 20 => 67, 21 => 83, 22 => 99, 23 => 115,
+        24 => 131, 25 => 163, 26 => 195, 27 => 227, _ => 258,
+    }
+}
+
+priv fn len_extra(idx: u64) -> u64 {
+    if idx <= 7 || idx == 28 { return 0 }
+    if idx <= 11 { return 1 }
+    if idx <= 15 { return 2 }
+    if idx <= 19 { return 3 }
+    if idx <= 23 { return 4 }
+    5
+}
+
+priv fn dist_base(idx: u64) -> u64 {
+    match idx {
+        0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 7, 6 => 9, 7 => 13,
+        8 => 17, 9 => 25, 10 => 33, 11 => 49, 12 => 65, 13 => 97, 14 => 129, 15 => 193,
+        16 => 257, 17 => 385, 18 => 513, 19 => 769, 20 => 1025, 21 => 1537, 22 => 2049, 23 => 3073,
+        24 => 4097, 25 => 6145, 26 => 8193, 27 => 12289, 28 => 16385, _ => 24577,
+    }
+}
+
+priv fn dist_extra(idx: u64) -> u64 {
+    if idx < 4 { return 0 }
+    (idx - 2) / 2
+}
+
+priv fn decode_huffman_block(mut r: BitReader, litlen: HuffTable, dist: HuffTable, mut out: Vec<u8>, max_out: u64) fails { Error } {
+    loop {
+        let sym = huff_decode(mut r, litlen)?
+        if sym < 256 {
+            if out.len() >= max_out { fail .Limit }
+            out.push(sym.to_u8())
+        } else if sym == 256 {
+            return
+        } else {
+            let lidx = sym - 257
+            if lidx > 28 { fail .Format }
+            let length = len_base(lidx) + read_bits(mut r, len_extra(lidx))?
+            let dsym = huff_decode(mut r, dist)?
+            if dsym > 29 { fail .Format }
+            let distance = dist_base(dsym) + read_bits(mut r, dist_extra(dsym))?
+            if distance == 0 || distance > out.len() { fail .Format }
+            if out.len() + length > max_out { fail .Limit }
+            for _ in 0..length {
+                let b = out[out.len() - distance]
+                out.push(b)
+            }
+        }
+    }
+}
+
+priv fn decode_dynamic_tables(mut r: BitReader) -> (HuffTable, HuffTable) fails { Error } {
+    let hlit = read_bits(mut r, 5)? + 257
+    let hdist = read_bits(mut r, 5)? + 1
+    let hclen = read_bits(mut r, 4)? + 4
+    if hlit > 286 || hdist > 30 { fail .Format }
+    let order: Vec<u64> = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let cl_lens: Vec<u64> = []
+    for _ in 0..19 { cl_lens.push(0) }
+    for i in 0..hclen {
+        cl_lens[order[i]] = read_bits(mut r, 3)?
+    }
+    let cl_table = huff_build(cl_lens)?
+    let total = hlit + hdist
+    let lens: Vec<u64> = []
+    while lens.len() < total {
+        let sym = huff_decode(mut r, cl_table)?
+        if sym < 16 {
+            lens.push(sym)
+        } else if sym == 16 {
+            if lens.is_empty() { fail .Format }
+            let prev = lens[lens.len() - 1]
+            let rep = 3 + read_bits(mut r, 2)?
+            if lens.len() + rep > total { fail .Format }
+            for _ in 0..rep { lens.push(prev) }
+        } else if sym == 17 {
+            let rep = 3 + read_bits(mut r, 3)?
+            if lens.len() + rep > total { fail .Format }
+            for _ in 0..rep { lens.push(0) }
+        } else if sym == 18 {
+            let rep = 11 + read_bits(mut r, 7)?
+            if lens.len() + rep > total { fail .Format }
+            for _ in 0..rep { lens.push(0) }
+        } else {
+            fail .Format
+        }
+    }
+    let lit_lens: Vec<u64> = []
+    for i in 0..hlit { lit_lens.push(lens[i]) }
+    let dist_lens: Vec<u64> = []
+    for i in hlit..total { dist_lens.push(lens[i]) }
+    if lit_lens[256] == 0 { fail .Format }
+    (huff_build(lit_lens)?, huff_build(dist_lens)?)
+}
+
+priv fn inflate_stream(mut r: BitReader, mut out: Vec<u8>, max_out: u64) fails { Error } {
+    let fixed_lit = fixed_litlen_table()?
+    let fixed_dst = fixed_dist_table()?
+    loop {
+        let bfinal = read_bits(mut r, 1)?
+        let btype = read_bits(mut r, 2)?
+        if btype == 0 {
+            align_byte(mut r)
+            let lo = read_aligned_byte(mut r)?.to_u64()
+            let hi = read_aligned_byte(mut r)?.to_u64()
+            let len = lo | (hi << 8)
+            let nlo = read_aligned_byte(mut r)?.to_u64()
+            let nhi = read_aligned_byte(mut r)?.to_u64()
+            let nlen = nlo | (nhi << 8)
+            if (len ^ 0xffff) != nlen { fail .Format }
+            if out.len() + len > max_out { fail .Limit }
+            for _ in 0..len {
+                out.push(read_aligned_byte(mut r)?)
+            }
+        } else if btype == 1 {
+            decode_huffman_block(mut r, fixed_lit, fixed_dst, mut out, max_out)?
+        } else if btype == 2 {
+            let (lit, dst) = decode_dynamic_tables(mut r)?
+            decode_huffman_block(mut r, lit, dst, mut out, max_out)?
+        } else {
+            fail .Format
+        }
+        if bfinal == 1 { return }
+    }
+}
+
+priv fn is_gzip(bytes: [u8]) -> bool {
+    bytes.len() >= 18 && bytes[0] == 0x1f && bytes[1] == 0x8b
+}
+
+priv fn gzip_decompress(bytes: [u8], max_out: u64) -> Vec<u8> fails { Error } {
+    if bytes.len() < 18 { fail .Format }
+    let data: Vec<u8> = []
+    for b in bytes { data.push(b) }
+    let out: Vec<u8> = []
+    let pos = 0u64
+    while pos < data.len() {
+        if pos + 18 > data.len() { fail .Format }
+        if data[pos] != 0x1f || data[pos + 1] != 0x8b || data[pos + 2] != 8 { fail .Format }
+        let flg = data[pos + 3]
+        if (flg & 0xe0) != 0 { fail .Format }
+        pos += 10
+        if (flg & 4) != 0 {
+            if pos + 2 > data.len() { fail .Format }
+            let xlen = u16_le(data.view_of(), pos)
+            pos += 2 + xlen
+            if pos > data.len() { fail .Format }
+        }
+        if (flg & 8) != 0 {
+            while pos < data.len() && data[pos] != 0 { pos += 1 }
+            if pos >= data.len() { fail .Format }
+            pos += 1
+        }
+        if (flg & 16) != 0 {
+            while pos < data.len() && data[pos] != 0 { pos += 1 }
+            if pos >= data.len() { fail .Format }
+            pos += 1
+        }
+        if (flg & 2) != 0 {
+            if pos + 2 > data.len() { fail .Format }
+            pos += 2
+        }
+        let r = BitReader { data: data.clone(), pos }
+        let member_out: Vec<u8> = []
+        let budget = if max_out > out.len() { max_out - out.len() } else { 0 }
+        inflate_stream(mut r, mut member_out, budget)?
+        align_byte(mut r)
+        let trailer: Vec<u8> = []
+        for _ in 0..8 { trailer.push(read_aligned_byte(mut r)?) }
+        let expected_crc = u32_le(trailer.view_of(), 0)
+        let expected_isize = u32_le(trailer.view_of(), 4)
+        if crc32(member_out.view_of()) != expected_crc { fail .Format }
+        if (member_out.len() & 0xffffffffu64) != expected_isize { fail .Format }
+        for b in member_out { out.push(b) }
+        // Advance pos accounting for any whole bytes still buffered in BitReader.
+        let buffered_bytes = r.bits / 8
+        if r.pos < buffered_bytes { fail .Format }
+        pos = r.pos - buffered_bytes
+    }
+    out
+}
+
+// --- RFC 1951 Fixed-Huffman + LZ77 DEFLATE compressor + RFC 1952 GZIP wrapper ---
+
+priv struct BitWriter {
+    out: Vec<u8> = []
+    buf: u64 = 0
+    bits: u64 = 0
+}
+
+priv fn write_bits(mut w: BitWriter, val: u64, count: u64) {
+    w.buf |= val << w.bits
+    w.bits += count
+    while w.bits >= 8 {
+        w.out.push((w.buf & 255).to_u8())
+        w.buf >>= 8
+        w.bits -= 8
+    }
+}
+
+priv fn write_huff(mut w: BitWriter, code: u64, count: u64) {
+    let rev = 0u64
+    let tmp = code
+    for _ in 0..count {
+        rev = (rev << 1) | (tmp & 1)
+        tmp >>= 1
+    }
+    write_bits(mut w, rev, count)
+}
+
+priv fn write_fixed_litlen(mut w: BitWriter, sym: u64) {
+    if sym <= 143 {
+        write_huff(mut w, 48 + sym, 8)
+    } else if sym <= 255 {
+        write_huff(mut w, 400 + (sym - 144), 9)
+    } else if sym <= 279 {
+        write_huff(mut w, sym - 256, 7)
+    } else {
+        write_huff(mut w, 192 + (sym - 280), 8)
+    }
+}
+
+priv fn write_length_code(mut w: BitWriter, length: u64) {
+    let idx = 28u64
+    if length < 258 {
+        idx = 0
+        while idx < 28 && len_base(idx + 1) <= length {
+            idx += 1
+        }
+    }
+    write_fixed_litlen(mut w, 257 + idx)
+    let extra = len_extra(idx)
+    if extra > 0 {
+        write_bits(mut w, length - len_base(idx), extra)
+    }
+}
+
+priv fn write_dist_code(mut w: BitWriter, dist: u64) {
+    let idx = 0u64
+    while idx < 29 && dist_base(idx + 1) <= dist {
+        idx += 1
+    }
+    write_huff(mut w, idx, 5)
+    let extra = dist_extra(idx)
+    if extra > 0 {
+        write_bits(mut w, dist - dist_base(idx), extra)
+    }
+}
+
+priv fn flush_writer(mut w: BitWriter) {
+    if w.bits > 0 {
+        w.out.push((w.buf & 255).to_u8())
+        w.buf = 0
+        w.bits = 0
+    }
+}
+
+priv fn hash3(bytes: [u8], pos: u64) -> u64 {
+    let v = (bytes[pos].to_u64() << 16) ^ (bytes[pos + 1].to_u64() << 8) ^ bytes[pos + 2].to_u64()
+    ((v * 2654435761u64) >> 19) & 8191
+}
+
+priv fn gzip_compress(bytes: [u8]) -> Vec<u8> {
+    let w = BitWriter {}
+    // RFC 1952 header: ID1, ID2, CM=8, FLG=0, MTIME=0, XFL=0, OS=255
+    for b in [0x1fu8, 0x8bu8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8] {
+        w.out.push(b)
+    }
+    // Single final fixed-Huffman block (BFINAL=1, BTYPE=01)
+    write_bits(mut w, 1, 1)
+    write_bits(mut w, 1, 2)
+
+    let n = bytes.len()
+    let head: Vec<i64> = []
+    for _ in 0..8192 { head.push(-1) }
+    let prev: Vec<i64> = []
+    for _ in 0..n { prev.push(-1) }
+
+    let i = 0u64
+    while i < n {
+        let best_len = 0u64
+        let best_dist = 0u64
+        if i + 3 <= n {
+            let h = hash3(bytes, i)
+            let cur = head[h]
+            prev[i] = cur
+            head[h] = i.to_i64()
+            let probes = 0u64
+            while cur >= 0 && probes < 32 {
+                let cpos = cur.to_u64()
+                let dist = i - cpos
+                if dist == 0 || dist > 32768 { break }
+                let max_l = if n - i < 258 { n - i } else { 258 }
+                let l = 0u64
+                while l < max_l && bytes[cpos + l] == bytes[i + l] { l += 1 }
+                if l >= 3 && l > best_len {
+                    best_len = l
+                    best_dist = dist
+                    if best_len == 258 { break }
+                }
+                cur = prev[cpos]
+                probes += 1
+            }
+        }
+        if best_len >= 3 {
+            write_length_code(mut w, best_len)
+            write_dist_code(mut w, best_dist)
+            // Update hash chain for skipped positions inside match
+            let end = i + best_len
+            let j = i + 1
+            while j < end && j + 3 <= n {
+                let h = hash3(bytes, j)
+                prev[j] = head[h]
+                head[h] = j.to_i64()
+                j += 1
+            }
+            i = end
+        } else {
+            write_fixed_litlen(mut w, bytes[i].to_u64())
+            i += 1
+        }
+    }
+    write_fixed_litlen(mut w, 256)
+    flush_writer(mut w)
+
+    push_u32_le(mut w.out, crc32(bytes))
+    push_u32_le(mut w.out, n & 0xffffffffu64)
+    w.out
+}

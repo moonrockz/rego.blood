@@ -1,0 +1,223 @@
+namespace rego
+
+priv struct TarEntry {
+    path: str
+    bytes: Vec<u8>
+}
+
+priv fn tar_is_zero_block(bytes: [u8], offset: u64) -> bool {
+    for i in 0..512 {
+        if bytes[offset + i] != 0 { return false }
+    }
+    true
+}
+
+priv fn tar_str(bytes: [u8], offset: u64, len: u64) -> str fails { Error } {
+    let end = offset
+    let limit = offset + len
+    while end < limit && bytes[end] != 0 { end += 1 }
+    if end == offset { return "" }
+    std.text.from_utf8_slice(bytes[offset..end]) ?? fail .Format
+}
+
+priv fn tar_parse_octal(bytes: [u8], offset: u64, len: u64) -> u64 fails { Error } {
+    // Support GNU base-256 binary encoding when high bit is set.
+    if len > 0 && (bytes[offset] & 0x80) != 0 {
+        let val = (bytes[offset] & 0x7f).to_u64()
+        for i in 1..len {
+            if val > (1u64 << 55) { fail .Limit }
+            val = (val << 8) | bytes[offset + i].to_u64()
+        }
+        return val
+    }
+    let i = offset
+    let limit = offset + len
+    while i < limit && (bytes[i] == ' ' || bytes[i] == 0) { i += 1 }
+    let val = 0u64
+    let digits = 0u64
+    while i < limit && bytes[i] >= '0' && bytes[i] <= '7' {
+        if val > (1u64 << 59) { fail .Limit }
+        val = (val << 3) + (bytes[i] - '0').to_u64()
+        digits += 1
+        i += 1
+    }
+    while i < limit {
+        let b = bytes[i]
+        if b != 0 && b != ' ' { fail .Format }
+        i += 1
+    }
+    if digits == 0 { return 0 }
+    val
+}
+
+priv fn tar_verify_checksum(bytes: [u8], offset: u64) -> bool fails { Error } {
+    let expected = tar_parse_octal(bytes, offset + 148, 8)?
+    let unsigned_sum = 0u64
+    let signed_sum = 0i64
+    for i in 0..512 {
+        let b = if i >= 148 && i < 156 { 32u8 } else { bytes[offset + i] }
+        unsigned_sum += b.to_u64()
+        let sb = if b >= 128 { b.to_i64() - 256 } else { b.to_i64() }
+        signed_sum += sb
+    }
+    unsigned_sum == expected || (signed_sum >= 0 && signed_sum.to_u64() == expected)
+}
+
+priv fn parse_pax_headers(payload: [u8], mut out: Map<str, str>) fails { Error } {
+    let text = std.text.from_utf8_slice(payload) ?? fail .Format
+    let i = 0u64
+    while i < text.len() {
+        let start = i
+        while i < text.len() && text.byte(i) != ' ' { i += 1 }
+        if i >= text.len() { fail .Format }
+        let rec_len = std.num.parse_u64(text[start..i]) catch { _ => fail .Format }
+        if rec_len < (i - start) + 2 || start + rec_len > text.len() { fail .Format }
+        let body = text[i + 1..start + rec_len - 1]
+        if (try body.find("=")).ok() is .Some(eq) {
+            let k = body[0..eq].clone()
+            let v = body[eq + 1..].clone()
+            out.insert(k, v)
+        }
+        i = start + rec_len
+    }
+}
+
+priv fn tar_read(bytes: [u8], max_total: u64) -> Vec<TarEntry> fails { Error } {
+    if bytes.len() < 512 { fail .Format }
+    let entries: Vec<TarEntry> = []
+    let global_pax: Map<str, str> = Map.new()
+    let next_pax: Map<str, str> = Map.new()
+    let next_long_name: Option<str> = .None
+    let total = 0u64
+    let pos = 0u64
+    while pos + 512 <= bytes.len() {
+        if tar_is_zero_block(bytes, pos) { break }
+        if !tar_verify_checksum(bytes, pos)? { fail .Format }
+        let name = tar_str(bytes, pos, 100)?
+        let size = tar_parse_octal(bytes, pos + 124, 12)?
+        let typeflag = bytes[pos + 156]
+        let magic = tar_str(bytes, pos + 257, 6)?
+        let prefix = if magic.starts_with("ustar") { tar_str(bytes, pos + 345, 155)? } else { "" }
+        let full_path = if prefix.is_empty() { name } else { "$prefix/$name" }
+
+        let data_start = pos + 512
+        if data_start + size > bytes.len() { fail .Format }
+        let padded = ((size + 511) / 512) * 512
+        let next_pos = data_start + padded
+
+        if typeflag == 'L' {
+            let raw_name = bytes[data_start..data_start + size]
+            let end = raw_name.len()
+            while end > 0 && raw_name[end - 1] == 0 { end -= 1 }
+            next_long_name = .Some(std.text.from_utf8_slice(raw_name[0..end]) ?? fail .Format)
+        } else if typeflag == 'x' {
+            parse_pax_headers(bytes[data_start..data_start + size], mut next_pax)?
+        } else if typeflag == 'g' {
+            parse_pax_headers(bytes[data_start..data_start + size], mut global_pax)?
+        } else if typeflag == '0' || typeflag == 0 {
+            let resolved_path = full_path
+            if global_pax.lookup("path") is .Some(p) { resolved_path = p }
+            if next_pax.lookup("path") is .Some(p) { resolved_path = p }
+            if next_long_name is .Some(p) { resolved_path = p }
+            let resolved_size = size
+            if next_pax.lookup("size") is .Some(s) {
+                resolved_size = std.num.parse_u64(s) catch { _ => fail .Format }
+                if data_start + resolved_size > bytes.len() { fail .Format }
+                next_pos = data_start + ((resolved_size + 511) / 512) * 512
+            }
+            if total + resolved_size > max_total { fail .Limit }
+            total += resolved_size
+            let payload: Vec<u8> = []
+            for k in 0..resolved_size {
+                payload.push(bytes[data_start + k])
+            }
+            entries.push(TarEntry { path: resolved_path, bytes: payload })
+            next_pax = Map.new()
+            next_long_name = .None
+        } else {
+            // Directories ('5'), symlinks, GNU long links, etc. reset pending overrides.
+            next_pax = Map.new()
+            next_long_name = .None
+        }
+        pos = next_pos
+    }
+    entries
+}
+
+priv fn tar_write_str(mut hdr: Vec<u8>, offset: u64, max_len: u64, s: str) {
+    let n = if s.len() < max_len { s.len() } else { max_len }
+    for i in 0..n { hdr[offset + i] = s.byte(i) }
+}
+
+priv fn tar_write_octal(mut hdr: Vec<u8>, offset: u64, width: u64, val: u64) {
+    // Write `width - 1` zero-padded octal digits followed by NUL.
+    let v = val
+    let i = width - 1
+    hdr[offset + i] = 0
+    while i > 0 {
+        i -= 1
+        hdr[offset + i] = (48u64 + (v & 7)).to_u8()
+        v >>= 3
+    }
+}
+
+priv fn tar_append_header(mut out: Vec<u8>, path: str, size: u64, typeflag: u8) {
+    let hdr: Vec<u8> = []
+    for _ in 0..512 { hdr.push(0) }
+    tar_write_str(mut hdr, 0, 100, path)
+    tar_write_octal(mut hdr, 100, 8, 0o600)
+    tar_write_octal(mut hdr, 108, 8, 0)
+    tar_write_octal(mut hdr, 116, 8, 0)
+    tar_write_octal(mut hdr, 124, 12, size)
+    tar_write_octal(mut hdr, 136, 12, 0)
+    for i in 148..156 { hdr[i] = ' ' }
+    hdr[156] = typeflag
+    tar_write_str(mut hdr, 257, 6, "ustar")
+    hdr[263] = '0'
+    hdr[264] = '0'
+    let sum = 0u64
+    for b in hdr { sum += b.to_u64() }
+    tar_write_octal(mut hdr, 148, 7, sum)
+    hdr[155] = ' '
+    for b in hdr { out.push(b) }
+}
+
+priv fn pax_record(key: str, val: str) -> str {
+    // Format: "<len> <key>=<val>\n" where <len> includes its own decimal digits.
+    let body = " $key=$val\n"
+    let len = body.len() + 1
+    loop {
+        let candidate = "$len$body"
+        if candidate.len() == len { return candidate }
+        len = candidate.len()
+    }
+}
+
+priv fn tar_append_entry(mut out: Vec<u8>, path: str, payload: [u8]) {
+    if path.len() > 100 {
+        let pax = pax_record("path", path)
+        let pax_bytes = std.bytes.of_str(pax)
+        tar_append_header(mut out, "PaxHeader", pax_bytes.len(), 'x')
+        for b in pax_bytes { out.push(b) }
+        let rem = pax_bytes.len() % 512
+        if rem > 0 {
+            for _ in 0..(512 - rem) { out.push(0) }
+        }
+    }
+    tar_append_header(mut out, path, payload.len(), '0')
+    for b in payload { out.push(b) }
+    let rem = payload.len() % 512
+    if rem > 0 {
+        for _ in 0..(512 - rem) { out.push(0) }
+    }
+}
+
+priv fn tar_write(entries: Vec<TarEntry>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for entry in entries {
+        tar_append_entry(mut out, entry.path, entry.bytes.view_of())
+    }
+    // Two 512-byte zero blocks mark end-of-archive.
+    for _ in 0..1024 { out.push(0) }
+    out
+}

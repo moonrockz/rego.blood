@@ -1,0 +1,162 @@
+namespace rego_cli
+
+priv fn walk_bundle_dir(dir: str, rel_prefix: str, depth: u64, mut files: Vec<rego.BundleFile>) needs { std.sys.Fs } fails { CliError } {
+    if depth > MAX_WALK_DEPTH {
+        fail .Fail("directory nesting exceeds $MAX_WALK_DEPTH levels at '$dir'")
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => fail .Fail("cannot list directory '$dir'")
+    }
+    let names: Vec<str> = []
+    let kinds: Map<str, std.sys.FileKind> = Map.new()
+    for entry in entries {
+        if entry.name.starts_with(".") && !(depth == 0 && entry.name == ".manifest") {
+            continue
+        }
+        names.push(entry.name.clone())
+        kinds.insert(entry.name.clone(), entry.kind)
+    }
+    names.sort()
+    for name in names {
+        let child = host_join(dir, name)
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        let kind = kinds.get(name) ?? .Other
+        let resolved_kind = if kind == .Symlink {
+            let st = std.sys.Fs.stat(child) catch {
+                std.sys.IoError { .. } => fail .Fail("cannot stat '$child'")
+            }
+            st.kind
+        } else { kind }
+        match resolved_kind {
+            .Dir => {
+                walk_bundle_dir(child, rel, depth + 1, mut files)?
+            },
+            .File => {
+                if (depth == 0 && name == ".manifest")
+                    || name.ends_with(".rego")
+                    || name == "data.json"
+                    || name == "data.yaml"
+                    || name.ends_with(".wasm")
+                {
+                    let bytes = std.sys.Fs.read(child) catch {
+                        std.sys.IoError { .. } => fail .Fail("cannot read '$child'")
+                    }
+                    files.push(rego.BundleFile { path: rel, bytes })
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn load_bundle_path(path: str) -> rego.Bundle needs { std.sys.Fs } fails { CliError } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => fail .Fail("cannot stat '$path'")
+    }
+    if st.kind == .Dir {
+        let files: Vec<rego.BundleFile> = []
+        walk_bundle_dir(path, "", 0, mut files)?
+        return rego.load_bundle_files(files) catch {
+            err => fail .Fail("invalid bundle '$path': $err")
+        }
+    }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail .Fail("cannot read '$path'")
+    }
+    rego.parse_bundle(bytes.view_of()) catch {
+        err => fail .Fail("invalid bundle '$path': $err")
+    }
+}
+
+priv fn load_bundles(paths: Vec<str>) -> rego.Bundle needs { std.sys.Fs } fails { CliError } {
+    let list: Vec<rego.Bundle> = []
+    for path in paths {
+        list.push(load_bundle_path(path)?)
+    }
+    rego.merge_bundles(list) catch {
+        err => fail .Fail("$err")
+    }
+}
+
+priv fn extract_package_header(source: str) -> str {
+    for raw_line in source.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("package ") {
+            let rest = line[8..].trim()
+            let end = rest.find(" ") ?? rest.find("#") ?? rest.len()
+            return rest[0..end].trim().clone()
+        }
+        break
+    }
+    ""
+}
+
+priv fn data_file_namespace(path: str) -> str {
+    // path is normalized with leading '/', e.g. "/data.json" or "/authz/roles/data.yaml"
+    let inner = if path.starts_with("/") { path[1..].clone() } else { path.clone() }
+    let parts = inner.split("/")
+    if parts.len() <= 1 { return "data" }
+    let segs = parts.slice(0, parts.len() - 1)
+    "data.${std.text.join(segs, ".")}"
+}
+
+priv fn inspect_bundle_report(label: str, bundle: rego.Bundle, size_bytes: Option<u64>) -> str fails { CliError } {
+    let out = if size_bytes is .Some(n) {
+        "Bundle: $label ($n bytes)\n"
+    } else {
+        "Bundle: $label\n"
+    }
+    out.push("Manifest:\n")
+    out.push("  Rego Version: ${bundle.manifest.rego_version}\n")
+    if !bundle.manifest.revision.is_empty() {
+        out.push("  Revision: ${bundle.manifest.revision}\n")
+    }
+    let roots_display: Vec<str> = []
+    if bundle.manifest.roots.is_empty() {
+        roots_display.push("\"\"")
+    } else {
+        for r in bundle.manifest.roots {
+            roots_display.push(if r.is_empty() { "\"\"" } else { r.clone() })
+        }
+    }
+    out.push("  Roots: ${std.text.join(roots_display, ", ")}\n")
+    if bundle.manifest.metadata is .Some(meta) {
+        out.push("  Metadata: ${meta.encode()}\n")
+    }
+    out.push("Namespaces:\n")
+    let any_ns = false
+    for df in bundle.data_files {
+        out.push("  ${data_file_namespace(df)}  $df\n")
+        any_ns = true
+    }
+    for m in bundle.modules {
+        let pkg = extract_package_header(m.source)
+        let ns = if pkg.is_empty() { "data" } else { "data.$pkg" }
+        out.push("  $ns  ${m.path}\n")
+        any_ns = true
+    }
+    for w in bundle.manifest.wasm {
+        let ns = "data.${w.entrypoint.replace("/", ".")}"
+        out.push("  $ns  ${w.module}\n")
+        any_ns = true
+    }
+    if !any_ns {
+        out.push("  (none)\n")
+    }
+    if !bundle.wasm_modules.is_empty() {
+        let keys: Vec<str> = []
+        for k in bundle.wasm_modules.keys_view() { keys.push(k.clone()) }
+        keys.sort()
+        out.push("Wasm Modules:\n")
+        for k in keys {
+            if bundle.wasm_modules.lookup(k) is .Some(wbytes) {
+                let summary = inspect_wasm_bytes(k, wbytes.view_of())?
+                for line in summary.trim_end().split("\n") {
+                    out.push("  $line\n")
+                }
+            }
+        }
+    }
+    out
+}

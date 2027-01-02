@@ -1,15 +1,16 @@
 namespace rego_cli
 
 priv fn check_usage(prog: str) -> str {
-    "Usage: $prog check [options] <path> ...\n\nParse, link and validate one or more Rego v1 files or directories without evaluating.\n\nOptions:\n  -S, --strict          Enable strict checks (unused imports, unused locals, deprecated built-ins)\n  -f, --format <fmt>    Output format: pretty (default) or json\n  -h, --help            Show this help\n"
+    "Usage: $prog check [options] <path> ...\n\nParse, link and validate one or more Rego v1 files, directories or OPA bundles without evaluating.\n\nOptions:\n  -b, --bundle          Load paths as OPA bundles (.tar.gz archives or bundle directories)\n  -S, --strict          Enable strict checks (unused imports, unused locals, deprecated built-ins)\n  -f, --format <fmt>    Output format: pretty (default) or json\n  -h, --help            Show this help\n"
 }
 
 priv fn eval_usage(prog: str) -> str {
-    "Usage: $prog eval [options] <query> <path> ...\n\nEvaluate a Rego query against one or more policy files or directories.\n\nOptions:\n  -i, --input <file|->     JSON input file or '-' for stdin (omit for undefined)\n  --input-term <file|->    Literal Rego input file or '-' for stdin (preserves sets)\n  -d, --data <path|->      Base data JSON file, directory or '-' for stdin (repeatable)\n  --budget <steps>         Evaluation step budget (default: 100000)\n  --query-results          Return OPA solution rows with expressions and bindings\n  --query-metadata         Include source text and row/column locations\n  --strict-builtin-errors  Report supported built-in errors instead of undefined\n  --merge-base-data        Share package roots with base data\n  --trace                  Emit trace() diagnostic notes to stderr\n  --test-sleep             Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help               Show this help\n"
+    "Usage: $prog eval [options] <query> [<path> ...]\n\nEvaluate a Rego query against policy files, directories or OPA bundles.\n\nOptions:\n  -b, --bundle <path>      Load an OPA bundle (.tar.gz archive or directory; repeatable)\n  -i, --input <file|->     JSON input file or '-' for stdin (omit for undefined)\n  --input-term <file|->    Literal Rego input file or '-' for stdin (preserves sets)\n  -d, --data <path|->      Base data JSON file, directory or '-' for stdin (repeatable)\n  --budget <steps>         Evaluation step budget (default: 100000)\n  --query-results          Return OPA solution rows with expressions and bindings\n  --query-metadata         Include source text and row/column locations\n  --strict-builtin-errors  Report supported built-in errors instead of undefined\n  --merge-base-data        Share package roots with base data\n  --trace                  Emit trace() diagnostic notes to stderr\n  --test-sleep             Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help               Show this help\n"
 }
 
 priv struct CheckConfig {
     paths: Vec<str> = []
+    bundle: bool = false
     strict: bool = false
     format: str = "pretty"
     help: bool = false
@@ -30,6 +31,10 @@ priv fn parse_check_args(args: Vec<str>) -> CheckConfig fails { CliError } {
             let (flag, inline) = split_option(arg)
             match flag {
                 "-h" | "--help" => { cfg.help = true; return cfg },
+                "-b" | "--bundle" => {
+                    if inline.is_some() { fail .Usage("option '$flag' does not take a value") }
+                    cfg.bundle = true
+                },
                 "-S" | "--strict" => {
                     if inline.is_some() { fail .Usage("option '$flag' does not take a value") }
                     cfg.strict = true
@@ -49,7 +54,7 @@ priv fn parse_check_args(args: Vec<str>) -> CheckConfig fails { CliError } {
         i += 1
     }
     if cfg.paths.is_empty() {
-        fail .Usage("expected at least one .rego file or directory")
+        fail .Usage("expected at least one .rego file, directory or bundle")
     }
     cfg
 }
@@ -84,26 +89,39 @@ priv fn format_check_issues_pretty(issues: Vec<rego.CheckIssue>, files: Vec<str>
 }
 
 priv fn execute_check(cfg: CheckConfig) -> (str, u8) needs { std.sys.Fs } fails { CliError } {
-    let discovered = discover_paths(cfg.paths, false)?
-    if discovered.rego_files.is_empty() {
-        fail .Fail("no .rego files found")
-    }
+    let files: Vec<str> = []
     let sources: Vec<str> = []
-    for file in discovered.rego_files {
-        let text = std.sys.Fs.read_text(file) catch {
-            std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
-            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
+    if cfg.bundle {
+        let bundle = load_bundles(cfg.paths)?
+        if bundle.modules.is_empty() {
+            return ("", 0)
         }
-        sources.push(text)
+        for m in bundle.modules {
+            files.push(m.path.clone())
+            sources.push(m.source.clone())
+        }
+    } else {
+        let discovered = discover_paths(cfg.paths, false)?
+        if discovered.rego_files.is_empty() {
+            fail .Fail("no .rego files found")
+        }
+        for file in discovered.rego_files {
+            let text = std.sys.Fs.read_text(file) catch {
+                std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
+                std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
+            }
+            files.push(file.clone())
+            sources.push(text)
+        }
     }
     let issues = rego.check_modules(sources, cfg.strict)
     if issues.is_empty() {
         return ("", 0)
     }
     let rendered = if cfg.format == "json" {
-        format_check_issues_json(issues, discovered.rego_files)
+        format_check_issues_json(issues, files)
     } else {
-        format_check_issues_pretty(issues, discovered.rego_files)
+        format_check_issues_pretty(issues, files)
     }
     (rendered, 1)
 }
@@ -143,6 +161,7 @@ priv fn run_check(prog: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
 priv struct EvalConfig {
     query: str = ""
     files: Vec<str> = []
+    bundles: Vec<str> = []
     input_file: Option<str> = .None
     input_term_file: Option<str> = .None
     data_files: Vec<str> = []
@@ -172,6 +191,7 @@ priv fn parse_eval_args(args: Vec<str>) -> EvalConfig fails { CliError } {
             let (flag, inline) = split_option(arg)
             match flag {
                 "-h" | "--help" => { cfg.help = true; return cfg },
+                "-b" | "--bundle" => { cfg.bundles.push(next_value(args, mut i, inline, flag)?) },
                 "-i" | "--input" => { cfg.input_file = .Some(next_value(args, mut i, inline, flag)?) },
                 "--input-term" => { cfg.input_term_file = .Some(next_value(args, mut i, inline, flag)?) },
                 "-d" | "--data" => { cfg.data_files.push(next_value(args, mut i, inline, flag)?) },
@@ -208,11 +228,13 @@ priv fn parse_eval_args(args: Vec<str>) -> EvalConfig fails { CliError } {
     if stdin_count > 1 {
         fail .Usage("cannot read multiple inputs from stdin ('-')")
     }
-    if positionals.len() < 2 {
-        fail .Usage("expected a query and at least one .rego file or directory")
+    if positionals.is_empty() || (positionals.len() < 2 && cfg.bundles.is_empty()) {
+        fail .Usage("expected a query and at least one .rego file, directory or -b bundle")
     }
     cfg.query = positionals[0].clone()
-    cfg.files = positionals.slice(1, positionals.len())
+    if positionals.len() > 1 {
+        cfg.files = positionals.slice(1, positionals.len())
+    }
     cfg
 }
 
@@ -224,17 +246,38 @@ priv fn query_seed() -> Option<[u8; 16]> needs { std.sys.Random } {
 }
 
 priv fn execute_eval(cfg: EvalConfig) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { CliError } {
-    let discovered = discover_paths(cfg.files, false)?
-    if discovered.rego_files.is_empty() {
-        fail .Fail("no .rego files found")
-    }
+    let rego_files: Vec<str> = []
     let sources: Vec<str> = []
-    for file in discovered.rego_files {
-        let text = std.sys.Fs.read_text(file) catch {
-            std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
-            std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
+    let data = std.json.object().finish()
+    let has_bundles = !cfg.bundles.is_empty()
+
+    if has_bundles {
+        let bundle = load_bundles(cfg.bundles)?
+        for m in bundle.modules {
+            rego_files.push(m.path.clone())
+            sources.push(m.source.clone())
         }
-        sources.push(text)
+        data = bundle.data
+    }
+    if !cfg.files.is_empty() {
+        let discovered = discover_paths(cfg.files, false)?
+        for file in discovered.rego_files {
+            let text = std.sys.Fs.read_text(file) catch {
+                std.sys.IoError { .. } => fail .Fail("cannot read '$file'"),
+                std.Malformed { .. } => fail .Fail("invalid UTF-8 in '$file'"),
+            }
+            rego_files.push(file.clone())
+            sources.push(text)
+        }
+    }
+    if sources.is_empty() {
+        if has_bundles {
+            // Allow querying data-only bundles cleanly.
+            rego_files.push("<bundle>")
+            sources.push("package _rego_bundle_data\n")
+        } else {
+            fail .Fail("no .rego files found")
+        }
     }
     let policy = rego.compile_modules(sources) catch {
         error => fail .Fail("$error")
@@ -249,7 +292,14 @@ priv fn execute_eval(cfg: EvalConfig) -> str needs { std.sys.Fs, std.sys.Stdio, 
     let ground = if cfg.input_term_file is .Some(path) {
         read_file_or_stdin(path)?
     } else { "" }
-    let data = load_base_data(cfg.data_files)?
+    if !cfg.data_files.is_empty() {
+        let extra = load_base_data(cfg.data_files)?
+        if has_bundles {
+            data = merge_json_objects(data, extra, "data")?
+        } else {
+            data = extra
+        }
+    }
 
     let options = rego.Options {
         budget: cfg.budget,
@@ -257,7 +307,7 @@ priv fn execute_eval(cfg: EvalConfig) -> str needs { std.sys.Fs, std.sys.Stdio, 
         now_ns: .Some(std.time.wall_ns()),
         strict_builtin_errors: cfg.strict,
         detailed_conflicts: true,
-        merge_base_data: cfg.merge,
+        merge_base_data: cfg.merge || has_bundles,
         query_results: cfg.rows,
         query_metadata: cfg.metadata,
     }
@@ -282,8 +332,8 @@ priv fn execute_eval(cfg: EvalConfig) -> str needs { std.sys.Fs, std.sys.Stdio, 
                         .Print => std.sys.Stdio.eprintln(diag.message),
                         .Trace => {
                             if cfg.trace {
-                                let loc = if diag.line > 0 && diag.module_index < discovered.rego_files.len() {
-                                    "${discovered.rego_files[diag.module_index]}:${diag.line}: "
+                                let loc = if diag.line > 0 && diag.module_index < rego_files.len() {
+                                    "${rego_files[diag.module_index]}:${diag.line}: "
                                 } else { "" }
                                 std.sys.Stdio.eprintln("${loc}trace: ${diag.message}")
                             }
@@ -301,8 +351,8 @@ priv fn execute_eval(cfg: EvalConfig) -> str needs { std.sys.Fs, std.sys.Stdio, 
             },
             .Err(.Evaluation { code, message, module_index, line }) => {
                 if module_index == 64 { fail .Fail("query:$line: $code: $message") }
-                if line > 0 && module_index < discovered.rego_files.len() {
-                    fail .Fail("${discovered.rego_files[module_index]}:$line: $code: $message")
+                if line > 0 && module_index < rego_files.len() {
+                    fail .Fail("${rego_files[module_index]}:$line: $code: $message")
                 }
                 fail .Fail("$code: $message")
             },

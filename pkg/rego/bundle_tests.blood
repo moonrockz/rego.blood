@@ -1,0 +1,160 @@
+namespace rego
+
+test "gzip compress and decompress round-trip across empty, literal, repetitive and binary payloads" {
+    let empty: Vec<u8> = []
+    let gz_empty = gzip_compress(empty.view_of())
+    assert is_gzip(gz_empty.view_of())
+    assert gzip_decompress(gz_empty.view_of(), 1024)?.is_empty()
+
+    let text = "package authz\nallow if { input.role == \"admin\" }\n"
+    let repeated = ""
+    for _ in 0..80 { repeated.push(text) }
+    let raw = std.bytes.of_str(repeated)
+    let gz = gzip_compress(raw.view_of())
+    assert gz.len() < raw.len() / 5
+    let restored = gzip_decompress(gz.view_of(), 65536)?
+    assert restored == raw
+
+    // Concatenated gzip members (RFC 1952)
+    let combined = gz.clone()
+    let part2 = std.bytes.of_str("second-member")
+    for b in gzip_compress(part2.view_of()) { combined.push(b) }
+    let joined = gzip_decompress(combined.view_of(), 65536)?
+    let expected = raw.clone()
+    for b in part2 { expected.push(b) }
+    assert joined == expected
+
+    // Reject corrupted CRC and output size limit
+    let bad = gz.clone()
+    let last = bad.len() - 5
+    bad[last] = bad[last] ^ 0xff
+    assert (try gzip_decompress(bad.view_of(), 65536)) is .Err(.Format)
+    assert (try gzip_decompress(gz.view_of(), 64)) is .Err(.Limit)
+}
+
+test "tar write and read round-trip including PAX extended paths over 100 bytes" {
+    let long_dir = "/very/deeply/nested/organization/division/team/service/environment/region/cluster/namespace/policy"
+    let long_path = "$long_dir/authorization_rules_v1.rego"
+    assert long_path.len() > 100
+    let entries: Vec<TarEntry> = [
+        TarEntry { path: "/.manifest", bytes: std.bytes.of_str("{\"revision\":\"r1\"}") },
+        TarEntry { path: long_path.clone(), bytes: std.bytes.of_str("package deep\nok := true\n") },
+    ]
+    let archive = tar_write(entries)
+    let read_back = tar_read(archive.view_of(), 65536)?
+    assert read_back.len() == 2
+    assert read_back[0].path == "/.manifest"
+    assert read_back[1].path == long_path
+    assert read_back[1].bytes == std.bytes.of_str("package deep\nok := true\n")
+}
+
+test "OPA bundle loads manifest, hierarchical JSON and YAML data, merges and round-trips .tar.gz" {
+    let files: Vec<BundleFile> = [
+        BundleFile {
+            path: ".manifest",
+            bytes: std.bytes.of_str(r#"{"revision":"rev-42","roots":["authz"],"metadata":{"env":"prod"},"rego_version":1}"#),
+        },
+        BundleFile {
+            path: "authz/policy.rego",
+            bytes: std.bytes.of_str(r#"package authz
+default allow := false
+allow if {
+    input.role in data.authz.roles.allowed
+    input.region == data.authz.config.region
+}
+"#),
+        },
+        BundleFile {
+            path: "authz/roles/data.json",
+            bytes: std.bytes.of_str(r#"{"allowed":["admin","operator"]}"#),
+        },
+        BundleFile {
+            path: "authz/config/data.yaml",
+            bytes: std.bytes.of_str("region: us-east\n"),
+        },
+        // Non-data JSON files inside a bundle are ignored per OPA bundle spec.
+        BundleFile {
+            path: "authz/notes.json",
+            bytes: std.bytes.of_str(r#"{"ignored":true}"#),
+        },
+    ]
+
+    let bundle = load_bundle_files(files)?
+    assert bundle.manifest.revision == "rev-42"
+    assert bundle.manifest.roots == ["authz"]
+    assert bundle.modules.len() == 1
+    assert bundle.modules[0].path == "/authz/policy.rego"
+    assert bundle.data_files == ["/authz/config/data.yaml", "/authz/roles/data.json"]
+
+    let archive = build_bundle_archive(bundle)?
+    assert is_gzip(archive.view_of())
+
+    let reloaded = parse_bundle(archive.view_of())?
+    assert reloaded.manifest.revision == "rev-42"
+    assert reloaded.manifest.roots == ["authz"]
+    assert reloaded.modules.len() == 1
+    assert reloaded.data == bundle.data
+
+    let policy = compile_bundle(reloaded)?
+    let input = std.json.Value.parse(r#"{"role":"operator","region":"us-east"}"#)?
+    let opts = Options { merge_base_data: true }
+    assert evaluate_with_options(policy, "data.authz.allow", .Some(input), reloaded.data, opts)? == .Some(boolean(true))
+
+    // Merge a second bundle with disjoint root
+    let b2 = load_bundle_files([
+        BundleFile { path: ".manifest", bytes: std.bytes.of_str(r#"{"roots":["billing"]}"#) },
+        BundleFile { path: "billing/rules.rego", bytes: std.bytes.of_str("package billing\nok := data.billing.active\n") },
+        BundleFile { path: "billing/data.json", bytes: std.bytes.of_str(r#"{"active":true}"#) },
+    ])?
+    let merged = merge_bundles([reloaded, b2])?
+    assert merged.manifest.roots == ["authz", "billing"]
+    let merged_policy = compile_bundle(merged)?
+    assert evaluate_with_options(merged_policy, "data.billing.ok", .None, merged.data, opts)? == .Some(boolean(true))
+}
+
+test "OPA bundle rejects path traversal, outside roots, overlapping roots, duplicate data and bad rego_version" {
+    // Path traversal
+    assert (try load_bundle_files([
+        BundleFile { path: "../escape.rego", bytes: std.bytes.of_str("package p\nx := 1\n") },
+    ])) is .Err(.Invalid { .. })
+
+    // Module outside manifest roots
+    assert (try load_bundle_files([
+        BundleFile { path: ".manifest", bytes: std.bytes.of_str(r#"{"roots":["authz"]}"#) },
+        BundleFile { path: "other/p.rego", bytes: std.bytes.of_str("package other\nx := 1\n") },
+    ])) is .Err(.Invalid { .. })
+
+    // Data outside manifest roots
+    assert (try load_bundle_files([
+        BundleFile { path: ".manifest", bytes: std.bytes.of_str(r#"{"roots":["authz"]}"#) },
+        BundleFile { path: "other/data.json", bytes: std.bytes.of_str(r#"{"k":1}"#) },
+    ])) is .Err(.Invalid { .. })
+
+    // Both data.json and data.yaml in the same directory
+    assert (try load_bundle_files([
+        BundleFile { path: "a/data.json", bytes: std.bytes.of_str(r#"{"k":1}"#) },
+        BundleFile { path: "a/data.yaml", bytes: std.bytes.of_str("k: 1\n") },
+    ])) is .Err(.Invalid { .. })
+
+    // Unsupported rego_version 0
+    assert (try load_bundle_files([
+        BundleFile { path: ".manifest", bytes: std.bytes.of_str(r#"{"rego_version":0}"#) },
+    ])) is .Err(.Invalid { .. })
+
+    // Overlapping roots across merged bundles
+    let b1 = load_bundle_files([
+        BundleFile { path: ".manifest", bytes: std.bytes.of_str(r#"{"roots":["authz"]}"#) },
+    ])?
+    let b2 = load_bundle_files([
+        BundleFile { path: ".manifest", bytes: std.bytes.of_str(r#"{"roots":["authz/roles"]}"#) },
+    ])?
+    assert (try merge_bundles([b1, b2])) is .Err(.Invalid { .. })
+
+    // Missing Wasm module referenced by manifest
+    assert (try load_bundle_files([
+        BundleFile {
+            path: ".manifest",
+            bytes: std.bytes.of_str(r#"{"wasm":[{"entrypoint":"authz/allow","module":"/policy.wasm"}]}"#),
+        },
+    ])) is .Err(.Invalid { .. })
+}

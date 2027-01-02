@@ -71,6 +71,32 @@ java -Xss8m -cp 'target/jars/*' tests/PolicyTest.java target/policy.wasm target/
         -o wasm/target/cli-host.wasm wasm/tests/host.rego
     cmp wasm/target/cli-host.wasm wasm/target/host.wasm
     ./wasm/target/rego-blood inspect wasm/target/cli-policy.wasm | grep -q "OPA Wasm ABI: 1.3"
+
+    # Bidirectional OPA bundle interoperability (.tar.gz + .manifest + JSON/YAML data)
+    mkdir -p wasm/target/bundle-interop/src/authz/roles wasm/target/bundle-interop/src/authz/cfg
+    printf '{"revision":"r1","roots":["authz"],"rego_version":1}\n' > wasm/target/bundle-interop/src/.manifest
+    printf 'package authz\ndefault allow := false\nallow if { input.role in data.authz.roles.allowed; input.env == data.authz.cfg.env }\n' > wasm/target/bundle-interop/src/authz/policy.rego
+    printf 'package authz\ntest_allow if { allow with input as {"role":"admin","env":"prod"} }\n' > wasm/target/bundle-interop/src/authz/policy_test.rego
+    printf '{"allowed":["admin"]}\n' > wasm/target/bundle-interop/src/authz/roles/data.json
+    printf 'env: prod\n' > wasm/target/bundle-interop/src/authz/cfg/data.yaml
+    opa build -b wasm/target/bundle-interop/src -o wasm/target/bundle-interop/opa.tar.gz
+    out="$(./wasm/target/rego-blood inspect wasm/target/bundle-interop/opa.tar.gz)"
+    printf '%s\n' "$out" | grep -q "Revision: r1"
+    ./wasm/target/rego-blood check -b -S wasm/target/bundle-interop/opa.tar.gz
+    test "$(printf '{"role":"admin","env":"prod"}' | ./wasm/target/rego-blood eval -b wasm/target/bundle-interop/opa.tar.gz -i - data.authz.allow)" = "true"
+    out="$(./wasm/target/rego-blood test -b wasm/target/bundle-interop/opa.tar.gz)"
+    printf '%s\n' "$out" | grep -q "PASS: 1/1"
+    ./wasm/target/rego-blood build -b -t rego --revision r2 -o wasm/target/bundle-interop/rb.tar.gz wasm/target/bundle-interop/src
+    out="$(opa inspect wasm/target/bundle-interop/rb.tar.gz)"
+    printf '%s\n' "$out" | grep -q "r2"
+    test "$(printf '{"role":"admin","env":"prod"}' | opa eval -b wasm/target/bundle-interop/rb.tar.gz -I -f raw data.authz.allow)" = "true"
+    out="$(opa test -b wasm/target/bundle-interop/rb.tar.gz)"
+    printf '%s\n' "$out" | grep -q "PASS: 1/1"
+    ./wasm/target/rego-blood build -b -t wasm -e authz/allow --revision r3 -o wasm/target/bundle-interop/rb-wasm.tar.gz wasm/target/bundle-interop/src
+    out="$(opa inspect wasm/target/bundle-interop/rb-wasm.tar.gz)"
+    printf '%s\n' "$out" | grep -q "/policy.wasm"
+    rm -rf wasm/target/bundle-interop
+
     ./wasm/target/rego-blood alias rego --dir wasm/target/alias-test
     help_out="$(./wasm/target/alias-test/rego --help)"
     printf '%s\n' "$help_out" | grep -q "rego <command>"

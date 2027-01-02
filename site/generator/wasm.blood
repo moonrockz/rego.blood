@@ -55,7 +55,7 @@ priv fn wasm_guide(mut v: web.View<()>) {
                 v.text(" (e.g. ")
                 v.code { v => v.text("... | sh -s -- --alias rego") }
                 v.text("), ")
-                v.code { v => v.text("--version v0.1.0") }
+                v.code { v => v.text("--version $LIB_TAG") }
                 v.text(" or ")
                 v.code { v => v.text("--dir /path/to/bin") }
                 v.text(" to customize the install.")

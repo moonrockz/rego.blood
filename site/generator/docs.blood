@@ -1,6 +1,6 @@
 namespace generator
 
-priv const LIB_TAG: str = "v0.1.0"
+priv const LIB_TAG: str = "v0.1.1"
 
 priv fn highlight(mut v: web.View<()>, source: str, lang: str) {
     for (style, token) in playground.tokens(source, lang) {

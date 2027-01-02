@@ -60,7 +60,7 @@ priv fn home(mut v: web.View<()>, wasm: str, mark: str) {
     v.section(class: "hero") { v =>
         v.div(class: "intro") { v =>
             v.div(class: "kicker") { v =>
-                v.span { v => v.text("v0.1.0") }
+                v.span { v => v.text(LIB_TAG) }
                 v.text("A Moonrockz project")
             }
             v.h1 { v =>

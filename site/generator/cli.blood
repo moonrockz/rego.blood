@@ -51,7 +51,7 @@ priv fn cli_docs(mut v: web.View<()>) {
             }
             v.h3(id: "install-mise") { v => v.text("With mise") }
             snippet(mut v, "Shell", "mise use -g github:moonrockz/rego.blood")
-            snippet(mut v, "mise.toml", "[tools]\n\"github:moonrockz/rego.blood\" = \"0.1.0\"")
+            snippet(mut v, "mise.toml", "[tools]\n\"github:moonrockz/rego.blood\" = \"0.1.1\"")
             v.h3(id: "install-script") { v => v.text("With the installer script") }
             v.p { v => v.text("Downloads the release archive for your platform, checks its SHA-256 digest and installs both the binary and the Wasm runtime engine:") }
             snippet(mut v, "Shell", "curl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh")
@@ -62,7 +62,7 @@ priv fn cli_docs(mut v: web.View<()>) {
                 v.text(" (for example ")
                 v.code { v => v.text("--alias rego") }
                 v.text(", ")
-                v.code { v => v.text("--version v0.1.0") }
+                v.code { v => v.text("--version $LIB_TAG") }
                 v.text(", ")
                 v.code { v => v.text("--dir /usr/local/bin") }
                 v.text(" or ")
@@ -216,7 +216,7 @@ priv fn cli_docs(mut v: web.View<()>) {
             v.h2(id: "env") { v => v.text("Environment variables & exit codes") }
             definitions(mut v, [
                 ("REGO_WASM_ENGINE", "Path to prebuilt engine.wasm used by rego-blood build when --engine is omitted."),
-                ("REGO_BLOOD_VERSION", "Release tag for install.sh / install.ps1 (e.g. v0.1.0). Defaults to latest."),
+                ("REGO_BLOOD_VERSION", "Release tag for install.sh / install.ps1 (e.g. $LIB_TAG). Defaults to latest."),
                 ("REGO_BLOOD_INSTALL_DIR", "Target install directory for install.sh (default ~/.local/bin) or install.ps1 (default %LOCALAPPDATA%\\Programs\\rego-blood)."),
                 ("REGO_BLOOD_ALIAS", "Optional alias name created automatically by install.sh / install.ps1."),
                 ("Exit 0", "Command succeeded (for eval, includes false and unquoted undefined)."),

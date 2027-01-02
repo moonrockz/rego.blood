@@ -1078,6 +1078,32 @@ nested.item := [rego.metadata.rule() | some x in [1, 2]; x == 2]
         compare(binary, policy, "data.inspector.result", path)
         count += 1
 
+    # Go fmt.Sprintf parity across verbs, flags, quoting, floats, indexing and error markers.
+    for expr in (
+        'sprintf("%q|%q|%+q|%#q|%#q", ["hello", "日本", "a\\u00e9\\u2603\\ud83d\\ude00", "a\\tb", "a`b"])',
+        'sprintf("%q|%q|%q|%q|%q|%+q", [65, 10, 39, 92, -1, 128512])',
+        'sprintf("%q|%q|%q|%5.2q|%-10q", [true, null, 3.5, "hello", "hi"])',
+        'sprintf("%b|%#b|%o|%#o|%O|%#x|%#X", [10, 10, 10, 10, 10, 10, 10])',
+        'sprintf("%#b|%#o|%O|%#x|%#X|%#08x", [-10, -10, -10, -10, -10, -10])',
+        'sprintf("%+d|% d|%-5d|%05d|%.4d|%05.3d", [7, 7, 7, 7, 7, 7])',
+        'sprintf("%x|%#x|% X|%# X", ["ab", "ab", "ab", "ab"])',
+        'sprintf("%c|%U|%#U|%c|%U", [65, 65, 9731, -1, -1])',
+        'sprintf("%e|%E|%.2e|%.0e|%#.0e", [1234.5, 1234.5, 0.0012345, 1.5, 1.5])',
+        'sprintf("%g|%G|%#g|%.3g|%.2g|%#.4g|%#.0f", [1234567.5, 1234567.0, 1.0, 0.00012345, 0.0000123, 1.2, 3.0])',
+        'sprintf("%T|%T|%T|%T|%#v|%t", ["hi", 42, 3.5, true, "hi", true])',
+        'sprintf("%[2]d %[1]d %d", [10, 20, 30])',
+        'sprintf("%*s|%*s|%.*s|%.*s|%*.*f", [5, "hi", -5, "hi", 2, "hello", -2, "hello", 8, 2, 3.5])',
+        'sprintf("%d|%s", [1, "a", "extra"])',
+        'sprintf("%d|%s", [1])',
+        'sprintf("%[0]s|%[5]s|%z", ["a"])',
+        'sprintf("%d|%b|%o|%O|%x|%X|%q|%T|%s|%v", [100000000000000000000, 100000000000000000000, 100000000000000000000, 100000000000000000000, 100000000000000000000, 100000000000000000000, 100000000000000000000, 100000000000000000000, 100000000000000000000, 100000000000000000000])',
+        'sprintf("%v|%s|%T|%q|%f", [2e308, 2e308, 2e308, 2e308, 2e308])',
+    ):
+        policy.write_text(f"package sprintfdemo\nresult := {expr}\n")
+        path.write_text("{}")
+        compare(binary, policy, "data.sprintfdemo.result", path)
+        count += 1
+
     # Each of these is undefined in default mode. Strict mode must identify
     # the same failure at the same source line in both evaluators.
     sign = "providers.aws.sign_req(input.request, input.config, 0)"

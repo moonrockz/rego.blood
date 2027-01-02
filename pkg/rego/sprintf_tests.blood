@@ -1,0 +1,57 @@
+namespace rego
+
+test "sprintf supports Go quoting (%q, %+q, %#q) for strings, runes and non-string values" {
+    let policy = compile(r#"package fmtq
+q_str := sprintf("%q", ["hello"])
+q_esc := sprintf("%q", ["a\"b\\c\nd\te\rf\u0000g\u0007h\u0008i\u000bj\u000ck\u001bl\u007f"])
+q_uni := sprintf("%q|%q", ["日本", 128512])
+q_ascii := sprintf("%+q|%+q", ["a\u00e9\u2603\ud83d\ude00", 128512])
+q_raw := sprintf("%#q|%#q|%#q|%#q", ["hello", "a\tb", "a\nb", "a`b"])
+q_rune := sprintf("%q|%q|%q|%q|%q|%q", [65, 0, 10, 39, 92, 34])
+q_bad_rune := sprintf("%q", [-1])
+q_other := sprintf("%q|%q|%q|%q", [true, null, ["a", "b"], 3.5])
+q_pad := sprintf("%5.2q|%10q|%-10q|%05q", ["hello", "hi", "hi", "a"])
+"#)?
+    let empty = std.json.object().finish()
+    assert query(policy, "data.fmtq.q_str", empty)? == .Some(string("\"hello\""))
+    assert query(policy, "data.fmtq.q_esc", empty)? == .Some(string("\"a\\\"b\\\\c\\nd\\te\\rf\\x00g\\ah\\bi\\vj\\fk\\x1bl\\x7f\""))
+    assert query(policy, "data.fmtq.q_uni", empty)? == .Some(string("\"日本\"|'😀'"))
+    assert query(policy, "data.fmtq.q_ascii", empty)? == .Some(string("\"a\\u00e9\\u2603\\U0001f600\"|'\\U0001f600'"))
+    assert query(policy, "data.fmtq.q_raw", empty)? == .Some(string("`hello`|`a\tb`|\"a\\nb\"|\"a`b\""))
+    assert query(policy, "data.fmtq.q_rune", empty)? == .Some(string("'A'|'\\x00'|'\\n'|'\\''|'\\\\'|'\"'"))
+    let repl = std.text.from_scalar(0xFFFD)
+    assert query(policy, "data.fmtq.q_bad_rune", empty)? == .Some(string("'$repl'"))
+    assert query(policy, "data.fmtq.q_other", empty)? == .Some(string("\"true\"|\"null\"|\"[\\\"a\\\", \\\"b\\\"]\"|%!q(float64=3.5)"))
+    assert query(policy, "data.fmtq.q_pad", empty)? == .Some(string(" \"he\"|      \"hi\"|\"hi\"      |00\"a\""))
+}
+
+test "sprintf supports integer bases, flags, runes, unicode points, floats and indexing" {
+    let policy = compile(r#"package fmtall
+bases := sprintf("%b|%#b|%o|%#o|%O|%#x|%#X", [10, 10, 10, 10, 10, 10, 10])
+neg_bases := sprintf("%#b|%#o|%O|%#x|%#X", [-10, -10, -10, -10, -10])
+signs := sprintf("%+d|% d|%-5d|%05d|%.4d|%05.3d", [7, 7, 7, 7, 7, 7])
+hex_str := sprintf("%x|%#x|% X|%# X", ["ab", "ab", "ab", "ab"])
+runes := sprintf("%c|%U|%#U|%c|%U", [65, 65, 9731, -1, -1])
+floats := sprintf("%e|%E|%.2e|%g|%G|%#g|%.2g|%#.0f", [1234.5, 1234.5, 0.0012345, 1234567.5, 1234567.0, 1.0, 0.0000123, 3.0])
+types := sprintf("%T|%T|%T|%T|%#v", ["hi", 42, 3.5, true, "hi"])
+indexed := sprintf("%[2]d %[1]d %d", [10, 20, 30])
+stars := sprintf("%*s|%*s|%.*s|%*.*f", [5, "hi", -5, "hi", 2, "hello", 8, 2, 3.5])
+markers := sprintf("%d|%s", [1, "a", "extra"])
+missing := sprintf("%d|%s", [1])
+bad_idx := sprintf("%[0]s|%[5]s", ["a"])
+"#)?
+    let empty = std.json.object().finish()
+    assert query(policy, "data.fmtall.bases", empty)? == .Some(string("1010|0b1010|12|012|0o12|0xa|0XA"))
+    assert query(policy, "data.fmtall.neg_bases", empty)? == .Some(string("-0b1010|-012|-0o12|-0xa|-0XA"))
+    assert query(policy, "data.fmtall.signs", empty)? == .Some(string("+7| 7|7    |00007|0007|  007"))
+    assert query(policy, "data.fmtall.hex_str", empty)? == .Some(string("6162|0x6162|61 62|0X61 0X62"))
+    let repl = std.text.from_scalar(0xFFFD)
+    assert query(policy, "data.fmtall.runes", empty)? == .Some(string("A|U+0041|U+2603 '☃'|$repl|U+FFFFFFFFFFFFFFFF"))
+    assert query(policy, "data.fmtall.floats", empty)? == .Some(string("1.234500e+03|1.234500E+03|1.23e-03|1.2345675e+06|1.234567E+06|1.00000|1.2e-05|3."))
+    assert query(policy, "data.fmtall.types", empty)? == .Some(string("string|int64|float64|string|\"hi\""))
+    assert query(policy, "data.fmtall.indexed", empty)? == .Some(string("20 10 20"))
+    assert query(policy, "data.fmtall.stars", empty)? == .Some(string("   hi|hi   |he|    3.50"))
+    assert query(policy, "data.fmtall.markers", empty)? == .Some(string("1|a%!(EXTRA string=extra)"))
+    assert query(policy, "data.fmtall.missing", empty)? == .Some(string("1|%!s(MISSING)"))
+    assert query(policy, "data.fmtall.bad_idx", empty)? == .Some(string("%!s(BADINDEX)|%!s(BADINDEX)"))
+}

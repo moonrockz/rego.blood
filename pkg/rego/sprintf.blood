@@ -1,0 +1,762 @@
+namespace rego
+
+// Go fmt.Sprintf-compatible formatter matching OPA's value-to-Go mapping:
+// strings stay strings, exact int64 numbers become int64, larger integers
+// become *big.Int, fractional/scientific numbers become float64, and booleans,
+// null, arrays, objects and sets become their Rego display string.
+
+priv enum FmtVal {
+    Str(str)
+    Int(i64)
+    BigInt(std.bigint.BigInt)
+    Float(f64)
+}
+
+@derive(Copy)
+priv struct FmtFlags {
+    minus: bool = false
+    plus: bool = false
+    space: bool = false
+    sharp: bool = false
+    zero: bool = false
+    width: Option<u64> = .None
+    prec: Option<u64> = .None
+}
+
+priv fn fmt_classify(arg: std.json.Value) -> FmtVal fails { Error } {
+    if arg.as_str() is .Some(s) { return .Str(s.clone()) }
+    if arg.is_number() {
+        if arg.as_i64() is .Some(n) { return .Int(n) }
+        let raw = arg.encode()
+        if !raw.contains(".") && !raw.contains("e") && !raw.contains("E") {
+            let bi = std.bigint.BigInt.parse(raw) ?? fail .Format
+            return .BigInt(bi)
+        }
+        if arg.as_f64() is .Some(f) { return .Float(f) }
+        return .Str(raw)
+    }
+    .Str(display_term(arg, false, 0)?)
+}
+
+priv fn fmt_type_name(val: FmtVal, for_error: bool) -> str {
+    match val {
+        .Str(_) => "string",
+        .Int(_) => "int64",
+        .BigInt(_) => if for_error { "big.Int" } else { "*big.Int" },
+        .Float(_) => "float64",
+    }
+}
+
+priv fn fmt_default_text(val: FmtVal) -> str {
+    match val {
+        .Str(s) => s.clone(),
+        .Int(n) => "$n",
+        .BigInt(bi) => bi.to_str_radix(10),
+        .Float(f) => fmt_float_g(f, .None, false, false),
+    }
+}
+
+priv fn fmt_bad_verb(verb: str, val: FmtVal) -> str {
+    "%!$verb(${fmt_type_name(val, true)}=${fmt_default_text(val)})"
+}
+
+priv fn fmt_repeat(ch: str, count: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < count {
+        out.push(ch)
+        i += 1
+    }
+    out
+}
+
+priv fn fmt_pad(text: str, flags: FmtFlags) -> str {
+    let .Some(w) = flags.width else { return text.clone() }
+    let len = std.text.char_count(text)
+    if len >= w { return text.clone() }
+    let pad_ch = if flags.zero && !flags.minus { "0" } else { " " }
+    let pad = fmt_repeat(pad_ch, w - len)
+    if flags.minus { "$text$pad" } else { "$pad$text" }
+}
+
+priv fn fmt_truncate_chars(text: str, limit: u64) -> str {
+    let out = ""
+    let count = 0u64
+    for c in text.chars() {
+        if count == limit { break }
+        std.text.push_char(mut out, c)
+        count += 1
+    }
+    out
+}
+
+priv fn fmt_hex_u64(val: u64, min_digits: u64, upper: bool) -> str {
+    let hex = std.bigint.BigInt.from_u64(val).to_str_radix(16)
+    let out = if upper { std.text.upper(hex) } else { hex }
+    if out.len() < min_digits {
+        return "${fmt_repeat("0", min_digits - out.len())}$out"
+    }
+    out
+}
+
+priv fn fmt_is_printable_cp(cp: u32) -> bool {
+    if cp >= 0x20 && cp <= 0x7E { return true }
+    if cp < 0xA0 { return false }
+    if cp == 0xAD || cp == 0xFEFF || cp == 0x200B { return false }
+    if cp >= 0xD800 && cp <= 0xDFFF { return false }
+    cp <= 0x10FFFF
+}
+
+priv fn fmt_escape_char(cp: u32, quote: u8, ascii_only: bool) -> str {
+    if quote == '"' && cp == '"' { return "\\\"" }
+    if quote == '\'' && cp == '\'' { return "\\'" }
+    match cp {
+        0x5C => "\\\\",
+        0x07 => "\\a",
+        0x08 => "\\b",
+        0x0C => "\\f",
+        0x0A => "\\n",
+        0x0D => "\\r",
+        0x09 => "\\t",
+        0x0B => "\\v",
+        _ => {
+            if cp < 0x20 || cp == 0x7F {
+                return "\\x${fmt_hex_u64(cp.to_u64(), 2, false)}"
+            }
+            if (!ascii_only || cp < 0x80) && fmt_is_printable_cp(cp) {
+                return std.text.from_scalar(cp)
+            }
+            if cp <= 0xFFFF {
+                return "\\u${fmt_hex_u64(cp.to_u64(), 4, false)}"
+            }
+            "\\U${fmt_hex_u64(cp.to_u64(), 8, false)}"
+        },
+    }
+}
+
+priv fn fmt_can_backquote(s: str) -> bool {
+    for cp in s.chars() {
+        if cp == '`' || cp == 0xFEFF { return false }
+        if cp != 0x09 && (cp < 0x20 || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fmt_quote_string(s: str, sharp: bool, ascii_only: bool) -> str {
+    if sharp && fmt_can_backquote(s) {
+        return "`$s`"
+    }
+    let out = "\""
+    for cp in s.chars() {
+        out.push(fmt_escape_char(cp, '"', ascii_only))
+    }
+    out.push("\"")
+    out
+}
+
+priv fn fmt_rune_from_i64(n: i64) -> u32 {
+    if n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF) {
+        return 0xFFFDu32
+    }
+    n.to_u32()
+}
+
+priv fn fmt_quote_rune(n: i64, ascii_only: bool) -> str {
+    let cp = fmt_rune_from_i64(n)
+    "'${fmt_escape_char(cp, '\'', ascii_only)}'"
+}
+
+priv fn fmt_hex_bytes(s: str, flags: FmtFlags, upper: bool) -> str {
+    let end = std.num.min(flags.prec ?? s.len(), s.len())
+    if end == 0 { return fmt_pad("", flags) }
+    let hex = std.enc.hex_str(std.bytes.of_str(s).view_of())
+    if upper { hex = std.text.upper(hex) }
+    let prefix = if upper { "0X" } else { "0x" }
+    let out = ""
+    if flags.space {
+        let i = 0u64
+        while i < end {
+            if i > 0 { out.push(" ") }
+            if flags.sharp { out.push(prefix) }
+            out.push(hex[i * 2..i * 2 + 2])
+            i += 1
+        }
+    } else {
+        if flags.sharp { out.push(prefix) }
+        out.push(hex[0..end * 2])
+    }
+    fmt_pad(out, flags)
+}
+
+priv fn fmt_int_parts(val: FmtVal, radix: u32, upper: bool) -> Option<(bool, str)> {
+    let raw = match val {
+        .Int(n) => std.bigint.BigInt.from_i64(n).to_str_radix(radix),
+        .BigInt(bi) => bi.to_str_radix(radix),
+        _ => return .None,
+    }
+    let negative = raw.starts_with("-")
+    let mag = if negative { raw[1..].clone() } else { raw }
+    if upper { mag = std.text.upper(mag) }
+    .Some((negative, mag))
+}
+
+priv fn fmt_integer(val: FmtVal, verb: str, flags: FmtFlags) -> str {
+    let radix: u32 = match verb {
+        "b" => 2,
+        "o" | "O" => 8,
+        "x" | "X" => 16,
+        _ => 10,
+    }
+    let upper = verb == "X"
+    let .Some((negative, mag)) = fmt_int_parts(val, radix, upper) else {
+        return fmt_bad_verb(verb, val)
+    }
+
+    let is_zero = mag == "0"
+    let digits = mag.clone()
+    if flags.prec == .Some(0) && is_zero {
+        digits = ""
+    }
+
+    let sign = if negative { "-" }
+        else if flags.plus { "+" }
+        else if flags.space { " " }
+        else { "" }
+
+    let prefix = ""
+    if verb == "O" {
+        prefix = "0o"
+    } else if flags.sharp {
+        if verb == "b" { prefix = "0b" }
+        else if verb == "x" { prefix = "0x" }
+        else if verb == "X" { prefix = "0X" }
+        else if verb == "o" && !digits.is_empty() && !digits.starts_with("0") {
+            digits = "0$digits"
+        }
+    }
+
+    // Go fmt_integer zero-padding rules:
+    // - Explicit precision pads digits with leading zeros (ignoring `0` flag for width).
+    // - Without precision, `0` flag (when not `-`) pads zeros between sign+prefix and digits.
+    let min_digits = 0u64
+    if flags.prec is .Some(p) {
+        min_digits = p
+    } else if flags.zero && !flags.minus && flags.width is .Some(w) {
+        // In Go fmt, %#05x pads digits to w - len(sign) (matching Go's fmt.fmtInteger).
+        let sign_len = sign.len()
+        if w > sign_len { min_digits = w - sign_len }
+    }
+    if digits.len() < min_digits {
+        digits = "${fmt_repeat("0", min_digits - digits.len())}$digits"
+    }
+
+    let body = "$sign$prefix$digits"
+    let width_flags = FmtFlags {
+        minus: flags.minus,
+        width: flags.width,
+    }
+    fmt_pad(body, width_flags)
+}
+
+// Round a non-empty string of decimal digits (length >= 1) to `keep` significant digits
+// using IEEE round-half-to-even. Returns `(rounded_digits, carry_out)`.
+priv fn fmt_round_digits(digits: str, keep: u64) -> (str, bool) {
+    if keep == 0 { return ("0", false) }
+    if digits.len() <= keep {
+        if digits.len() == keep { return (digits.clone(), false) }
+        return ("$digits${fmt_repeat("0", keep - digits.len())}", false)
+    }
+    let next = digits.byte(keep)
+    let round_up = false
+    if next > '5' {
+        round_up = true
+    } else if next == '5' {
+        let has_tail = false
+        let i = keep + 1
+        while i < digits.len() {
+            if digits.byte(i) != '0' { has_tail = true; break }
+            i += 1
+        }
+        if has_tail {
+            round_up = true
+        } else {
+            let prev = digits.byte(keep - 1) - '0'
+            round_up = (prev % 2) == 1
+        }
+    }
+    let buf: Vec<u8> = []
+    for i in 0..keep { buf.push(digits.byte(i)) }
+    if !round_up {
+        let out = ""
+        for b in buf { out.push(std.text.from_scalar(b.to_u32())) }
+        return (out, false)
+    }
+    let carry = true
+    let j = buf.len()
+    while j > 0 && carry {
+        j -= 1
+        if buf[j] == '9' {
+            buf[j] = '0'
+        } else {
+            buf[j] = buf[j] + 1
+            carry = false
+        }
+    }
+    if carry {
+        let out = "1${fmt_repeat("0", keep - 1)}"
+        return (out, true)
+    }
+    let out = ""
+    for b in buf { out.push(std.text.from_scalar(b.to_u32())) }
+    (out, false)
+}
+
+priv fn fmt_exp_suffix(exp: i64, upper: bool) -> str {
+    let e_ch = if upper { "E" } else { "e" }
+    let sign = if exp < 0 { "-" } else { "+" }
+    let mag = if exp < 0 { (-exp).to_u64() } else { exp.to_u64() }
+    let text = if mag < 10 { "0$mag" } else { "$mag" }
+    "$e_ch$sign$text"
+}
+
+priv fn fmt_float_e(f: f64, prec: u64, upper: bool, sharp: bool) -> str {
+    let negative = f < 0.0
+    let abs_f = if negative { -f } else { f }
+    let sign = if negative { "-" } else { "" }
+    if abs_f == 0.0 {
+        let frac = if prec > 0 { ".${fmt_repeat("0", prec)}" } else if sharp { "." } else { "" }
+        return "${sign}0$frac${fmt_exp_suffix(0, upper)}"
+    }
+    let dec = decimal_value(std.json.Value.from_f64(abs_f))
+    let exp = dec.power + dec.digits.len().to_i64() - 1
+    let (rounded, carried) = fmt_round_digits(dec.digits, prec + 1)
+    if carried { exp += 1 }
+    let lead = rounded[0..1].clone()
+    let rest = if prec > 0 { ".${rounded[1..]}" } else if sharp { "." } else { "" }
+    "$sign$lead$rest${fmt_exp_suffix(exp, upper)}"
+}
+
+priv fn fmt_float_fixed_from_digits(digits: str, exp: i64, sharp: bool, trim_zeros: bool) -> str {
+    let d = digits.clone()
+    if trim_zeros && !sharp {
+        let end = d.len()
+        while end > 1 && d.byte(end - 1) == '0' { end -= 1 }
+        d = d[0..end].clone()
+    }
+    if exp >= 0 {
+        let int_len = (exp + 1).to_u64()
+        if int_len >= d.len() {
+            let out = "$d${fmt_repeat("0", int_len - d.len())}"
+            if sharp { out.push(".") }
+            return out
+        }
+        let int_part = d[0..int_len].clone()
+        let frac_part = d[int_len..].clone()
+        if trim_zeros && !sharp {
+            let end = frac_part.len()
+            while end > 0 && frac_part.byte(end - 1) == '0' { end -= 1 }
+            frac_part = frac_part[0..end].clone()
+        }
+        if frac_part.is_empty() {
+            return if sharp { "$int_part." } else { int_part }
+        }
+        return "$int_part.$frac_part"
+    }
+    let leading_zeros = (-exp - 1).to_u64()
+    let frac = "${fmt_repeat("0", leading_zeros)}$d"
+    if trim_zeros && !sharp {
+        let end = frac.len()
+        while end > 0 && frac.byte(end - 1) == '0' { end -= 1 }
+        frac = frac[0..end].clone()
+    }
+    if frac.is_empty() {
+        return if sharp { "0." } else { "0" }
+    }
+    "0.$frac"
+}
+
+priv fn fmt_float_g(f: f64, prec_opt: Option<u64>, upper: bool, sharp: bool) -> str {
+    let negative = f < 0.0
+    let abs_f = if negative { -f } else { f }
+    let sign = if negative { "-" } else { "" }
+    if abs_f == 0.0 {
+        if sharp {
+            let p = match prec_opt {
+                .Some(0) => 1u64,
+                .Some(n) => n,
+                .None => 6u64,
+            }
+            if p <= 1 { return "${sign}0." }
+            return "${sign}0.${fmt_repeat("0", p - 1)}"
+        }
+        return "${sign}0"
+    }
+    let dec = decimal_value(std.json.Value.from_f64(abs_f))
+    let exp = dec.power + dec.digits.len().to_i64() - 1
+    let (digits, eprec) = match prec_opt {
+        .None => {
+            if sharp {
+                let (r, carried) = fmt_round_digits(dec.digits, 6)
+                if carried { exp += 1 }
+                (r, 6i64)
+            } else {
+                (dec.digits.clone(), 6i64)
+            }
+        },
+        .Some(raw_p) => {
+            let p = if raw_p == 0 { 1u64 } else { raw_p }
+            let (r, carried) = fmt_round_digits(dec.digits, p)
+            if carried { exp += 1 }
+            (r, p.to_i64())
+        },
+    }
+    if exp < -4 || exp >= eprec {
+        let d = digits.clone()
+        if !sharp {
+            let end = d.len()
+            while end > 1 && d.byte(end - 1) == '0' { end -= 1 }
+            d = d[0..end].clone()
+        }
+        let lead = d[0..1].clone()
+        let rest = if d.len() > 1 { ".${d[1..]}" } else if sharp { "." } else { "" }
+        return "$sign$lead$rest${fmt_exp_suffix(exp, upper)}"
+    }
+    "$sign${fmt_float_fixed_from_digits(digits, exp, sharp, true)}"
+}
+
+priv fn fmt_float(f: f64, verb: str, flags: FmtFlags) -> str {
+    let negative = f < 0.0
+    let abs_f = if negative { -f } else { f }
+    let mag_text = match verb {
+        "f" | "F" => {
+            let places = flags.prec ?? 6
+            let base = if places <= 18 {
+                std.text.fmt_f64_fixed_ties_even(abs_f, places)
+            } else {
+                let head = std.text.fmt_f64_fixed_ties_even(abs_f, 18)
+                "$head${fmt_repeat("0", places - 18)}"
+            }
+            if places == 0 && flags.sharp && !base.contains(".") { "$base." } else { base }
+        },
+        "e" => fmt_float_e(abs_f, flags.prec ?? 6, false, flags.sharp),
+        "E" => fmt_float_e(abs_f, flags.prec ?? 6, true, flags.sharp),
+        "g" => fmt_float_g(abs_f, flags.prec, false, flags.sharp),
+        "G" => fmt_float_g(abs_f, flags.prec, true, flags.sharp),
+        _ => fmt_float_g(abs_f, .None, false, false),
+    }
+    let sign = if negative { "-" }
+        else if flags.plus { "+" }
+        else if flags.space { " " }
+        else { "" }
+    if flags.zero && !flags.minus && flags.width is .Some(w) {
+        let total = sign.len() + mag_text.len()
+        if total < w {
+            return "$sign${fmt_repeat("0", w - total)}$mag_text"
+        }
+        return "$sign$mag_text"
+    }
+    let body = "$sign$mag_text"
+    let width_flags = FmtFlags {
+        minus: flags.minus,
+        width: flags.width,
+    }
+    fmt_pad(body, width_flags)
+}
+
+priv fn fmt_apply_verb(verb: str, val: FmtVal, flags: FmtFlags) -> str {
+    match verb {
+        "v" => match val {
+            .Str(s) => {
+                let text = if flags.sharp { fmt_quote_string(s, false, false) } else { s.clone() }
+                fmt_pad(text, flags)
+            },
+            .Int(_) | .BigInt(_) => {
+                let int_flags = FmtFlags {
+                    minus: flags.minus,
+                    plus: flags.plus,
+                    space: flags.space,
+                    zero: flags.zero,
+                    width: flags.width,
+                    prec: flags.prec,
+                }
+                fmt_integer(val, "d", int_flags)
+            },
+            .Float(f) => fmt_float(f, "g", FmtFlags {
+                minus: flags.minus,
+                plus: flags.plus,
+                space: flags.space,
+                zero: flags.zero,
+                width: flags.width,
+            }),
+        },
+        "T" => fmt_pad(fmt_type_name(val, false), flags),
+        "s" => match val {
+            .Str(s) => {
+                let text = match flags.prec {
+                    .Some(limit) => fmt_truncate_chars(s, limit),
+                    .None => s.clone(),
+                }
+                fmt_pad(text, flags)
+            },
+            .BigInt(bi) => {
+                let text = bi.to_str_radix(10)
+                let clipped = match flags.prec {
+                    .Some(limit) => fmt_truncate_chars(text, limit),
+                    .None => text,
+                }
+                fmt_pad(clipped, flags)
+            },
+            _ => fmt_bad_verb("s", val),
+        },
+        "q" => match val {
+            .Str(s) => {
+                let clipped = match flags.prec {
+                    .Some(limit) => fmt_truncate_chars(s, limit),
+                    .None => s.clone(),
+                }
+                fmt_pad(fmt_quote_string(clipped, flags.sharp, flags.plus), flags)
+            },
+            .Int(n) => fmt_pad(fmt_quote_rune(n, flags.plus), flags),
+            _ => fmt_bad_verb("q", val),
+        },
+        "d" | "b" | "o" | "O" => fmt_integer(val, verb, flags),
+        "x" | "X" => match val {
+            .Str(s) => fmt_hex_bytes(s, flags, verb == "X"),
+            .Int(_) | .BigInt(_) => fmt_integer(val, verb, flags),
+            _ => fmt_bad_verb(verb, val),
+        },
+        "c" => match val {
+            .Int(n) => fmt_pad(std.text.from_scalar(fmt_rune_from_i64(n)), flags),
+            _ => fmt_bad_verb("c", val),
+        },
+        "U" => match val {
+            .Int(n) => {
+                let bits = n.to_u64()
+                let out = "U+${fmt_hex_u64(bits, 4, true)}"
+                if flags.sharp && n >= 0 && n <= 0x10FFFF && !(n >= 0xD800 && n <= 0xDFFF) {
+                    let cp = n.to_u32()
+                    if fmt_is_printable_cp(cp) {
+                        out.push(" '${fmt_escape_char(cp, '\'', false)}'")
+                    }
+                }
+                fmt_pad(out, flags)
+            },
+            _ => fmt_bad_verb("U", val),
+        },
+        "f" | "F" | "e" | "E" | "g" | "G" => match val {
+            .Float(f) => fmt_float(f, verb, flags),
+            _ => fmt_bad_verb(verb, val),
+        },
+        _ => fmt_bad_verb(verb, val),
+    }
+}
+
+priv fn fmt_parse_bracket_index(chars: [u32], mut pos: u64) -> Option<(u64, bool)> {
+    if pos >= chars.len() || chars[pos] != '[' { return .None }
+    let start = pos + 1
+    let i = start
+    let val = 0u64
+    let digits = 0u64
+    let overflow = false
+    while i < chars.len() && chars[i] >= '0' && chars[i] <= '9' {
+        let d = std.text.from_scalar(chars[i]).byte(0).to_u64() - 48
+        if val > 65536 { overflow = true } else { val = val * 10 + d }
+        digits += 1
+        i += 1
+    }
+    if digits > 0 && i < chars.len() && chars[i] == ']' {
+        pos = i + 1
+        return .Some((val, !overflow && val >= 1))
+    }
+    // Consume up to closing ']' if present, marking bad index.
+    while i < chars.len() && chars[i] != ']' { i += 1 }
+    if i < chars.len() { pos = i + 1 } else { pos = i }
+    .Some((0, false))
+}
+
+priv fn fmt_parse_number(chars: [u32], mut pos: u64) -> Option<u64> fails { Error } {
+    let val = 0u64
+    let digits = 0u64
+    while pos < chars.len() && chars[pos] >= '0' && chars[pos] <= '9' {
+        let d = std.text.from_scalar(chars[pos]).byte(0).to_u64() - 48
+        val = val * 10 + d
+        if val > 65536 { fail .Limit }
+        digits += 1
+        pos += 1
+    }
+    if digits == 0 { .None } else { .Some(val) }
+}
+
+priv fn format_message(pattern: str, args: std.json.Value) -> Option<std.json.Value> fails { Error } {
+    if !args.is_array() { return .None }
+    let raw_args = members(args)
+    let vals: Vec<FmtVal> = []
+    for item in raw_args { vals.push(fmt_classify(item)?) }
+
+    let chars: Vec<u32> = []
+    for ch in pattern.chars() { let cp: u32 = ch; chars.push(cp) }
+
+    let result = ""
+    let arg_num = 0u64
+    let reordered = false
+    let i = 0u64
+    while i < chars.len() {
+        if chars[i] != '%' {
+            result.push(std.text.from_scalar(chars[i]))
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= chars.len() {
+            result.push("%!(NOVERB)")
+            break
+        }
+
+        let flags = FmtFlags {}
+        // Parse flags
+        while i < chars.len() {
+            match chars[i] {
+                '+' => { flags.plus = true; i += 1 },
+                '-' => { flags.minus = true; i += 1 },
+                '#' => { flags.sharp = true; i += 1 },
+                ' ' => { flags.space = true; i += 1 },
+                '0' => { flags.zero = true; i += 1 },
+                _ => break,
+            }
+        }
+
+        let after_index = false
+        let bad_index = false
+        if fmt_parse_bracket_index(chars, mut i) is .Some((idx, ok)) {
+            reordered = true
+            after_index = true
+            if ok && idx <= vals.len() {
+                arg_num = idx - 1
+            } else {
+                bad_index = true
+            }
+        }
+
+        // Parse width (`*` or digits)
+        if i < chars.len() && chars[i] == '*' {
+            i += 1
+            if bad_index || arg_num >= vals.len() {
+                result.push("%!(BADWIDTH)")
+            } else {
+                match vals[arg_num] {
+                    .Int(w) => {
+                        if w < 0 {
+                            flags.minus = true
+                            let abs_w = (-w).to_u64()
+                            if abs_w > 65536 { fail .Limit }
+                            flags.width = .Some(abs_w)
+                        } else {
+                            let uw = w.to_u64()
+                            if uw > 65536 { fail .Limit }
+                            flags.width = .Some(uw)
+                        }
+                    },
+                    _ => result.push("%!(BADWIDTH)"),
+                }
+                arg_num += 1
+            }
+            after_index = false
+            bad_index = false
+        } else if !after_index {
+            if fmt_parse_number(chars, mut i)? is .Some(w) {
+                flags.width = .Some(w)
+            }
+        }
+
+        // Parse precision (`.`, optional `[n]`, then `*` or digits)
+        if i < chars.len() && chars[i] == '.' {
+            i += 1
+            let prec_after_index = false
+            let prec_bad_index = false
+            if fmt_parse_bracket_index(chars, mut i) is .Some((idx, ok)) {
+                reordered = true
+                prec_after_index = true
+                if ok && idx <= vals.len() {
+                    arg_num = idx - 1
+                } else {
+                    prec_bad_index = true
+                }
+            }
+            if i < chars.len() && chars[i] == '*' {
+                i += 1
+                if prec_bad_index || arg_num >= vals.len() {
+                    result.push("%!(BADPREC)")
+                } else {
+                    match vals[arg_num] {
+                        .Int(p) => {
+                            if p < 0 {
+                                result.push("%!(BADPREC)")
+                            } else {
+                                let up = p.to_u64()
+                                if up > 65536 { fail .Limit }
+                                flags.prec = .Some(up)
+                            }
+                        },
+                        _ => result.push("%!(BADPREC)"),
+                    }
+                    arg_num += 1
+                }
+            } else if !prec_after_index {
+                let p = fmt_parse_number(chars, mut i)? ?? 0
+                flags.prec = .Some(p)
+            }
+            after_index = false
+            bad_index = false
+        }
+
+        // Optional explicit index right before the verb
+        if !after_index && fmt_parse_bracket_index(chars, mut i) is .Some((idx, ok)) {
+            reordered = true
+            after_index = true
+            if ok && idx <= vals.len() {
+                arg_num = idx - 1
+            } else {
+                bad_index = true
+            }
+        }
+
+        if i >= chars.len() {
+            result.push("%!(NOVERB)")
+            break
+        }
+
+        let verb_ch = chars[i]
+        i += 1
+        if verb_ch == '%' {
+            result.push("%")
+        } else {
+            let verb = std.text.from_scalar(verb_ch)
+            if bad_index {
+                result.push("%!$verb(BADINDEX)")
+            } else if arg_num >= vals.len() {
+                result.push("%!$verb(MISSING)")
+            } else {
+                result.push(fmt_apply_verb(verb, vals[arg_num], flags))
+                arg_num += 1
+            }
+        }
+        if result.len() > 1048576 { fail .Limit }
+    }
+
+    if !reordered && arg_num < vals.len() {
+        result.push("%!(EXTRA ")
+        let first = true
+        while arg_num < vals.len() {
+            if !first { result.push(", ") }
+            let v = vals[arg_num]
+            result.push("${fmt_type_name(v, true)}=${fmt_default_text(v)}")
+            first = false
+            arg_num += 1
+        }
+        result.push(")")
+    }
+    if result.len() > 1048576 { fail .Limit }
+    .Some(string(result))
+}

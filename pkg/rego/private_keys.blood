@@ -89,20 +89,96 @@ priv fn private_ed(data: Vec<u8>, mut octets: DerRange, jwk: bool, mut remaining
     ParsedPrivate { value: string(std.enc.base64_str(seed.view_of(), .Standard)), public: key }
 }
 
+priv fn ec_curve_info(oid: str) -> (str, u64) fails { Error } {
+    match oid {
+        "1.2.840.10045.3.1.7" => ("P-256", 32),
+        "1.3.132.0.34" => ("P-384", 48),
+        "1.3.132.0.35" => ("P-521", 66),
+        _ => fail .UnsupportedX509(oid.clone()),
+    }
+}
+
+// RFC 5915 ECPrivateKey (SEC1 or wrapped in PKCS #8). Uses the encoded public
+// point so pure-Blood parsing never runs variable-time scalar multiplication on d.
+priv fn private_ec(data: Vec<u8>, mut seq: DerRange, outer_curve: Option<str>, jwk: bool, mut remaining: u64) -> ParsedPrivate fails { Error } {
+    let priv_range = der_take(data, mut seq, 4)?
+    let curve_oid = outer_curve.clone()
+    if seq.pos < seq.end && x509_tag(data, seq)? == 0xa0 {
+        let box0 = der_take(data, mut seq, 0xa0)?
+        let inner_oid = x509_oid(data, mut box0)?
+        x509_end(box0)?
+        if curve_oid is .Some(existing) && existing != inner_oid { fail .Format }
+        curve_oid = .Some(inner_oid)
+    }
+    let oid = curve_oid ?? fail .Format
+    let (crv_name, width) = ec_curve_info(oid)?
+    let priv_len = priv_range.end - priv_range.pos
+    if priv_len == 0 || priv_len > width { fail .Format }
+    let cost = width * 4
+    if remaining < cost { fail .Limit }
+    remaining -= cost
+
+    let d_bytes: Vec<u8> = []
+    for _ in priv_len..width { d_bytes.push(0) }
+    for i in priv_range.pos..priv_range.end { d_bytes.push(data[i]) }
+    let curve = ec_curve(width)?
+    let d = unsigned_big(d_bytes)?
+    if d.is_zero() || d >= curve.n { fail .Format }
+
+    if seq.pos >= seq.end || x509_tag(data, seq)? != 0xa1 {
+        fail .UnsupportedX509("EC private key without public key")
+    }
+    let box1 = der_take(data, mut seq, 0xa1)?
+    let bits = x509_bits(data, mut box1)?
+    x509_end(box1)?
+    x509_end(seq)?
+    if bits.end - bits.pos != 1 + 2 * width || data[bits.pos] != 4 { fail .Format }
+    let x_bytes = data.slice(bits.pos + 1, bits.pos + 1 + width)
+    let y_bytes = data.slice(bits.pos + 1 + width, bits.end)
+    let x = unsigned_big(x_bytes)?
+    let y = unsigned_big(y_bytes)?
+    if !ec_on_curve(EcPoint { x: x.clone(), y: y.clone() }, curve)? { fail .Format }
+
+    let pub_obj = std.json.object()
+    pub_obj.push("Curve", std.json.object().finish())
+    pub_obj.push("X", private_integer(x)?)
+    pub_obj.push("Y", private_integer(y)?)
+    let public = pub_obj.finish()
+
+    if jwk {
+        let out = std.json.object()
+        out.push("kty", string("EC"))
+        out.push("crv", string(crv_name))
+        out.push("x", string(std.enc.base64_str(x_bytes.view_of(), .UrlNoPad)))
+        out.push("y", string(std.enc.base64_str(y_bytes.view_of(), .UrlNoPad)))
+        out.push("d", string(std.enc.base64_str(d_bytes.view_of(), .UrlNoPad)))
+        return ParsedPrivate { value: out.finish(), public }
+    }
+    let out = std.json.object()
+    out.push("Curve", std.json.object().finish())
+    out.push("X", private_integer(x)?)
+    out.push("Y", private_integer(y)?)
+    out.push("D", private_integer(d)?)
+    ParsedPrivate { value: out.finish(), public }
+}
+
 priv fn private_der(data: Vec<u8>, label: str, jwk: bool, mut remaining: u64) -> ParsedPrivate fails { Error } {
     let root = DerRange { pos: 0, end: data.len() }
     let seq = der_take(data, mut root, 0x30)?
     x509_end(root)?
     let version = x509_uint(data, mut seq)?
     let tag = x509_tag(data, seq)?
-    if tag == 4 && version == 1 { fail .UnsupportedX509("EC private key") }
+    if tag == 4 && version == 1 {
+        if label == "PRIVATE KEY" || label == "RSA PRIVATE KEY" { fail .Format }
+        return private_ec(data, mut seq, .None, jwk, mut remaining)?
+    }
     if tag == 2 {
-        if label == "PRIVATE KEY" { fail .Format }
+        if label == "PRIVATE KEY" || label == "EC PRIVATE KEY" { fail .Format }
         if version == 1 { fail .UnsupportedX509("multi-prime RSA private key") }
         if version != 0 { fail .Format }
         return private_rsa(data, mut seq, jwk, mut remaining)?
     }
-    if version != 0 || label == "RSA PRIVATE KEY" { fail .Format }
+    if version != 0 || label == "RSA PRIVATE KEY" || label == "EC PRIVATE KEY" { fail .Format }
     let alg = der_take(data, mut seq, 0x30)?
     let oid = x509_oid(data, mut alg)?
     let inner = der_take(data, mut seq, 4)?
@@ -110,6 +186,15 @@ priv fn private_der(data: Vec<u8>, label: str, jwk: bool, mut remaining: u64) ->
     if oid == "1.3.101.112" {
         x509_end(alg)?
         return private_ed(data, mut inner, jwk, mut remaining)?
+    }
+    if oid == "1.2.840.10045.2.1" {
+        let curve_oid = x509_oid(data, mut alg)?
+        x509_end(alg)?
+        let ec_seq = der_take(data, mut inner, 0x30)?
+        x509_end(inner)?
+        let ec_version = x509_uint(data, mut ec_seq)?
+        if ec_version != 1 { fail .Format }
+        return private_ec(data, mut ec_seq, .Some(curve_oid), jwk, mut remaining)?
     }
     if oid != "1.2.840.113549.1.1.1" { fail .UnsupportedX509("private key algorithm") }
     if alg.pos < alg.end { x509_end(der_take(data, mut alg, 5)?)? }

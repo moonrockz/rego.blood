@@ -29,3 +29,45 @@ test "RSA signing is opt-in, budgeted and scoped to the current evaluation" {
     assert (try query(policy, path, input)) is .Err(.UnsupportedJwt("RS256"))
     assert (query(policy, "data.gate.mocked", input)? ?? .Null).as_str() == .Some("mock")
 }
+
+priv layer EchoSigner: RsaSigner {
+    fn sign(alg: str, jwk: std.json.Value, _message: str) -> Option<Vec<u8>> fails { Error } {
+        if string_field(jwk, "kid") == "reject" { return .None }
+        let len = match alg {
+            "PS256" | "PS384" | "PS512" => 256u64,
+            "ES256" => 64u64,
+            "ES384" => 96u64,
+            "ES512" => 132u64,
+            _ => fail .UnsupportedJwt(alg.clone()),
+        }
+        let out: Vec<u8> = []
+        for _ in 0..len { out.push(0x42) }
+        .Some(out)
+    }
+}
+
+test "PS* and ES* signing route through RsaSigner with signature-size checks and budgeting" {
+    let policy = compile(r#"package gate
+        signed := io.jwt.encode_sign({"alg": input.alg}, {"sub": "demo"}, input.key)
+    "#)?
+    let data = std.json.object().finish()
+    let strict = Options { strict_builtin_errors: true }
+    for alg in ["PS256", "PS384", "PS512", "ES256", "ES384", "ES512"] {
+        let req = std.json.Value.parse("{\"alg\":\"$alg\",\"key\":{\"kid\":\"ok\"}}")?
+        // Disabled by default without a signer layer.
+        assert (try query(policy, "data.gate.signed", req)) is .Err(.UnsupportedJwt(_))
+        provide { EchoSigner } {
+            let tok = evaluate_with_signer(policy, "data.gate.signed", .Some(req), data, Options {})? ?? .Null
+            let s = tok.as_str() ?? fail Error.Format
+            assert s.split(".").len() == 3
+        }
+    }
+    let bad_ec = std.json.Value.parse(r#"{"alg":"ES256","key":{"kid":"reject"}}"#)?
+    provide { EchoSigner } {
+        assert evaluate_with_signer(policy, "data.gate.signed", .Some(bad_ec.clone()), data, Options {})?.is_none()
+        let err = try evaluate_with_signer(policy, "data.gate.signed", .Some(bad_ec.clone()), data, strict)
+        assert err is .Err(.Evaluation { code: "eval_builtin_error", line: 2, .. })
+        let tight = Options { budget: 100 }
+        assert (try evaluate_with_signer(policy, "data.gate.signed", .Some(bad_ec), data, tight)) is .Err(.Limit)
+    }
+}

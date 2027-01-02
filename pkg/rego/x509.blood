@@ -1,11 +1,58 @@
 namespace rego
 
+// Parse RFC 4055 RSASSA-PSS-params matching Go's crypto/x509 rules:
+// SHA-256/384/512 with matching MGF1 hash, salt length == hash length, trailer 1.
+priv fn x509_pss_signature(data: Vec<u8>, mut alg: DerRange) -> u64 fails { Error } {
+    if alg.pos >= alg.end { return 0 }
+    let params = der_take(data, mut alg, 0x30)?
+    x509_end(alg)?
+    if params.pos >= params.end || x509_tag(data, params)? != 0xa0 { return 0 }
+    let hbox = der_take(data, mut params, 0xa0)?
+    let halg = der_take(data, mut hbox, 0x30)?
+    let hoid = x509_oid(data, mut halg)?
+    if halg.pos < halg.end { x509_end(der_take(data, mut halg, 5)?)? }
+    x509_end(halg)?
+    x509_end(hbox)?
+    let (code, expected_salt) = match hoid {
+        "2.16.840.1.101.3.4.2.1" => (13u64, 32u64),
+        "2.16.840.1.101.3.4.2.2" => (14u64, 48u64),
+        "2.16.840.1.101.3.4.2.3" => (15u64, 64u64),
+        _ => return 0,
+    }
+    if params.pos >= params.end || x509_tag(data, params)? != 0xa1 { return 0 }
+    let mbox = der_take(data, mut params, 0xa1)?
+    let malg = der_take(data, mut mbox, 0x30)?
+    if x509_oid(data, mut malg)? != "1.2.840.113549.1.1.8" { return 0 }
+    let mh = der_take(data, mut malg, 0x30)?
+    if x509_oid(data, mut mh)? != hoid { return 0 }
+    if mh.pos < mh.end { x509_end(der_take(data, mut mh, 5)?)? }
+    x509_end(mh)?
+    x509_end(malg)?
+    x509_end(mbox)?
+    if params.pos >= params.end || x509_tag(data, params)? != 0xa2 { return 0 }
+    let sbox = der_take(data, mut params, 0xa2)?
+    let salt = x509_uint(data, mut sbox)?
+    x509_end(sbox)?
+    if salt != expected_salt { return 0 }
+    if params.pos < params.end {
+        if x509_tag(data, params)? != 0xa3 { return 0 }
+        let tbox = der_take(data, mut params, 0xa3)?
+        let trailer = x509_uint(data, mut tbox)?
+        x509_end(tbox)?
+        if trailer != 1 { return 0 }
+    }
+    x509_end(params)?
+    code
+}
+
 // Parse only. None of these fields establish key ownership, certificate
 // validity, trust, or the authenticity of a request or certificate chain.
 priv fn x509_signature(data: Vec<u8>, mut alg: DerRange) -> u64 fails { Error } {
     let oid = x509_oid(data, mut alg)?
+    if oid == "1.2.840.113549.1.1.10" {
+        return x509_pss_signature(data, mut alg)?
+    }
     if alg.pos < alg.end {
-        if oid == "1.2.840.113549.1.1.10" { fail .UnsupportedX509("RSA-PSS parameters") }
         let tag = x509_tag(data, alg)?
         let _ = der_take(data, mut alg, tag)?
         x509_end(alg)?

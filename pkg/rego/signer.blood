@@ -1,7 +1,8 @@
 namespace rego
 
-/// Host-provided RSASSA-PKCS1-v1_5 signing. The message is the exact ASCII
-/// JWS signing input. Return the signature bytes, or None for an invalid key.
+/// Host-provided asymmetric JWS signing (`RS256`/`RS384`/`RS512`, `PS256`/`PS384`/`PS512`,
+/// and `ES256`/`ES384`/`ES512`). The message is the exact ASCII JWS signing input.
+/// Return the raw JWS signature bytes (fixed-width `r || s` for ECDSA), or None for an invalid key.
 /// Implementations must never include key material in errors.
 pub service RsaSigner {
     fn sign(alg: str, jwk: std.json.Value, message: str) -> Option<Vec<u8>> fails { Error };
@@ -23,5 +24,16 @@ priv fn rsa_sign(op: str, alg: str, key: std.json.Value, message: str, mut remai
     remaining -= cost
     let bytes = RsaSigner.sign(alg, key, message)? ?? fail bad_call(op, "invalid RSA signing key")
     if bytes.len() < 256 || bytes.len() > 512 { fail .UnsupportedJwt("RSA signature size") }
+    std.enc.base64_str(bytes.view_of(), .UrlNoPad)
+}
+
+priv fn ec_sign(op: str, alg: str, key: std.json.Value, message: str, mut remaining: u64) -> str needs { RsaSigner } fails { Error } {
+    let width = ec_width(alg)
+    if width == 0 { fail .UnsupportedJwt(alg.clone()) }
+    let cost = width * width * 8
+    if cost > remaining { fail .Limit }
+    remaining -= cost
+    let bytes = RsaSigner.sign(alg, key, message)? ?? fail bad_call(op, "invalid EC signing key")
+    if bytes.len() != 2 * width { fail .UnsupportedJwt("EC signature size") }
     std.enc.base64_str(bytes.view_of(), .UrlNoPad)
 }

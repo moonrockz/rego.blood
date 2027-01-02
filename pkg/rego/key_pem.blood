@@ -62,8 +62,7 @@ priv fn private_list(op: str, source: str, mut remaining: u64) -> std.json.Value
     }
     let keys: Vec<std.json.Value> = []
     for block in key_blocks(op, source, mut remaining)? {
-        if block.label == "EC PRIVATE KEY" { fail .UnsupportedX509("EC private key") }
-        if block.label != "RSA PRIVATE KEY" && block.label != "PRIVATE KEY" { continue }
+        if block.label != "RSA PRIVATE KEY" && block.label != "EC PRIVATE KEY" && block.label != "PRIVATE KEY" { continue }
         let key = private_der(block.bytes, block.label, jwk, mut remaining) catch {
             Error.Format => {
                 if block.bytes.len() <= 5 { fail bad_call(op, "asn1: syntax error: sequence truncated") }
@@ -108,7 +107,8 @@ priv fn tls_keypair(op: str, cert: str, key: str, mut remaining: u64) -> std.jso
             other => fail other,
         }
         let public = leaf.get("PublicKey") ?? fail .Format
-        if parsed.public.is_str() != public.is_str() || (public.is_object() && public.get_view("N").is_none()) {
+        if parsed.public.is_str() != public.is_str()
+            || (public.is_object() && (public.get_view("N").is_some() != parsed.public.get_view("N").is_some())) {
             fail bad_call(op, "tls: private key type does not match public key type")
         }
         if public != parsed.public { fail bad_call(op, "tls: private key does not match public key") }

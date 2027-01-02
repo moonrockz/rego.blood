@@ -48,9 +48,10 @@ priv fn cert_signature(child: std.json.Value, issuer: std.json.Value, mut remain
     let alg = match code {
         4 => "RS256", 5 => "RS384", 6 => "RS512",
         10 => "ES256", 11 => "ES384", 12 => "ES512",
+        13 => "PS256", 14 => "PS384", 15 => "PS512",
         _ => return false,
     }
-    let ec = code >= 10
+    let ec = code >= 10 && code <= 12
     if (ec && kind != 3) || (!ec && kind != 1) { return false }
     let spki = cert_bytes(issuer, "RawSubjectPublicKeyInfo")?
     let key = jwt_der(spki, false, ec)? ?? return false

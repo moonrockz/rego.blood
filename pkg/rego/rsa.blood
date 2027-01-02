@@ -103,6 +103,6 @@ priv fn rsa_check(op: str, key: RsaPublic, alg: str, digest: Vec<u8>, tag: Vec<u
     if result.bit_len() > bits { return false }
     let hex = result.to_str_radix(16)
     let em = std.enc.hex_decode_vec("${zeros(2 * width - hex.len())}$hex") ?? fail .Format
-    if pss { return rsa_pss(alg, op == "io.jwt.decode_verify", em, bits, digest)? }
+    if pss { return rsa_pss(alg, op == "io.jwt.decode_verify" || op == "crypto.x509.parse_and_verify_certificates", em, bits, digest)? }
     rsa_pkcs1(em, digest)?
 }

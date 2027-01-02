@@ -4,7 +4,7 @@ Package {
     caps: []
     deps: [Dep { name: "rego" }]
     ffi: Ffi {
-        symbols: ["rego_openssl_sign"]
+        symbols: ["rego_openssl_sign", "rego_openssl_pss_sign", "rego_openssl_ec_sign"]
         common: Link { c_sources: ["sign.c"], libs: ["crypto"] }
     }
 }

@@ -417,7 +417,7 @@ test "distinguish bad operands from a missing field" {
                 v.text(" (with 1-based source lines and module indices).")
             }
             signature(mut v, "evaluate_with_signer", "policy: Policy, query: str,\n    input: Option<std.json.Value>, data: std.json.Value, options: Options", "Option<std.json.Value>", true)
-            v.p { v => v.text("Use this entry point to supply a rego.RsaSigner for RS256, RS384 or RS512 JWTs. The native CLI supplies rego_openssl.Live. The standard evaluation functions use RsaSigner.Disabled. RSA signing is unavailable in the playground.") }
+            v.p { v => v.text("Use this entry point to supply a rego.RsaSigner for RS256/RS384/RS512, PS256/PS384/PS512 and ES256/ES384/ES512 JWTs. The eval example supplies rego_openssl.Live. The standard evaluation functions use RsaSigner.Disabled. Asymmetric RSA/ECDSA signing is unavailable in the playground.") }
             v.p { v => v.text("The service receives the algorithm, the selected private JWK and the exact ASCII signing input. Return the signature bytes or .None for a rejected key. Keep keys out of diagnostics. Use disposable keys only.") }
             v.p { v => v.text("After the quickstart, install the optional package at the same release tag. Native builds require the OpenSSL 3 or 4 headers and libcrypto. Grant FFI access only to the adapter.") }
             snippet(mut v, "Shell", "blood pkg add https://github.com/moonrockz/rego.blood.git \\\n  --tag $LIB_TAG --path pkg/rego_openssl --allow-ffi")

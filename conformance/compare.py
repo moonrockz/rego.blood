@@ -101,6 +101,38 @@ def rsa_signing_cases(binary, policy, path, pem):
                                check=True)
                 count += 1
 
+    # RSA-PSS signing (PS256/PS384/PS512) uses randomized salt; cross-verify
+    # Blood-signed tokens with both OPA and OpenSSL, and OPA-signed tokens with Blood.
+    pub_pem = public.read_text()
+    verify_policy = path.parent / "pss_verify.rego"
+    verify_policy.write_text("""package verify
+        ok := io.jwt.decode_verify(input.token, {"cert": input.pub, "alg": input.alg, "aud": "launch", "time": 1900000000000000000})[0]
+    """)
+    for alg in ("PS256", "PS384", "PS512"):
+        header = {"typ": "JWT", "alg": alg}
+        claims = {"sub": "lunar", "aud": ["launch"], "exp": 2000000000}
+        raw_header = json.dumps(header, indent=1)
+        raw_claims = json.dumps(claims, indent=2).replace("\n", "\r\n")
+        path.write_text(json.dumps(dict(header=header, claims=claims, key=jwk,
+                                        raw_header=raw_header, raw_claims=raw_claims,
+                                        raw_key=json.dumps(jwk))))
+        for name in ("token", "raw"):
+            token = json.loads(run(binary, policy, "data.signing." + name, path))
+            message, tag = token.rsplit(".", 1)
+            signature = path.parent / "signature.bin"
+            signature.write_bytes(base64.urlsafe_b64decode(tag + "=="))
+            subprocess.run(["openssl", "dgst", "-sha" + alg[2:],
+                            "-sigopt", "rsa_padding_mode:pss",
+                            "-sigopt", "rsa_pss_saltlen:digest",
+                            "-verify", public, "-signature", signature],
+                           input=message.encode(), capture_output=True, check=True)
+            vpath = path.parent / "verify_in.json"
+            vpath.write_text(json.dumps({"token": token, "pub": pub_pem, "alg": alg}))
+            assert json.loads(run("opa", "eval", "-f", "raw", "-i", vpath,
+                                  'io.jwt.decode_verify(input.token, {"cert": input.pub, "alg": input.alg, "aud": "launch", "time": 1900000000000000000})[0]')) is True
+            assert json.loads(run(binary, verify_policy, "data.verify.ok", vpath)) is True
+            count += 1
+
     # These checks exercise our adapter's rejection and redaction contract.
     # No partial or inconsistent CRT key may produce a token.
     for invalid in [dict(jwk, kty="oct"), dict(jwk, alg="RS384"), dict(jwk, oth=[]),
@@ -119,6 +151,105 @@ def rsa_signing_cases(binary, policy, path, pem):
                     f"{policy}:2: eval_builtin_error: io.jwt.encode_sign: invalid RSA signing key",
                     f"{policy}:2: eval_builtin_error: io.jwt.encode_sign: JWK algorithm mismatch"}):
             raise AssertionError("unexpected RSA signing diagnostic (redacted)")
+    return count
+
+
+def ec_signing_cases(binary, policy, path):
+    root = path.parent
+    policy.write_text("""package signing
+        token := io.jwt.encode_sign(input.header, input.claims, input.key)
+        raw := io.jwt.encode_sign_raw(input.raw_header, input.raw_claims, input.raw_key)
+    """)
+    verify_policy = root / "ec_verify.rego"
+    verify_policy.write_text("""package verify
+        ok := io.jwt.decode_verify(input.token, {"cert": input.pub, "alg": input.alg, "aud": "launch", "time": 1900000000000000000})[0]
+    """)
+    count = 0
+    for alg, curve in (("ES256", "prime256v1"), ("ES384", "secp384r1"), ("ES512", "secp521r1")):
+        sec1_path = root / f"{alg}_sec1.pem"
+        pkcs8_path = root / f"{alg}_pkcs8.pem"
+        pub_path = root / f"{alg}.pub"
+        subprocess.run(["openssl", "ecparam", "-name", curve, "-genkey", "-noout", "-out", sec1_path],
+                       check=True, stderr=subprocess.PIPE)
+        subprocess.run(["openssl", "pkcs8", "-topk8", "-nocrypt", "-in", sec1_path, "-out", pkcs8_path],
+                       check=True, stderr=subprocess.PIPE)
+        subprocess.run(["openssl", "pkey", "-in", sec1_path, "-pubout", "-out", pub_path],
+                       check=True, stderr=subprocess.PIPE)
+        sec1_pem = sec1_path.read_text()
+        pkcs8_pem = pkcs8_path.read_text()
+        pub_pem = pub_path.read_text()
+        cert = run("openssl", "req", "-new", "-x509", "-key", sec1_path, "-days", "1",
+                   "-subj", f"/CN={alg}.example.org") + "\n"
+
+        # Compare EC private key parsing (SEC1 + PKCS#8 + parse_keypair) against OPA
+        kp_policy = root / "ec_kp.rego"
+        kp_policy.write_text("""package eckp
+            keys := crypto.parse_private_keys(input)
+            jwk := crypto.x509.parse_rsa_private_key(input)
+            pair := crypto.x509.parse_keypair(input.cert, input.key)
+        """)
+        for pem_src in (sec1_pem, pkcs8_pem):
+            path.write_text(json.dumps(pem_src))
+            for name in ("keys", "jwk"):
+                compare(binary, kp_policy, f"data.eckp.{name}", path, redact=f"{alg} {name}")
+                count += 1
+            path.write_text(json.dumps({"cert": cert, "key": pem_src}))
+            compare(binary, kp_policy, "data.eckp.pair", path, redact=f"{alg} pair")
+            count += 1
+
+        path.write_text(json.dumps(sec1_pem))
+        jwk = json.loads(run(binary, kp_policy, "data.eckp.jwk", path))
+        header = {"typ": "JWT", "alg": alg}
+        claims = {"sub": "lunar", "aud": ["launch"], "exp": 2000000000}
+        raw_header = json.dumps(header, indent=1)
+        raw_claims = json.dumps(claims, indent=2)
+        path.write_text(json.dumps(dict(header=header, claims=claims, key=jwk,
+                                        raw_header=raw_header, raw_claims=raw_claims,
+                                        raw_key=json.dumps(jwk))))
+        for name in ("token", "raw"):
+            token = json.loads(run(binary, policy, "data.signing." + name, path))
+            vpath = root / "ec_verify_in.json"
+            vpath.write_text(json.dumps({"token": token, "pub": pub_pem, "alg": alg}))
+            assert json.loads(run("opa", "eval", "-f", "raw", "-i", vpath,
+                                  'io.jwt.decode_verify(input.token, {"cert": input.pub, "alg": input.alg, "aud": "launch", "time": 1900000000000000000})[0]')) is True
+            assert json.loads(run(binary, verify_policy, "data.verify.ok", vpath)) is True
+            count += 1
+
+        # Negative EC key checks with redacted strict diagnostics
+        if alg == "ES256":
+            wrong_d = base64.urlsafe_b64encode(b"\x00" * 31 + b"\x01").decode().rstrip("=")
+            for invalid in [dict(jwk, kty="RSA"), dict(jwk, crv="P-384"), dict(jwk, alg="ES384"),
+                            dict(jwk, use="enc"), dict(jwk, key_ops=["verify"]),
+                            dict(jwk, d=wrong_d), dict(jwk, d="AA")]:
+                path.write_text(json.dumps(dict(header={"alg": "ES256"}, claims={}, key=invalid)))
+                if run(binary, policy, "data.signing.token", path) != "undefined":
+                    raise AssertionError("invalid EC signing key accepted")
+                failure = subprocess.run([binary, "--strict-builtin-errors", policy, "data.signing.token", path],
+                                         capture_output=True, text=True, timeout=5)
+                if (failure.returncode != 1 or failure.stdout or
+                        failure.stderr.strip() not in {
+                            f"{policy}:2: eval_builtin_error: io.jwt.encode_sign: invalid EC signing key",
+                            f"{policy}:2: eval_builtin_error: io.jwt.encode_sign: JWK algorithm mismatch"}):
+                    raise AssertionError("unexpected EC signing diagnostic (redacted)")
+
+    # RSA-PSS signed X.509 certificate parsing & chain verification against OPA
+    pss_key = root / "pss_ca.pem"
+    pss_cert = root / "pss_ca.crt"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", pss_key],
+                   check=True, stderr=subprocess.PIPE)
+    subprocess.run(["openssl", "req", "-new", "-x509", "-key", pss_key, "-sha256",
+                    "-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:digest",
+                    "-out", pss_cert, "-days", "1", "-subj", "/CN=pss-ca.example.org"],
+                   check=True, stderr=subprocess.PIPE)
+    pss_policy = root / "pss_cert.rego"
+    pss_policy.write_text("""package psscert
+        alg := crypto.x509.parse_certificates(input)[0].SignatureAlgorithm
+        verified := crypto.x509.parse_and_verify_certificates(input)[0]
+    """)
+    path.write_text(json.dumps(pss_cert.read_text()))
+    compare(binary, pss_policy, "data.psscert.alg", path)
+    compare(binary, pss_policy, "data.psscert.verified", path)
+    count += 2
     return count
 
 
@@ -168,7 +299,7 @@ def key_cases(binary, policy, path):
         path.write_text(json.dumps(dict(cert=chain, key=private)))
         compare(binary, policy, "data.keyparse.pair", path, redact=f"key pair {i}")
         count += 1
-    return count + rsa_signing_cases(binary, policy, path, key)
+    return count + rsa_signing_cases(binary, policy, path, key) + ec_signing_cases(binary, policy, path)
 
 
 def host_cases(binary, policy, path):

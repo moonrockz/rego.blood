@@ -89,7 +89,8 @@ priv fn jwt_verify(op: str, parts: Vec<str>, key: str, alg: str, header: std.jso
 
 priv fn jwt_sign(op: str, alg: str, key: std.json.Value, message: str, mut remaining: u64) -> str needs { RsaSigner } fails { Error } {
     if key.get_view("alg").is_some() && string_field(key, "alg") != alg { fail bad_call(op, "JWK algorithm mismatch") }
-    if alg.starts_with("RS") { return rsa_sign(op, alg, key, message, mut remaining)? }
+    if rsa_algorithm(alg) { return rsa_sign(op, alg, key, message, mut remaining)? }
+    if ec_width(alg) > 0 { return ec_sign(op, alg, key, message, mut remaining)? }
     let data = std.bytes.of_str(message)
     if alg == "EdDSA" {
         let public = jwt_ed_key(op, key)?
@@ -139,8 +140,10 @@ priv fn jwt_encode(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> st
     check_document(doc, 0)?
     let alg = (doc.get("alg") ?? .Null).as_str() ?? fail bad_call(op, missing)
     match alg {
-        "HS256" | "HS384" | "HS512" | "EdDSA" | "RS256" | "RS384" | "RS512" => (),
-        "ES256" | "ES384" | "ES512" | "PS256" | "PS384" | "PS512" => fail .UnsupportedJwt(alg.clone()),
+        "HS256" | "HS384" | "HS512" | "EdDSA"
+        | "RS256" | "RS384" | "RS512"
+        | "PS256" | "PS384" | "PS512"
+        | "ES256" | "ES384" | "ES512" => (),
         _ => fail bad_call(op, "unknown JWS algorithm: $alg"),
     }
     let typ = (doc.get("typ") ?? .Null).as_str() ?? "JWT"

@@ -9,31 +9,50 @@ access or OPA binary.
 
 ## Quick start
 
-### 1. Install or build the native Blood CLI
+### 1. Install the native Blood CLI
 
-Download a prebuilt `rego-blood` release archive (Linux x86_64/arm64, macOS
-arm64, Windows x86_64—each bundles `rego-blood` and `engine.wasm`) from
-[GitHub Releases](https://github.com/moonrockz/rego.blood/releases), or build
-from the repository root with Blood 0.0.28, Clang and `wasm-ld` on `PATH`:
+Prebuilt `rego-blood` releases bundle the native CLI and `engine.wasm` for
+Linux (`x86_64`, `arm64`), macOS (`arm64`) and Windows (`x86_64`)—no Blood
+toolchain, Node.js or OpenSSL required.
+
+**With [mise](https://mise.jdx.dev/):**
+
+```sh
+mise use -g github:moonrockz/rego.blood
+```
+
+**With the installer script** (downloads the release archive, verifies
+SHA-256 and installs both `rego-blood` and `engine.wasm`):
+
+```sh
+# macOS / Linux (pass -s -- --alias rego to also create a 'rego' symlink)
+curl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://moonrockz.github.io/rego.blood/install.ps1 | iex
+```
+
+**Or build from source** (requires Blood 0.0.28, Clang and `wasm-ld`):
 
 ```sh
 blood build rego_cli.main --release -o rego-blood
 wasm/build.sh --engine-only
 ```
 
-Bundling runs in pure native Blood—no Node.js or OpenSSL required. The binary
-is named `rego-blood` to avoid clashing with other Rego CLI tools. To add a
-shorter alias safely (without overwriting unrelated binaries), run:
+The binary is named `rego-blood` to avoid clashing with other Rego CLI tools.
+To add a shorter alias safely (without overwriting unrelated binaries), run:
 
 ```sh
 rego-blood alias rego                 # symlink on Unix, rego.cmd on Windows
-rego-blood alias --shell rego         # or print a shell alias snippet
+rego-blood alias --shell rego         # print a shell alias (follows mise upgrades)
 rego-blood alias --remove rego        # remove a rego-blood alias
 ```
 
 Inside a checkout, `rego-blood build` builds `wasm/target/engine.wasm`
-automatically on first use. For standalone installs, keep `engine.wasm` beside
-`rego-blood` (aliases resolve through symlinks) or set `REGO_WASM_ENGINE`.
+automatically on first use. For manual installs, keep `engine.wasm` beside
+`rego-blood` (or in `../share/rego-blood/`) or set `REGO_WASM_ENGINE`.
 
 ### 2. Bundle a policy
 

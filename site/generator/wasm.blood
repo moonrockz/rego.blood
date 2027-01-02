@@ -29,39 +29,66 @@ priv fn wasm_guide(mut v: web.View<()>) {
                 }
             }
 
-            v.h2(id: "setup") { v => v.text("1. Install or build the CLI") }
+            v.h2(id: "setup") { v => v.text("1. Install the CLI") }
             v.p { v =>
-                v.text("Download a prebuilt ")
+                v.text("Prebuilt ")
                 v.code { v => v.text("rego-blood") }
-                v.text(" release archive (which bundles ")
-                v.code { v => v.text("rego-blood") }
-                v.text(" and ")
+                v.text(" releases bundle the native CLI and ")
                 v.code { v => v.text("engine.wasm") }
-                v.text(" for Linux x86_64/arm64, macOS arm64 and Windows x86_64) from ")
-                v.link("$REPO/releases") { v => v.text("GitHub Releases") }
-                v.text(", or build from a checkout with ")
+                v.text(" together for Linux (x86_64, arm64), macOS (arm64) and Windows (x86_64)—no Blood toolchain, Node.js or OpenSSL required.")
+            }
+            v.h3(id: "install-mise") { v => v.text("Install with mise") }
+            v.p { v =>
+                v.text("Install globally or pin in a project with ")
+                v.link("https://mise.jdx.dev/") { v => v.text("mise") }
+                v.text(":")
+            }
+            snippet(mut v, "Shell", "mise use -g github:moonrockz/rego.blood")
+            snippet(mut v, "mise.toml", "[tools]\n\"github:moonrockz/rego.blood\" = \"latest\"")
+            v.h3(id: "install-script") { v => v.text("Install with the installer script") }
+            v.p { v => v.text("Downloads the release archive for your platform, verifies its SHA-256 checksum and installs both the CLI and Wasm runtime:") }
+            snippet(mut v, "Shell", "curl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh")
+            snippet(mut v, "PowerShell", "irm https://moonrockz.github.io/rego.blood/install.ps1 | iex")
+            v.p { v =>
+                v.text("Pass ")
+                v.code { v => v.text("--alias rego") }
+                v.text(" (e.g. ")
+                v.code { v => v.text("... | sh -s -- --alias rego") }
+                v.text("), ")
+                v.code { v => v.text("--version v0.1.0") }
+                v.text(" or ")
+                v.code { v => v.text("--dir /path/to/bin") }
+                v.text(" to customize the install.")
+            }
+            v.h3(id: "install-alias") { v => v.text("Optional alias & building from source") }
+            v.p { v =>
+                v.text("The binary is named ")
+                v.code { v => v.text("rego-blood") }
+                v.text(" to avoid colliding with other Rego CLI tools. Create a safe alias (refuses to overwrite unrelated files) or print a shell alias that follows ")
+                v.code { v => v.text("mise") }
+                v.text(" version switches:")
+            }
+            snippet(mut v, "Shell", "rego-blood alias rego\n# or print a shell alias (recommended with mise):\nrego-blood alias --shell rego")
+            v.p { v =>
+                v.text("To build from a source checkout instead (requires ")
                 v.link("https://github.com/anomalyco/blood/releases/tag/v0.0.28") { v => v.text("Blood 0.0.28") }
                 v.text(", Clang and ")
                 v.code { v => v.text("wasm-ld") }
-                v.text(":")
+                v.text("):")
             }
             snippet(mut v, "Shell", "blood build rego_cli.main --release -o rego-blood\nwasm/build.sh --engine-only")
             v.p { v =>
-                v.text("Bundling runs in pure native Blood—no Node.js or OpenSSL required. The binary is named ")
-                v.code { v => v.text("rego-blood") }
-                v.text(" to avoid colliding with other Rego tools. If you prefer a shorter name, create a safe alias (it refuses to overwrite unrelated files):")
-            }
-            snippet(mut v, "Shell", "rego-blood alias rego\n# or print a shell alias instead:\nrego-blood alias --shell rego")
-            v.p { v =>
                 v.text("Inside a repo checkout, ")
                 v.code { v => v.text("rego-blood build") }
-                v.text(" automatically builds ")
+                v.text(" builds ")
                 v.code { v => v.text("wasm/target/engine.wasm") }
-                v.text(" on first use. For standalone installs, keep ")
+                v.text(" automatically on first use. For manual installs, keep ")
                 v.code { v => v.text("engine.wasm") }
                 v.text(" beside ")
                 v.code { v => v.text("rego-blood") }
-                v.text(" (aliases follow symlinks automatically) or set ")
+                v.text(" (or in ")
+                v.code { v => v.text("../share/rego-blood/") }
+                v.text(") or set ")
                 v.code { v => v.text("REGO_WASM_ENGINE") }
                 v.text(".")
             }

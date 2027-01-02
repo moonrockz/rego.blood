@@ -188,6 +188,18 @@ jobs:
           mkdir -p release-out
           tar -C "$RUNNER_TEMP" -czf "release-out/${pkg_name}.tar.gz" "$pkg_name"
 
+          # Verify cli/install.sh installs rego-blood + ../share/rego-blood/engine.wasm
+          # and that the created alias works from a clean directory.
+          inst="$RUNNER_TEMP/installed"
+          sh cli/install.sh --from-archive "release-out/${pkg_name}.tar.gz" --dir "$inst/bin" --alias rego
+          test -f "$inst/share/rego-blood/engine.wasm"
+          (
+            cd "$smoke"
+            "$inst/bin/rego" build -e workload/allow -o "$smoke/installed.wasm" "$repo/examples/workload.rego"
+            inst_inspect="$("$inst/bin/rego" inspect "$smoke/installed.wasm")"
+            printf '%s\n' "$inst_inspect" | grep -q "OPA Wasm ABI: 1.3"
+          )
+
       - name: Build, smoke test and package (Windows)
         if: ${{ matrix.windows }}
         shell: pwsh
@@ -231,6 +243,60 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path "release-out" | Out-Null
           Compress-Archive -Path $stage -DestinationPath "release-out\${pkgName}.zip" -Force
+
+          # Verify cli/install.ps1 installs rego-blood.exe + engine.wasm and alias shim.
+          $inst = Join-Path $env:RUNNER_TEMP "installed"
+          & .\cli\install.ps1 -FromArchive "release-out\${pkgName}.zip" -InstallDir $inst -Alias rego
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 failed" }
+          Push-Location $smoke
+          try {
+            $instWasm = Join-Path $smoke "installed.wasm"
+            & (Join-Path $inst "rego.cmd") build -e workload/allow -o $instWasm (Join-Path $repo "examples\workload.rego")
+            if ($LASTEXITCODE -ne 0) { throw "installed rego.cmd build failed" }
+          } finally {
+            Pop-Location
+          }
+
+      - uses: jdx/mise-action@186c1e6956aee58542de6e7351b962c1cfdb5f59 # v5.9.0
+        if: ${{ matrix.target == 'linux-x86_64' }}
+        with:
+          version: 2026.12.4
+
+      - name: Verify mise archive install layout (linux-x86_64)
+        if: ${{ matrix.target == 'linux-x86_64' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_name="rego-blood-${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          python3 - "$PWD/release-out/${pkg_name}.tar.gz" "$PWD/examples/workload.rego" <<'PY'
+          import http.server, os, pathlib, socketserver, subprocess, sys, tempfile, threading
+          archive = pathlib.Path(sys.argv[1]).resolve()
+          policy = pathlib.Path(sys.argv[2]).resolve()
+          with tempfile.TemporaryDirectory() as tmp:
+              t = pathlib.Path(tmp)
+              handler = lambda *a, **kw: http.server.SimpleHTTPRequestHandler(*a, directory=str(archive.parent), **kw)
+              httpd = socketserver.TCPServer(("127.0.0.1", 0), handler)
+              port = httpd.server_address[1]
+              threading.Thread(target=httpd.serve_forever, daemon=True).start()
+              try:
+                  env = os.environ.copy()
+                  env["MISE_DATA_DIR"] = str(t / "data")
+                  env["MISE_CACHE_DIR"] = str(t / "cache")
+                  env["MISE_CONFIG_DIR"] = str(t / "config")
+                  spec = f"http:rego-blood[url=http://127.0.0.1:{port}/{archive.name}]@0.1.0"
+                  out_wasm = t / "mise-policy.wasm"
+                  subprocess.run(
+                      ["mise", "x", spec, "--", "rego-blood", "build", "-e", "workload/allow", "-o", str(out_wasm), str(policy)],
+                      cwd=str(t), env=env, check=True,
+                  )
+                  inspect = subprocess.run(
+                      ["mise", "x", spec, "--", "rego-blood", "inspect", str(out_wasm)],
+                      cwd=str(t), env=env, check=True, capture_output=True, text=True,
+                  )
+                  assert "OPA Wasm ABI: 1.3" in inspect.stdout, inspect.stdout
+              finally:
+                  httpd.shutdown()
+          PY
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

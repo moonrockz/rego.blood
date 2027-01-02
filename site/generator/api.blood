@@ -326,15 +326,16 @@ test "distinguish bad operands from a missing field" {
             language(mut v)
             v.h2(id: "cli") { v => v.text("Native CLI") }
             v.p { v =>
-                v.text("Download a prebuilt ")
+                v.text("Install the prebuilt ")
                 v.code { v => v.text("rego-blood") }
-                v.text(" release archive (Linux x86_64/arm64, macOS arm64, Windows x86_64) from ")
-                v.link("$REPO/releases") { v => v.text("GitHub Releases") }
-                v.text(", or build the native Blood CLI (")
-                v.code { v => v.text("rego_cli") }
-                v.text(") from source—no OpenSSL or Node.js required:")
+                v.text(" CLI (Linux x86_64/arm64, macOS arm64, Windows x86_64) with ")
+                v.link("https://mise.jdx.dev/") { v => v.text("mise") }
+                v.text(" or the installer script—no Blood toolchain, OpenSSL or Node.js required:")
             }
-            snippet(mut v, "Shell", "blood build rego_cli.main --release -o rego-blood\n./rego-blood check examples/workload.rego\n./rego-blood eval -i examples/workload.json data.workload.allow examples/workload.rego\n./rego-blood build -e workload/allow -o policy.wasm examples/workload.rego\n./rego-blood inspect policy.wasm")
+            snippet(mut v, "Shell", "mise use -g github:moonrockz/rego.blood\n# or via installer script (macOS/Linux):\ncurl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh")
+            snippet(mut v, "PowerShell", "irm https://moonrockz.github.io/rego.blood/install.ps1 | iex")
+            v.p { v => v.text("Run checks, evaluate queries or compile OPA Wasm modules:") }
+            snippet(mut v, "Shell", "rego-blood check examples/workload.rego\nrego-blood eval -i examples/workload.json data.workload.allow examples/workload.rego\nrego-blood build -e workload/allow -o policy.wasm examples/workload.rego\nrego-blood inspect policy.wasm")
             v.p { v =>
                 v.text("The binary is named ")
                 v.code { v => v.text("rego-blood") }

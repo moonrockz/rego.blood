@@ -117,3 +117,5 @@ if __name__ == "__main__":
     check_inventory(api, builtins)
     run_examples([quickstart, wasm, api, builtins])
     assert "playground.wasm" not in (WWW / "wasm/index.html").read_text()
+    assert (WWW / "install.sh").read_text().startswith("#!/bin/sh\n")
+    assert "rego-blood.exe" in (WWW / "install.ps1").read_text()

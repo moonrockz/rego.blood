@@ -25,7 +25,7 @@ priv fn snippet(mut v: web.View<()>, label: str, code: str) {
             else if label.ends_with(".json") { "json" }
             else if label.ends_with(".mjs") || label.ends_with(".js") { "js" }
             else if label.ends_with(".java") { "java" }
-            else if label == "Shell" { "shell" } else { "blood" }
+            else if label == "Shell" || label == "PowerShell" || label == "mise.toml" { "shell" } else { "blood" }
         v.pre { v =>
             let language_class = "language-$lang"
             v.el("code", class: language_class) { v =>
@@ -66,15 +66,33 @@ test "only reviewers may approve" {
 }"##)
         snippet(mut v, "Shell", "blood --frozen test")
         v.p { v => v.text("The second request has no roles. Its membership check cannot succeed, so the default produces false. Remove the default and the result becomes undefined.") }
-        v.h2 { v => v.text("3. Try a policy file") }
-        v.p { v => v.text("From a checkout of rego.blood, run the example CLI. This time the role permissions live in a separate JSON document.") }
-        snippet(mut v, "Shell", "blood run eval.main -- examples/gate.rego data.host.gate.allow \\\n  examples/request.json examples/permissions.json")
-        v.p { v => v.text("Expect true. Remove analyst from the request and run it again. The reader role alone cannot run compare.") }
+        v.h2 { v => v.text("3. Install the native CLI") }
         v.p { v =>
-            v.text("Need to run Rego from JavaScript, Java or another OPA Wasm SDK? Follow the ")
-            v.link("$ROOT/wasm/") { v => v.text("OPA Wasm guide") }
-            v.text(" to compile a standalone ")
+            v.text("Use the standalone ")
+            v.code { v => v.text("rego-blood") }
+            v.text(" CLI to check policies, evaluate queries or compile OPA Wasm ")
             v.code { v => v.text("policy.wasm") }
+            v.text(" modules—no Blood toolchain, Node.js or OpenSSL required. Install with ")
+            v.link("https://mise.jdx.dev/") { v => v.text("mise") }
+            v.text(" (Linux, macOS, Windows):")
+        }
+        snippet(mut v, "Shell", "mise use -g github:moonrockz/rego.blood")
+        v.p { v => v.text("Or use the installer script:") }
+        snippet(mut v, "Shell", "curl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh")
+        snippet(mut v, "PowerShell", "irm https://moonrockz.github.io/rego.blood/install.ps1 | iex")
+        v.p { v =>
+            v.text("Want the shorter ")
+            v.code { v => v.text("rego") }
+            v.text(" command? Run ")
+            v.code { v => v.text("rego-blood alias rego") }
+            v.text(" (or ")
+            v.code { v => v.text("rego-blood alias --shell rego") }
+            v.text(" for a shell alias that follows mise upgrades). Then run a policy:")
+        }
+        snippet(mut v, "Shell", "rego-blood eval -i examples/request.json -d examples/permissions.json \\\n  data.host.gate.allow examples/gate.rego")
+        v.p { v =>
+            v.text("Expect true. Remove analyst from the request and run it again. The reader role alone cannot run compare. Ready to compile policies to WebAssembly? Follow the ")
+            v.link("$ROOT/wasm/") { v => v.text("OPA Wasm guide") }
             v.text(".")
         }
         v.link("$ROOT/reference/", class: "btn primary") { v => v.text("Read the API reference →") }

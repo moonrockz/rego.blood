@@ -332,8 +332,8 @@ test "distinguish bad operands from a missing field" {
                 v.link("https://mise.jdx.dev/") { v => v.text("mise") }
                 v.text(" or the installer script—no Blood toolchain, OpenSSL or Node.js required:")
             }
-            snippet(mut v, "Shell", "mise use -g github:moonrockz/rego.blood\n# or via installer script (macOS/Linux):\ncurl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh")
-            snippet(mut v, "PowerShell", "irm https://moonrockz.github.io/rego.blood/install.ps1 | iex")
+            snippet(mut v, "Shell", "mise use -g github:moonrockz/rego.blood\n# or download and run the installer script (macOS/Linux):\ncurl -fsSL https://moonrockz.github.io/rego.blood/install.sh -o install.sh\nsh install.sh")
+            snippet(mut v, "PowerShell", "irm https://moonrockz.github.io/rego.blood/install.ps1 -OutFile install.ps1\n.\\install.ps1")
             v.p { v => v.text("Run checks, evaluate queries or compile OPA Wasm modules:") }
             snippet(mut v, "Shell", "rego-blood check examples/workload.rego\nrego-blood eval -i examples/workload.json data.workload.allow examples/workload.rego\nrego-blood build -e workload/allow -o policy.wasm examples/workload.rego\nrego-blood inspect policy.wasm")
             v.p { v =>

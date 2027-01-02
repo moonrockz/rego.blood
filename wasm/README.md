@@ -25,13 +25,15 @@ mise use -g github:moonrockz/rego.blood
 SHA-256 and installs both `rego-blood` and `engine.wasm`):
 
 ```sh
-# macOS / Linux (pass -s -- --alias rego to also create a 'rego' symlink)
-curl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh
+# macOS / Linux (pass --alias rego to also create a 'rego' symlink)
+curl -fsSL https://moonrockz.github.io/rego.blood/install.sh -o install.sh
+sh install.sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://moonrockz.github.io/rego.blood/install.ps1 | iex
+irm https://moonrockz.github.io/rego.blood/install.ps1 -OutFile install.ps1
+.\install.ps1
 ```
 
 **Or build from source** (requires Blood 0.0.30, Clang and `wasm-ld`):

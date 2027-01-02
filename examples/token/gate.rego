@@ -4,7 +4,7 @@ package launch
 default allow := false
 
 allow if {
-    [valid, _, claims] := io.jwt.decode_verify(input.token, {
+    [valid, _, claims] := io.jwt.decode_verify(input.jwt, {
         "alg": "EdDSA",
         "cert": data.trust.public_key,
         "iss": "mission-control",

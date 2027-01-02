@@ -47,13 +47,13 @@ priv fn wasm_guide(mut v: web.View<()>) {
             snippet(mut v, "mise.toml", "[tools]\n\"github:moonrockz/rego.blood\" = \"latest\"")
             v.h3(id: "install-script") { v => v.text("Install with the installer script") }
             v.p { v => v.text("Downloads the release archive for your platform, verifies its SHA-256 checksum and installs both the CLI and Wasm runtime:") }
-            snippet(mut v, "Shell", "curl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh")
-            snippet(mut v, "PowerShell", "irm https://moonrockz.github.io/rego.blood/install.ps1 | iex")
+            snippet(mut v, "Shell", "curl -fsSL https://moonrockz.github.io/rego.blood/install.sh -o install.sh\nsh install.sh")
+            snippet(mut v, "PowerShell", "irm https://moonrockz.github.io/rego.blood/install.ps1 -OutFile install.ps1\n.\\install.ps1")
             v.p { v =>
                 v.text("Pass ")
                 v.code { v => v.text("--alias rego") }
-                v.text(" (e.g. ")
-                v.code { v => v.text("... | sh -s -- --alias rego") }
+                v.text(" (for example ")
+                v.code { v => v.text("sh install.sh --alias rego") }
                 v.text("), ")
                 v.code { v => v.text("--version $LIB_TAG") }
                 v.text(" or ")

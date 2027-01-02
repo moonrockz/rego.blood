@@ -51,6 +51,9 @@ jobs:
               ("pkg/rego_openssl/package.blood", r'version:\s*"([^"]+)"'),
               ("cli/package.blood", r'version:\s*"([^"]+)"'),
               ("examples/eval/package.blood", r'version:\s*"([^"]+)"'),
+              ("wasm/package.blood", r'version:\s*"([^"]+)"'),
+              ("site/generator/package.blood", r'version:\s*"([^"]+)"'),
+              ("site/playground/package.blood", r'version:\s*"([^"]+)"'),
               ("cli/main.blood", r'priv const VERSION: str = "([^"]+)"'),
               ("site/generator/docs.blood", r'priv const LIB_TAG: str = "v([^"]+)"'),
           ]

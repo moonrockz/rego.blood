@@ -80,8 +80,8 @@ test "only reviewers may approve" {
         }
         snippet(mut v, "Shell", "mise use -g github:moonrockz/rego.blood")
         v.p { v => v.text("Or use the installer script:") }
-        snippet(mut v, "Shell", "curl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh")
-        snippet(mut v, "PowerShell", "irm https://moonrockz.github.io/rego.blood/install.ps1 | iex")
+        snippet(mut v, "Shell", "curl -fsSL https://moonrockz.github.io/rego.blood/install.sh -o install.sh\nsh install.sh")
+        snippet(mut v, "PowerShell", "irm https://moonrockz.github.io/rego.blood/install.ps1 -OutFile install.ps1\n.\\install.ps1")
         v.p { v =>
             v.text("Want the shorter ")
             v.code { v => v.text("rego") }

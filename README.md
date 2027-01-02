@@ -193,12 +193,14 @@ Blood toolchain, Node.js or OpenSSL required):
 mise use -g github:moonrockz/rego.blood
 
 # Or with the installer script (macOS / Linux)
-curl -fsSL https://moonrockz.github.io/rego.blood/install.sh | sh
+curl -fsSL https://moonrockz.github.io/rego.blood/install.sh -o install.sh
+sh install.sh
 ```
 
 ```powershell
 # Windows (PowerShell)
-irm https://moonrockz.github.io/rego.blood/install.ps1 | iex
+irm https://moonrockz.github.io/rego.blood/install.ps1 -OutFile install.ps1
+.\install.ps1
 ```
 
 Or build from source with Blood 0.0.30, Clang and `wasm-ld`:

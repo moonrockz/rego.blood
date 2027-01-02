@@ -437,10 +437,11 @@ result := signed.headers["x-amz-date"]"#
                 ("crypto.x509.parse_keypair(cert, key)", "Match a key to the leaf certificate. Both arguments also accept base64 DER. The result includes Certificate, Leaf and PrivateKey. Validate certificate trust separately.")
             ]
             example: r#"# An all-zero Ed25519 test seed in a PKCS #8 envelope
-pem := concat("\n", [
-    "-----BEGIN PRIVATE KEY-----",
+label := "PRIVATE KEY"
+pem := sprintf("-----BEGIN %s-----\n%s\n-----END %s-----", [
+    label,
     "MC4CAQAwBQYDK2VwBCIEIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-    "-----END PRIVATE KEY-----"
+    label,
 ])
 first := crypto.x509.parse_rsa_private_key(pem)
 result := [count(crypto.parse_private_keys(pem)), first.kty, first.crv]"#

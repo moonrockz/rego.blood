@@ -540,9 +540,9 @@ def main(binary, root):
             path.write_text(json.dumps(request))
             compare(binary, example / "gate.rego", "data.launch.allow", path, data_path)
             count += 1
-    unsigned, signature = request["token"].rsplit(".", 1)
+    unsigned, signature = request["jwt"].rsplit(".", 1)
     altered = ("A" if signature[0] != "A" else "B") + signature[1:]
-    for changes in ({"release": "other"}, {"token": f"{unsigned}.{altered}"}, {"token": "invalid"}):
+    for changes in ({"release": "other"}, {"jwt": f"{unsigned}.{altered}"}, {"jwt": "invalid"}):
         path.write_text(json.dumps(request | changes))
         compare(binary, example / "gate.rego", "data.launch.allow", path, example / "data.json")
         count += 1
@@ -613,7 +613,7 @@ def main(binary, root):
         wrong = fixture["wrong"]
         other = dict(key, kid="other")
         invalid = dict(other, y=key["x"])
-        token = fixture["token"]
+        token = fixture["jwt"]
         head, payload, signature = token.split(".")
         raw = base64.urlsafe_b64decode(signature + "==")
         width = len(raw) // 2

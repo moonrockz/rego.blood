@@ -32,8 +32,8 @@ priv fn static_signature(op: str) -> Vec<str> {
         "semver.is_valid" => ["boolean", "any"],
         "equal" | "gt" | "gte" | "lt" | "lte" | "neq" => ["boolean", "any", "any"],
         "object.subset" => ["boolean", "array|object|set", "array|object|set"],
-        "base64.is_valid" | "json.is_valid" | "net.cidr_is_valid" | "regex.is_valid" | "uri.is_valid" |
-        "yaml.is_valid" => ["boolean", "string"],
+        "base64.is_valid" | "json.is_valid" | "net.cidr_is_valid" | "regex.is_valid" | "trace" |
+        "uri.is_valid" | "yaml.is_valid" => ["boolean", "string"],
         "glob.match" => ["boolean", "string", "null|array:string", "string"],
         "contains" | "crypto.hmac.equal" | "endswith" | "io.jwt.verify_eddsa" | "io.jwt.verify_es256" |
         "io.jwt.verify_es384" | "io.jwt.verify_es512" | "io.jwt.verify_hs256" | "io.jwt.verify_hs384" |

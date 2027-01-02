@@ -199,6 +199,49 @@ test "JSON schema checks absent branches and returns nested field diagnostics" {
     assert (try evaluate(policy, "data.p.checked", doc, std.json.Value.parse("{}")?, 12)) is .Err(.Limit)
 }
 
+test "JSON schema supports local refs, combinators, conditionals and property constraints" {
+    let policy = compile(r##"package p
+        ok if {
+            json.match_schema({"name": "ada", "age": 30}, {
+                "$defs": {"nonempty": {"type": "string", "minLength": 1}},
+                "type": "object",
+                "properties": {"name": {"$ref": "#/$defs/nonempty"}, "age": {"type": "integer", "multipleOf": 5}},
+                "required": ["name"]
+            })[0]
+            not json.match_schema({"name": ""}, {
+                "definitions": {"nonempty": {"type": "string", "minLength": 1}},
+                "properties": {"name": {"$ref": "#/definitions/nonempty"}}
+            })[0]
+            json.match_schema({"v": 6}, {"properties": {"v": {"allOf": [{"type": "integer"}, {"minimum": 5}, {"maximum": 10}]}}})[0]
+            not json.match_schema({"v": 12}, {"properties": {"v": {"allOf": [{"type": "integer"}, {"minimum": 5}, {"maximum": 10}]}}})[0]
+            json.match_schema({"v": "hi"}, {"properties": {"v": {"anyOf": [{"type": "integer"}, {"type": "string"}]}}})[0]
+            not json.match_schema({"v": true}, {"properties": {"v": {"anyOf": [{"type": "integer"}, {"type": "string"}]}}})[0]
+            json.match_schema({"v": 10}, {"properties": {"v": {"oneOf": [{"multipleOf": 5}, {"multipleOf": 3}]}}})[0]
+            not json.match_schema({"v": 15}, {"properties": {"v": {"oneOf": [{"multipleOf": 5}, {"multipleOf": 3}]}}})[0]
+            json.match_schema({"v": "ok"}, {"properties": {"v": {"not": {"type": "integer"}}}})[0]
+            not json.match_schema({"v": 5}, {"properties": {"v": {"not": {"type": "integer"}}}})[0]
+            json.match_schema({"kind": "num", "val": 1}, {
+                "if": {"properties": {"kind": {"const": "num"}}},
+                "then": {"properties": {"val": {"type": "number"}}},
+                "else": {"properties": {"val": {"type": "string"}}}
+            })[0]
+            not json.match_schema({"kind": "num", "val": "bad"}, {
+                "if": {"properties": {"kind": {"const": "num"}}},
+                "then": {"properties": {"val": {"type": "number"}}},
+                "else": {"properties": {"val": {"type": "string"}}}
+            })[0]
+            json.match_schema({"arr": [1, "two", 3]}, {"properties": {"arr": {"contains": {"type": "string"}}}})[0]
+            not json.match_schema({"arr": [1, 2, 3]}, {"properties": {"arr": {"contains": {"type": "string"}}}})[0]
+            json.match_schema({"a_1": 1, "b_2": 2}, {"propertyNames": {"pattern": "^[a-z]_[0-9]$"}})[0]
+            json.match_schema({"a": 1, "b": 2}, {"dependentRequired": {"a": ["b"]}})[0]
+            not json.match_schema({"a": 1}, {"dependentRequired": {"a": ["b"]}})[0]
+            json.match_schema({"x_1": 10, "y_2": "ok"}, {"patternProperties": {"^x_": {"type": "integer"}, "^y_": {"type": "string"}}, "additionalProperties": false})[0]
+            not json.verify_schema({"$ref": "#/$defs/missing"})[0]
+        }
+    "##)?
+    assert (query(policy, "data.p.ok", .Null)? ?? .Null).as_bool() == .Some(true)
+}
+
 test "lookup returns sets of normalized literals and confines hostname overrides to a statement" {
     let policy = compile(r#"package p
         ips := net.lookup_ip_addr(input)
@@ -221,6 +264,29 @@ test "template ranges scope variables and distinguish index zero from data zero"
     let missing = string("{{with .unknown}}hidden{{else}}{{.tag}}:{{.unknown}}{{end}}")
     assert (query(policy, "data.p.result", missing)? ?? .Null).as_str() == .Some("ok:<undefined>")
     assert query(policy, "data.p.result", string("{{if .missing}}"))?.is_none()
-    assert (try query(policy, "data.p.result", string("{{.tag | printf}}"))) is .Err(.UnsupportedTemplate(_))
+    assert (try query(policy, "data.p.result", string("{{define \"x\"}}hi{{end}}"))) is .Err(.UnsupportedTemplate(_))
     assert (try evaluate(policy, "data.p.result", nested, std.json.Value.parse("{}")?, 12)) is .Err(.Limit)
+}
+
+test "Go templates support pipelines, variables, else-if and built-in functions" {
+    let policy = compile(r#"package p
+        ok if {
+            strings.render_template("{{.tag | printf \"%s!\"}}", {"tag": "v1"}) == "v1!"
+            strings.render_template("{{.items | len}}", {"items": [1, 2, 3]}) == "3"
+            strings.render_template("{{index .items 1}}", {"items": ["a", "b", "c"]}) == "b"
+            strings.render_template("{{index .m \"k\"}}", {"m": {"k": 42}}) == "42"
+            strings.render_template("{{slice .items 1 3 | len}}", {"items": [10, 20, 30, 40]}) == "2"
+            strings.render_template("{{if and .a (not .b)}}yes{{else if .c}}maybe{{else}}no{{end}}", {"a": true, "b": false, "c": false}) == "yes"
+            strings.render_template("{{if and .a (not .b)}}yes{{else if .c}}maybe{{else}}no{{end}}", {"a": false, "b": false, "c": true}) == "maybe"
+            strings.render_template("{{if and .a (not .b)}}yes{{else if .c}}maybe{{else}}no{{end}}", {"a": false, "b": false, "c": false}) == "no"
+            strings.render_template("{{if eq .role \"admin\"}}ok{{else}}deny{{end}}", {"role": "admin"}) == "ok"
+            strings.render_template("{{if lt (len .items) 5}}small{{end}}", {"items": [1, 2]}) == "small"
+            strings.render_template("{{$x := .name}}hi {{$x}}", {"name": "ada"}) == "hi ada"
+            strings.render_template("{{print \"a\" \"b\" 1}}", {}) == "ab1"
+            strings.render_template("{{.s | urlquery}}", {"s": "a b&c"}) == "a+b%26c"
+            strings.render_template("{{.s | html}}", {"s": "<a&\"b\">"}) == "&lt;a&amp;&#34;b&#34;&gt;"
+            strings.render_template("{{with $v := .user}}{{$v}}{{end}}", {"user": "grace"}) == "grace"
+        }
+    "#)?
+    assert (query(policy, "data.p.ok", .Null)? ?? .Null).as_bool() == .Some(true)
 }

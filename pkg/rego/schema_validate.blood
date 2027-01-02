@@ -7,6 +7,18 @@ priv fn schema_issue(field: str, kind: str, desc: str, mut errors: Vec<std.json.
     errors.push(.Object { keys: names.items, values: values.items })
 }
 
+priv fn decimal_is_multiple(value: std.json.Value, divisor: std.json.Value) -> bool {
+    let a = decimal_value(value)
+    let b = decimal_value(divisor)
+    if b.digits == "0" { return false }
+    let scale = std.num.min(a.power, b.power)
+    let ca = (try coefficient(a, scale)).ok() ?? return false
+    let cb = (try coefficient(b, scale)).ok() ?? return false
+    if cb.is_zero() { return false }
+    let rem = ca.rem(cb) ?? return false
+    rem.is_zero()
+}
+
 priv fn schema_bounds(value: std.json.Value, schema: std.json.Value, field: str, mut errors: Vec<std.json.Value>, mut remaining: u64) fails { Error } {
     let measured = std.json.Value.Null
     let limits: Vec<(str, str, str)> = []
@@ -16,6 +28,9 @@ priv fn schema_bounds(value: std.json.Value, schema: std.json.Value, field: str,
                   ("exclusiveMinimum", "number_gt", "Must be greater than"),
                   ("maximum", "number_lte", "Must be less than or equal to"),
                   ("exclusiveMaximum", "number_lt", "Must be less than")]
+        if schema.get_view("multipleOf") is .Some(divisor) && !decimal_is_multiple(value, divisor) {
+            schema_issue(field, "multiple_of", "Must be a multiple of ${divisor.encode()}", mut errors, mut remaining)?
+        }
     } else if value.as_str() is .Some(text) {
         charge_bytes(text.len(), mut remaining)?
         let length = 0u64
@@ -43,23 +58,46 @@ priv fn schema_bounds(value: std.json.Value, schema: std.json.Value, field: str,
     }
 }
 
-priv fn schema_object(doc: std.json.Value, schema: std.json.Value, field: str, depth: u64, mut errors: Vec<std.json.Value>, mut remaining: u64) fails { Error } {
+priv fn schema_object(root: std.json.Value, doc: std.json.Value, schema: std.json.Value, field: str, depth: u64, mut errors: Vec<std.json.Value>, mut remaining: u64) fails { Error } {
     let props = schema.get("properties") ?? .Null
+    let pat_props = schema.get("patternProperties") ?? .Null
     let extra = schema.get("additionalProperties") ?? boolean(true)
     for item in members(schema.get("required") ?? .Null) {
         spend(mut remaining)?
         let key = item.as_str() ?? fail .Format
         if doc.get_view(key).is_none() { schema_issue(field, "required", "$key is required", mut errors, mut remaining)? }
     }
+    if schema.get_view("propertyNames") is .Some(name_schema) {
+        for key in sorted_keys(doc) {
+            spend(mut remaining)?
+            let path = if depth == 0 { key.clone() } else { "$field.$key" }
+            schema_validate(root, string(key), name_schema, path, depth + 1, mut errors, mut remaining)?
+        }
+    }
+    let matched_patterns: Set<str> = Set.new()
+    if pat_props.is_object() {
+        for pat in sorted_keys(pat_props) {
+            let sub = pat_props.get_view(pat) ?? fail .Format
+            for key in sorted_keys(doc) {
+                spend(mut remaining)?
+                let ok = regex_op("regex.match", [string(pat), string(key)], mut remaining)? ?? fail .Format
+                if holds(.Some(ok)) {
+                    let _ = matched_patterns.insert(key.clone())
+                    let path = if depth == 0 { key.clone() } else { "$field.$key" }
+                    schema_validate(root, doc.get_view(key) ?? fail .Format, sub, path, depth + 1, mut errors, mut remaining)?
+                }
+            }
+        }
+    }
     if extra.as_bool() != .Some(true) {
         for key in sorted_keys(doc) {
             spend(mut remaining)?
-            if props.get_view(key).is_some() { continue }
+            if props.get_view(key).is_some() || matched_patterns.contains(key) { continue }
             if extra.as_bool() == .Some(false) {
                 schema_issue(field, "additional_property_not_allowed", "Additional property $key is not allowed", mut errors, mut remaining)?
             } else {
                 let path = if depth == 0 { key.clone() } else { "$field.$key" }
-                schema_validate(doc.get_view(key) ?? fail .Format, extra, path, depth + 1, mut errors, mut remaining)?
+                schema_validate(root, doc.get_view(key) ?? fail .Format, extra, path, depth + 1, mut errors, mut remaining)?
             }
         }
     }
@@ -67,16 +105,39 @@ priv fn schema_object(doc: std.json.Value, schema: std.json.Value, field: str, d
         spend(mut remaining)?
         let .Some(child) = doc.get_view(key) else { continue }
         let path = if depth == 0 { key.clone() } else { "$field.$key" }
-        schema_validate(child, props.get_view(key) ?? fail .Format, path, depth + 1, mut errors, mut remaining)?
+        schema_validate(root, child, props.get_view(key) ?? fail .Format, path, depth + 1, mut errors, mut remaining)?
+    }
+    for dep_kw in ["dependencies", "dependentRequired", "dependentSchemas"] {
+        let .Some(deps) = schema.get_view(dep_kw) else { continue }
+        for trigger in sorted_keys(deps) {
+            if doc.get_view(trigger).is_none() { continue }
+            let dep = deps.get_view(trigger) ?? fail .Format
+            if dep.is_array() {
+                for req in members(dep) {
+                    spend(mut remaining)?
+                    let needed = req.as_str() ?? fail .Format
+                    if doc.get_view(needed).is_none() {
+                        schema_issue(field, "required", "$needed is required when $trigger is present", mut errors, mut remaining)?
+                    }
+                }
+            } else {
+                schema_validate(root, doc, dep, field, depth + 1, mut errors, mut remaining)?
+            }
+        }
     }
 }
 
-priv fn schema_validate(doc: std.json.Value, schema: std.json.Value, field: str, depth: u64, mut errors: Vec<std.json.Value>, mut remaining: u64) fails { Error } {
+priv fn schema_validate(root: std.json.Value, doc: std.json.Value, schema: std.json.Value, field: str, depth: u64, mut errors: Vec<std.json.Value>, mut remaining: u64) fails { Error } {
     if depth > 48 { fail .Limit }
     spend(mut remaining)?
     if schema.as_bool() is .Some(valid) {
         if !valid { schema_issue(field, "false", "False always fails validation", mut errors, mut remaining)? }
         return
+    }
+    if schema.get_view("$$ref") is .Some(ref_val) {
+        let ptr = ref_val.as_str() ?? fail .Format
+        let target = schema_resolve_ref(root, ptr, mut remaining)? ?? fail .Format
+        schema_validate(root, doc, target, field, depth + 1, mut errors, mut remaining)?
     }
     if schema.get_view("type") is .Some(kinds) {
         let types: Vec<str> = []
@@ -92,11 +153,22 @@ priv fn schema_validate(doc: std.json.Value, schema: std.json.Value, field: str,
     if doc.is_array() && schema.get_view("items") is .Some(items) {
         for i in 0..doc.len() {
             let path = if depth == 0 { "$i" } else { "$field.$i" }
-            schema_validate(doc.at(i) ?? fail .Format, items, path, depth + 1, mut errors, mut remaining)?
+            schema_validate(root, doc.at(i) ?? fail .Format, items, path, depth + 1, mut errors, mut remaining)?
+        }
+    }
+    if doc.is_array() && schema.get_view("contains") is .Some(sub) {
+        let any_ok = for i in 0..doc.len() {
+            let probe: Vec<std.json.Value> = []
+            let path = if depth == 0 { "$i" } else { "$field.$i" }
+            schema_validate(root, doc.at(i) ?? fail .Format, sub, path, depth + 1, mut probe, mut remaining)?
+            if probe.is_empty() { break true }
+        } else { false }
+        if !any_ok {
+            schema_issue(field, "contains", "Array must contain at least one matching item", mut errors, mut remaining)?
         }
     }
     schema_bounds(doc, schema, field, mut errors, mut remaining)?
-    if doc.is_object() { schema_object(doc, schema, field, depth, mut errors, mut remaining)? }
+    if doc.is_object() { schema_object(root, doc, schema, field, depth, mut errors, mut remaining)? }
     if doc.is_array() && (schema.get("uniqueItems") ?? .Null).as_bool() == .Some(true) {
         for i in 1..doc.len() {
             let j = i
@@ -123,13 +195,60 @@ priv fn schema_validate(doc: std.json.Value, schema: std.json.Value, field: str,
         schema_issue(field, "const", "$field does not match: $text", mut errors, mut remaining)?
     }
     if schema.get_view("enum") is .Some(choices) {
+        let matched = false
         let text = ""
         for choice in members(choices) {
             spend(mut remaining)?
-            if compare(doc, choice) == .Equal { return }
+            if compare(doc, choice) == .Equal { matched = true; break }
             if !text.is_empty() { text.push(", ") }
             write_json(mut text, choice, JsonStyle {}, 0, mut remaining)?
         }
-        schema_issue(field, "enum", "$field must be one of the following: $text", mut errors, mut remaining)?
+        if !matched {
+            schema_issue(field, "enum", "$field must be one of the following: $text", mut errors, mut remaining)?
+        }
+    }
+    if schema.get_view("allOf") is .Some(branches) {
+        for branch in members(branches) {
+            schema_validate(root, doc, branch, field, depth + 1, mut errors, mut remaining)?
+        }
+    }
+    if schema.get_view("anyOf") is .Some(branches) {
+        let matched = for branch in members(branches) {
+            let probe: Vec<std.json.Value> = []
+            schema_validate(root, doc, branch, field, depth + 1, mut probe, mut remaining)?
+            if probe.is_empty() { break true }
+        } else { false }
+        if !matched {
+            schema_issue(field, "number_any_of", "Must validate at least one schema (anyOf)", mut errors, mut remaining)?
+        }
+    }
+    if schema.get_view("oneOf") is .Some(branches) {
+        let hits = 0u64
+        for branch in members(branches) {
+            let probe: Vec<std.json.Value> = []
+            schema_validate(root, doc, branch, field, depth + 1, mut probe, mut remaining)?
+            if probe.is_empty() { hits += 1 }
+        }
+        if hits != 1 {
+            schema_issue(field, "number_one_of", "Must validate one and only one schema (oneOf)", mut errors, mut remaining)?
+        }
+    }
+    if schema.get_view("not") is .Some(sub) {
+        let probe: Vec<std.json.Value> = []
+        schema_validate(root, doc, sub, field, depth + 1, mut probe, mut remaining)?
+        if probe.is_empty() {
+            schema_issue(field, "number_not", "Must not validate the schema (not)", mut errors, mut remaining)?
+        }
+    }
+    if schema.get_view("if") is .Some(cond) {
+        let probe: Vec<std.json.Value> = []
+        schema_validate(root, doc, cond, field, depth + 1, mut probe, mut remaining)?
+        if probe.is_empty() {
+            if schema.get_view("then") is .Some(then_branch) {
+                schema_validate(root, doc, then_branch, field, depth + 1, mut errors, mut remaining)?
+            }
+        } else if schema.get_view("else") is .Some(else_branch) {
+            schema_validate(root, doc, else_branch, field, depth + 1, mut errors, mut remaining)?
+        }
     }
 }

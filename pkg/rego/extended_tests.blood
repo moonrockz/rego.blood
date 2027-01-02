@@ -116,3 +116,26 @@ test "negated relation output calls and formatting by bytes and scalars" {
     "#)?
     assert (query(policy, "data.p.ok", .Null)? ?? .Null).as_bool() == .Some(true)
 }
+
+test "RE2 named groups, flag clearing, ungreedy mode, POSIX classes, hex/octal/quote escapes and Unicode properties" {
+    let policy = compile(r#"package p
+        ok if {
+            regex.replace("alice:42", `(?P<user>[a-z]+):(?P<id>[0-9]+)`, "${id}-${user}") == "42-alice"
+            regex.replace("alice:42", `(?P<user>[a-z]+):(?P<id>[0-9]+)`, "$user=$id") == "alice=42"
+            regex.find_all_string_submatch_n(`(?P<k>[a-z]+)=(?P<v>\d+)`, "a=1 b=2", -1) == [["a=1", "a", "1"], ["b=2", "b", "2"]]
+            regex.match(`(?i)abc(?-i)def`, "ABCdef")
+            not regex.match(`(?i)abc(?-i)def`, "ABCDEF")
+            regex.find_n(`(?U)a.*b`, "axbxb", 1) == ["axb"]
+            regex.find_n(`(?U)a.*b(?-U)c.*d`, "axbxbcyydzd", 1) == ["axbxbcyydzd"]
+            regex.find_n(`[[:xdigit:]]+`, "zz1aF9!!", 1) == ["1aF9"]
+            regex.match(`^[[:alpha:]][[:alnum:]]*$`, "hello9")
+            regex.match(`^[[:^digit:]]+$`, "abc")
+            regex.match(`\Q[a+b]*(c)\E`, "[a+b]*(c)")
+            regex.match(`^\x41\x{1F600}\102$`, "A😀B")
+            regex.match(`^\p{Lu}\p{Ll}+\p{Nd}+$`, "Héllo42")
+            regex.match(`^\P{Nd}+$`, "abc")
+            regex.match(`^\pL+$`, "Héllo")
+        }
+    "#)?
+    assert (query(policy, "data.p.ok", .Null)? ?? .Null).as_bool() == .Some(true)
+}

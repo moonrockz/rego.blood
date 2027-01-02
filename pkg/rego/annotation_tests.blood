@@ -60,9 +60,35 @@ test "YAML validates the entire stream and propagates unsupported features and l
     assert query(policy, "data.p.value", bad)?.is_none()
     assert (try evaluate_with_options(policy, "data.p.value", .Some(bad.clone()), data, strict)) is .Err(.Evaluation { .. })
     assert evaluate_with_options(policy, "data.p.valid", .Some(bad), data, strict)? == .Some(boolean(false))
-    assert (try query(policy, "data.p.value", string("x: &anchor a"))) is .Err(.UnsupportedYaml(_))
-    assert (try query(policy, "data.p.value", string("{<<: {k: v}}"))) is .Err(.UnsupportedYaml(_))
+    assert (try query(policy, "data.p.value", string("x: !custom a"))) is .Err(.UnsupportedYaml(_))
     assert (try evaluate(policy, "data.p.valid", string(std.text.repeat("\n", 80)), data, 30)) is .Err(.Limit)
+}
+
+test "YAML supports anchors, aliases, merge keys and bounds alias expansion" {
+    let policy = compile(r#"package p
+        ok if {
+            yaml.unmarshal("a: &x hello\nb: *x\n") == {"a": "hello", "b": "hello"}
+            yaml.unmarshal("defaults: &def\n  role: viewer\n  retries: 3\nservice:\n  <<: *def\n  retries: 5\n") == {
+                "defaults": {"role": "viewer", "retries": 3},
+                "service": {"role": "viewer", "retries": 5},
+            }
+            yaml.unmarshal("a: &a\n  x: 1\n  y: 2\nb: &b\n  y: 20\n  z: 30\nc:\n  y: 99\n  <<: [*a, *b]\n") == {
+                "a": {"x": 1, "y": 2},
+                "b": {"y": 20, "z": 30},
+                "c": {"x": 1, "y": 99, "z": 30},
+            }
+            yaml.unmarshal("{a: &v [1, 2], b: *v}") == {"a": [1, 2], "b": [1, 2]}
+            yaml.unmarshal("base: &b {k: 1, m: 2}\nout: {<<: *b, m: 9}\n") == {"base": {"k": 1, "m": 2}, "out": {"k": 1, "m": 9}}
+            yaml.unmarshal("items:\n  - &first\n    name: a\n  - *first\n") == {"items": [{"name": "a"}, {"name": "a"}]}
+            yaml.unmarshal("\"<<\": 1\n") == {"<<": 1}
+            not yaml.is_valid("a: *missing\n")
+        }
+        parsed := yaml.unmarshal(input)
+    "#)?
+    assert (query(policy, "data.p.ok", .Null)? ?? .Null).as_bool() == .Some(true)
+    // Billion-laughs alias amplification must exhaust the step budget cleanly.
+    let bomb = string("a: &a [1, 2, 3, 4]\nb: &b [*a, *a, *a, *a]\nc: &c [*b, *b, *b, *b]\nd: [*c, *c, *c, *c]\n")
+    assert (try evaluate(policy, "data.p.parsed", bomb, std.json.object().finish(), 50)) is .Err(.Limit)
 }
 
 test "division preserves terminating decimals and rounds repeating fractions before use" {

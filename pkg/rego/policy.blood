@@ -82,6 +82,29 @@ priv struct Rule {
     body: Vec<Step>
 }
 
+/// Kind of diagnostic emitted during policy evaluation.
+@derive(Eq, Show, Copy)
+pub enum DiagnosticKind {
+    Print
+    Trace
+}
+
+/// One diagnostic note produced by `print(...)` or `trace(...)`.
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub kind: DiagnosticKind
+    pub message: str
+    pub module_index: u64
+    pub line: u64
+}
+
+/// Evaluation outcome paired with any `print(...)` or `trace(...)` diagnostics.
+@derive(Eq, Show)
+pub struct EvalReport {
+    pub value: Option<std.json.Value>
+    pub diagnostics: Vec<Diagnostic>
+}
+
 /// Metadata for a discovered Rego unit test (`test_*` or `todo_test_*`).
 @derive(Eq, Show)
 pub struct TestCase {

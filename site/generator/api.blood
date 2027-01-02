@@ -47,7 +47,7 @@ priv fn reference(mut v: web.View<()>) {
         contents(mut v, "API reference", [
             ("policy", "rego.Policy"), ("compile", "compile"), ("compile_modules", "compile_modules"), ("test_cases", "test_cases"),
             ("query", "query"), ("query-expressions", "Expressions and bindings"), ("query-metadata", "Source locations"), ("evaluate", "evaluate"), ("evaluate_optional", "evaluate_optional"),
-            ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("evaluate_with_signer", "evaluate_with_signer"),
+            ("evaluate_with_input_term", "evaluate_with_input_term"), ("evaluate_with_options", "evaluate_with_options"), ("evaluate_with_diagnostics", "evaluate_with_diagnostics"), ("evaluate_with_signer", "evaluate_with_signer"),
             ("evaluate_term_with_signer", "evaluate_term_with_signer"), ("build_wasm", "build_wasm"), ("results", "Decision values"), ("errors", "rego.Error"), ("language", "Rego syntax"),
             ("collections", "Collections"), ("overrides", "Overrides"), ("wasm", "OPA Wasm policies"),
             ("limits", "Limits and coverage"), ("cli", "Native CLI")
@@ -308,6 +308,22 @@ test "distinguish bad operands from a missing field" {
     )?.is_none()
 }"##)
             v.p { v => v.text("Strict checks run only when the operands are defined and the call is reached. A missing field remains undefined. Diagnostic coverage is partial. Some unsupported operations still return undefined or a library-specific error.") }
+            signature(mut v, "evaluate_with_diagnostics", "policy: Policy, query: str,\n    input: Option<std.json.Value>, data: std.json.Value, options: Options", "EvalReport")
+            v.p { v =>
+                v.text("Evaluate with ")
+                v.code { v => v.text("rego.Options") }
+                v.text(" and return a ")
+                v.code { v => v.text("rego.EvalReport") }
+                v.text(" holding both ")
+                v.code { v => v.text("value: Option<std.json.Value>") }
+                v.text(" and ")
+                v.code { v => v.text("diagnostics: Vec<Diagnostic>") }
+                v.text(" emitted by ")
+                v.code { v => v.text("print(...)") }
+                v.text(" and ")
+                v.code { v => v.text("trace(note)") }
+                v.text(" (with 1-based source lines and module indices).")
+            }
             signature(mut v, "evaluate_with_signer", "policy: Policy, query: str,\n    input: Option<std.json.Value>, data: std.json.Value, options: Options", "Option<std.json.Value>", true)
             v.p { v => v.text("Use this entry point to supply a rego.RsaSigner for RS256, RS384 or RS512 JWTs. The native CLI supplies rego_openssl.Live. The standard evaluation functions use RsaSigner.Disabled. RSA signing is unavailable in the playground.") }
             v.p { v => v.text("The service receives the algorithm, the selected private JWK and the exact ASCII signing input. Return the signature bytes or .None for a rejected key. Keep keys out of diagnostics. Use disposable keys only.") }
@@ -412,7 +428,7 @@ priv fn errors(mut v: web.View<()>) {
         ("Limit", "Check source size, nesting, collection expansion and the remaining evaluation budget. Increasing the budget cannot lift a fixed engine limit."),
         ("Format", "Check the formatting verb, argument types and argument count in sprintf."),
         ("UnsupportedNumber(str)", "Check decimal bounds. Rounding a long or repeating quotient requires normalized operand exponents between −4,096 and 4,096."),
-        ("UnsupportedYaml(str)", "Check for unsupported YAML features such as anchors, aliases, tags and complex mapping keys. This error can also arise while compiling annotations."),
+        ("UnsupportedYaml(str)", "Check for unsupported YAML features such as tags, directives and complex mapping keys. Anchors, aliases and merge keys are supported. This error can also arise while compiling annotations."),
         ("UnsupportedSchema(str)", "Check the named JSON Schema keyword. References, format checks, tuple items and schema combinators are unavailable."),
         ("UnsupportedRegex", "Simplify the pattern to the supported regex syntax. Many malformed patterns instead produce undefined."),
         ("UnsupportedTemplate(str)", "Use field paths, range, if, with, else or len. Pipelines and named templates are unavailable."),

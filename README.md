@@ -546,11 +546,13 @@ metadata. They do not enforce input validation. Each metadata call counts
 its full encoded chain toward a shared 1 MiB expansion limit.
 
 The YAML reader supports block and flow collections, quoted and plain
-scalars, and literal and folded text. It checks the entire document stream
-and returns the first document. Unsupported constructs such as tags,
-anchors and aliases raise `UnsupportedYaml`. This also applies to
+scalars, literal and folded text, anchors (`&name`), aliases (`*name`)
+and merge keys (`<<`). It checks the entire document stream
+and returns the first document. Unsupported constructs such as tags and
+directives raise `UnsupportedYaml`. This also applies to
 `yaml.is_valid`. The reader and writer limit depth to 48 and size to
-1 MiB. Some multiline forms and diagnostics differ from OPA.
+1 MiB, and alias expansion charges the evaluation budget. Some multiline
+forms and diagnostics differ from OPA.
 
 `json.patch(document, operations)` applies `add`, `remove`, `replace`,
 `move`, `copy` and `test` in order, leaving the original document intact.
@@ -563,21 +565,25 @@ for root removal and testing after an array deletion.
 `json.verify_schema(schema)` returns `[true, null]` or `[false, message]`.
 `json.match_schema(document, schema)` returns `[valid, errors]`. Each issue
 contains `field`, `type`, `desc` and `error`. Pass objects or JSON text.
-The offline subset supports types, properties, required fields,
-additional properties, homogeneous array items, uniqueness, numeric
-and size bounds, patterns, enums and constants. It checks up to 48
-levels of nested schemas. Other keywords, including `$ref`, `format`
-and schema combinators, raise `UnsupportedSchema`. No external schemas
-are fetched. Code that matches every `rego.Error` variant must handle
-this new case.
+The offline subset supports types, properties, `patternProperties`,
+`propertyNames`, required fields, `dependencies`/`dependentRequired`/
+`dependentSchemas`, additional properties, homogeneous array items,
+`contains`, uniqueness, numeric and size bounds, `multipleOf`, patterns,
+enums, constants, local JSON Pointer `$ref` (with `$defs`/`definitions`),
+`allOf`/`anyOf`/`oneOf`/`not`, and `if`/`then`/`else`. It checks up to 48
+levels of nested schemas. Remote `$ref` URIs, `format` and other
+unsupported keywords raise `UnsupportedSchema`. No external schemas
+are fetched.
 
-`strings.render_template(pattern, variables)` supports a subset of Go text
-templates. Use field paths, `$` for the root, `range` with optional index
-and value variables, `if`, `with`, `else`, `len`, comments and whitespace
-trimming. Missing fields render as `<undefined>`. Pipelines, named templates
-and other unsupported actions raise `UnsupportedTemplate`. Templates have
-limits of 32 nested blocks, 4,096 instructions and 1 MiB each for source
-and output.
+`strings.render_template(pattern, variables)` supports Go text templates
+with field paths, `$` for the root, pipelines (`|`), variables (`$x := ...`),
+`range` with optional index and value variables, `if`, `else if`, `with`,
+`else`, built-in functions (`len`, `index`, `slice`, `print`, `printf`,
+`println`, `and`, `or`, `not`, `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `html`,
+`js`, `urlquery`), comments and whitespace trimming. Missing fields render
+as `<undefined>`. Named templates (`define`/`template`/`block`) raise
+`UnsupportedTemplate`. Templates have limits of 32 nested blocks, 4,096
+instructions and 1 MiB each for source and output.
 
 `net.lookup_ip_addr(host)` returns a set of normalized IP literals.
 `localhost` resolves to both `127.0.0.1` and `::1` on every platform. Other
@@ -607,11 +613,15 @@ work. Parsing permits 24 levels of nesting below a root selection, type or
 value. Exhausting a limit raises `Limit` even for the validity predicates.
 
 Regex patterns support Unicode literals, ranges, anchors, alternation,
-numbered captures, greedy and lazy repetitions, and the i, m and s flags.
-The matcher charges the evaluation budget. Patterns are limited to 4,096
-bytes and 32 captures. Named groups, Unicode properties and POSIX classes
-remain unsupported. Some unsupported syntax raises `UnsupportedRegex` and
-invalid patterns generally yield undefined, or false for `regex.is_valid`.
+numbered and named (`(?P<name>...)`) captures (with `$name`/`${name}`
+replacements), greedy and lazy repetitions, inline flags (`i`, `m`, `s`, `U`
+and `-` negation), all 14 POSIX character classes (`[[:alpha:]]`, ...),
+`\xNN`/`\x{...}`/octal/`\Q...\E` escapes, and common Unicode properties
+(`\p{L}`, `\p{Lu}`, `\p{Ll}`, `\p{Nd}`, `\p{P}`, `\p{S}`, `\p{Z}`, `\p{C}`,
+scripts). The matcher charges the evaluation budget. Patterns are limited to
+4,096 bytes and 32 captures. Unrecognized Unicode scripts and lookarounds
+raise `UnsupportedRegex` and invalid patterns generally yield undefined, or
+false for `regex.is_valid`.
 `regex.globs_match(a, b)` checks overlap between two restricted patterns.
 Use a dot for any scalar, bracketed sets and ranges, backslash escapes,
 and postfix `*` or `+`. A question mark is literal.

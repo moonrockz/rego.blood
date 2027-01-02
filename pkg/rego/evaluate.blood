@@ -12,6 +12,9 @@ priv struct Evaluation {
     mocks: Map<str, Mock> = Map.new()
     overrides: Map<str, Option<std.json.Value>> = Map.new()
     cache: Map<str, Option<std.json.Value>> = Map.new()
+    diagnostics: Vec<Diagnostic> = []
+    current_module: u64 = 0
+    current_line: u64 = 0
 }
 
 priv fn tick(mut state: Evaluation, depth: u64) fails { Error } {
@@ -121,6 +124,28 @@ priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, 
             if expr is .Apply(op, _) && op == "#with" {
                 return overridden(policy, mut state, locals, args, depth + 1, mut output)?
             }
+            if expr is .Apply(op, _) && op == "#print" {
+                let parts: Vec<str> = []
+                for arg in args {
+                    let arg_term: Option<Ground> = .None
+                    let value = evaluate_term(policy, mut state, locals, arg, depth + 1, mut arg_term)?
+                    if value is .Some(v) {
+                        if arg_term is .Some(t) { parts.push(display_ground(t, false, 0)?) }
+                        else { parts.push(display_term(v, false, 0)?) }
+                    } else {
+                        parts.push("<undefined>")
+                    }
+                }
+                if state.diagnostics.len() < 4096 {
+                    state.diagnostics.push(Diagnostic {
+                        kind: .Print,
+                        message: std.text.join(parts, " "),
+                        module_index: state.current_module,
+                        line: state.current_line,
+                    })
+                }
+                return .Some(boolean(true))
+            }
             if expr is .Apply(op, _) && op == "#interpolate" {
                 let out = ""
                 for arg in args {
@@ -188,12 +213,22 @@ priv fn evaluate_inner(policy: Policy, mut state: Evaluation, locals: Bindings, 
 // Attach the innermost known source position as the failure unwinds.
 // Metadata does not consume steps or alter the behavior of non-strict queries.
 priv fn evaluate_at(policy: Policy, mut state: Evaluation, locals: Bindings, expr: Expr, depth: u64, rule: Rule, source_line: u64, mut term: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
-    evaluate_term(policy, mut state, locals, expr, depth, mut term) catch {
-        Error.Evaluation { code, message, module_index, line } => {
+    let prev_mod = state.current_module
+    let prev_line = state.current_line
+    if source_line > 0 {
+        state.current_module = rule.module_index
+        state.current_line = source_line
+    }
+    let result = try evaluate_term(policy, mut state, locals, expr, depth, mut term)
+    state.current_module = prev_mod
+    state.current_line = prev_line
+    match result {
+        .Ok(v) => v,
+        .Err(.Evaluation { code, message, module_index, line }) => {
             if line > 0 || source_line == 0 { fail .Evaluation { code, message, module_index, line } }
             fail .Evaluation { code, message, module_index: rule.module_index, line: source_line }
         },
-        error => fail error,
+        .Err(error) => fail error,
     }
 }
 
@@ -408,6 +443,15 @@ pub fn evaluate_with_options(policy: Policy, query: str, input: Option<std.json.
     provide { RsaSigner.Disabled } { evaluate_with_signer(policy, query, input, data, options)? }
 }
 
+/// Evaluate with options and return any `print(...)` or `trace(...)` diagnostics.
+pub fn evaluate_with_diagnostics(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options) -> EvalReport fails { Error } {
+    provide { RsaSigner.Disabled } {
+        let report = provide { NoBuiltins } { query_report(policy, query, input, data, options, .None)? }
+        if report.value is .Some(value) { check_document(value, 0)? }
+        report
+    }
+}
+
 /// Evaluate with a host implementation of RSA JWT signing.
 pub fn evaluate_with_signer(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
     run_query(policy, query, input, data, options, .None)?
@@ -421,6 +465,10 @@ priv fn run_query(policy: Policy, query: str, input: Option<std.json.Value>, dat
 }
 
 priv fn query_value(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options, move input_term: Option<Ground>) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
+    query_report(policy, query, input, data, options, input_term)?.value
+}
+
+priv fn query_report(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options, move input_term: Option<Ground>) -> EvalReport needs { RsaSigner, BuiltinHost } fails { Error } {
     if query.len() > 65536 { fail .Limit }
     if !data.is_object() { fail .InvalidData }
     if !options.merge_base_data {
@@ -432,6 +480,11 @@ priv fn query_value(policy: Policy, query: str, input: Option<std.json.Value>, d
     if input_term.is_none() && input is .Some(doc) { check_document(doc, 0)? }
     check_document(data, 0)?
     let state = Evaluation { input: input.clone(), input_term, data: data.clone(), remaining: options.budget, options }
+    let value = query_with_state(policy, mut state, query, data, options)?
+    EvalReport { value, diagnostics: state.diagnostics }
+}
+
+priv fn query_with_state(policy: Policy, mut state: Evaluation, query: str, data: std.json.Value, options: Options) -> Option<std.json.Value> needs { RsaSigner, BuiltinHost } fails { Error } {
     if options.query_results || options.query_metadata || !document_path(query) { return expression_query(policy, mut state, query)? }
     let prefix = if policy.roots.is_empty() { "data.${policy.package_name}." } else { "data." }
     let package_query = policy.roots.is_empty() && query != "data" && prefix.starts_with("$query.")

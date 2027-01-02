@@ -248,6 +248,7 @@ priv fn atom(mut p: Parser, depth: u64) -> Expr fails { Error } {
     }
     if query_gap(p) || !take(mut p, "(") { return .Name(name) }
     let args = arguments(mut p, ")", depth)?
+    if name == "print" { return .Apply("#print", args) }
     if name == "set" && args.is_empty() { return .Apply("set", []) }
     if name == "rego.metadata.rule" || name == "rego.metadata.chain" { p.metadata_calls += 1 }
     let known = builtin_arity(name)

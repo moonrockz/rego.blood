@@ -182,6 +182,7 @@ priv fn cli_docs(mut v: web.View<()>) {
                 ("--query-metadata", "Include original expression text and 1-based row/column source locations."),
                 ("--strict-builtin-errors", "Report supported built-in errors instead of returning undefined."),
                 ("--merge-base-data", "Share package roots with trusted base data."),
+                ("--trace", "Emit trace() diagnostic notes to stderr (print() messages are always written to stderr)."),
                 ("--test-sleep", "Enable test.sleep replays (up to 16 waits and 100 ms total requested delay).")
             ])
             v.p { v =>
@@ -218,6 +219,7 @@ priv fn cli_docs(mut v: web.View<()>) {
                 ("--budget <steps>", "Maximum evaluation steps per test. Defaults to 1,000,000."),
                 ("--strict-builtin-errors", "Report supported built-in errors as test errors instead of FAIL."),
                 ("--merge-base-data", "Share package roots with base data."),
+                ("--trace", "Include trace() notes alongside print() output in verbose or failing test output."),
                 ("--test-sleep", "Enable test.sleep replays (up to 16 waits and 100 ms total per test).")
             ])
 

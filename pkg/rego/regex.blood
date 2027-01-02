@@ -56,7 +56,73 @@ priv fn re_compile(node: ReNode, next: u64, mut code: Vec<ReInst>, mut remaining
     pc
 }
 
+priv fn re_match_posix(spec: str, ch: str) -> bool {
+    let inner = spec[2..spec.len() - 2].clone()
+    let negated = inner.starts_with("^")
+    let name = if negated { inner[1..].clone() } else { inner }
+    let matched = if ch.len() != 1 {
+        false
+    } else {
+        let b = ch.byte(0)
+        match name {
+            "alnum" => std.text.is_ascii_alnum(b),
+            "alpha" => std.text.is_ascii_alpha(b),
+            "ascii" => b <= 127,
+            "blank" => b == 9 || b == 32,
+            "cntrl" => b <= 31 || b == 127,
+            "digit" => std.text.is_ascii_digit(b),
+            "graph" => b >= 33 && b <= 126,
+            "lower" => std.text.is_ascii_lower(b),
+            "print" => b >= 32 && b <= 126,
+            "punct" => (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126),
+            "space" => b == 9 || b == 10 || b == 11 || b == 12 || b == 13 || b == 32,
+            "upper" => std.text.is_ascii_upper(b),
+            "word" => std.text.is_ascii_alnum(b) || b == 95,
+            "xdigit" => std.text.is_ascii_hexdigit(b),
+            _ => false,
+        }
+    }
+    if negated { !matched } else { matched }
+}
+
+priv fn re_match_unicode(spec: str, ch: str) -> bool {
+    let negated = spec.starts_with("\\P{")
+    let name = spec[3..spec.len() - 1].clone()
+    let decoded = std.text.decode_char(ch, 0)
+    let c = decoded.c
+    let u: u32 = c
+    let matched = match name {
+        "L" => std.text.is_alphabetic(c),
+        "Lu" => std.text.is_alphabetic(c) && std.text.lower(ch) != ch,
+        "Ll" => std.text.is_alphabetic(c) && std.text.upper(ch) != ch,
+        "N" | "Nd" => std.text.is_alphanumeric(c) && !std.text.is_alphabetic(c),
+        "Z" | "Zs" => std.text.is_whitespace(c) && u != 9 && u != 10 && u != 11 && u != 12 && u != 13,
+        "C" | "Cc" => u <= 0x1F || (u >= 0x7F && u <= 0x9F),
+        "P" => (u >= 0x21 && u <= 0x23) || (u >= 0x25 && u <= 0x2A) || (u >= 0x2C && u <= 0x2F) ||
+            u == 0x3A || u == 0x3B || u == 0x3F || u == 0x40 || (u >= 0x5B && u <= 0x5D) ||
+            u == 0x5F || u == 0x7B || u == 0x7D || u == 0xA1 || u == 0xAB || u == 0xB7 ||
+            u == 0xBB || u == 0xBF || (u >= 0x2010 && u <= 0x2027) || (u >= 0x2030 && u <= 0x205E) ||
+            (u >= 0x3001 && u <= 0x3003) || (u >= 0x3008 && u <= 0x3011),
+        "S" => u == 0x24 || u == 0x2B || (u >= 0x3C && u <= 0x3E) || u == 0x5E || u == 0x60 ||
+            u == 0x7C || u == 0x7E || (u >= 0xA2 && u <= 0xA9) || (u >= 0x20A0 && u <= 0x20CF) ||
+            (u >= 0x2190 && u <= 0x2BFF) || (u >= 0x1F300 && u <= 0x1FAFF),
+        "ASCII" => u <= 0x7F,
+        "Latin" => (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A) ||
+            (u >= 0xC0 && u <= 0x24F && u != 0xD7 && u != 0xF7) ||
+            (u >= 0x1E00 && u <= 0x1EFF),
+        "Greek" => (u >= 0x370 && u <= 0x3FF) || (u >= 0x1F00 && u <= 0x1FFF),
+        "Cyrillic" => u >= 0x400 && u <= 0x52F,
+        "Han" => (u >= 0x4E00 && u <= 0x9FFF) || (u >= 0x3400 && u <= 0x4DBF),
+        "Hiragana" => u >= 0x3040 && u <= 0x309F,
+        "Katakana" => u >= 0x30A0 && u <= 0x30FF,
+        _ => false,
+    }
+    if negated { !matched } else { matched }
+}
+
 priv fn re_in_range(r: ReRange, ch: str) -> bool {
+    if r.low.starts_with("[:") { return re_match_posix(r.low, ch) }
+    if r.low.starts_with("\\p{") || r.low.starts_with("\\P{") { return re_match_unicode(r.low, ch) }
     match r.low {
         "\\d" | "\\D" => re_digit(ch) == (r.low == "\\d"),
         "\\w" | "\\W" => re_word(ch) == (r.low == "\\w"),
@@ -150,7 +216,7 @@ priv fn re_template(pattern: str, start: str, end: str) -> Option<str> {
     .Some("$out$")
 }
 
-priv fn re_replace(mut out: str, replacement: Vec<str>, groups: Vec<str>, mut remaining: u64) fails { Error } {
+priv fn re_replace(mut out: str, replacement: Vec<str>, groups: Vec<str>, names: Map<str, u64>, mut remaining: u64) fails { Error } {
     let i = 0u64
     while i < replacement.len() {
         spend(mut remaining)?
@@ -161,17 +227,25 @@ priv fn re_replace(mut out: str, replacement: Vec<str>, groups: Vec<str>, mut re
         let braced = replacement[i] == "{"
         let start = if braced { i + 1 } else { i }
         let end = start
+        let label = ""
+        let all_digits = true
         let index = 0u64
         while end < replacement.len() && re_word(replacement[end]) {
-            let digit = replacement[end]
-            if !re_digit(digit) || (end > start && replacement[start] == "0") { index = groups.len() }
-            else if index < groups.len() { index = index * 10 + (digit.byte(0).to_u64() - 48) }
+            let tok = replacement[end]
+            label.push(tok)
+            if !re_digit(tok) || (end > start && replacement[start] == "0") { all_digits = false }
+            else if index < groups.len() { index = index * 10 + (tok.byte(0).to_u64() - 48) }
             end += 1
         }
         if start == end || (braced && replacement.get_cloned(end) != .Some("}")) { out.push("$"); continue }
-        if index < groups.len() {
-            if out.len() + groups[index].len() > 1048576 { fail .Limit }
-            out.push(groups[index])
+        let resolved: Option<u64> = if all_digits {
+            if index < groups.len() { .Some(index) } else { .None }
+        } else {
+            names.lookup(label)
+        }
+        if resolved is .Some(slot) && slot < groups.len() {
+            if out.len() + groups[slot].len() > 1048576 { fail .Limit }
+            out.push(groups[slot])
         }
         i = if braced { end + 1 } else { end }
     }
@@ -243,7 +317,7 @@ priv fn regex_op(op: str, args: Vec<std.json.Value>, mut remaining: u64) -> Opti
             }
             if replace {
                 out.push(text[offsets[previous]..offsets[lo]])
-                re_replace(mut out, replacement, groups, mut remaining)?
+                re_replace(mut out, replacement, groups, p.names, mut remaining)?
             } else if op == "regex.find_n" { result.push(string(groups[0])) }
             else {
                 let row: Vec<std.json.Value> = []

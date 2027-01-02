@@ -14,6 +14,19 @@ priv fn apply_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation)
 }
 
 priv fn dispatch_builtin(op: str, args: Vec<std.json.Value>, mut state: Evaluation) -> Option<std.json.Value> needs { RsaSigner } fails { Error } {
+    if op == "trace" {
+        require_type(op, args, 0, "string")?
+        let msg = args[0].as_str() ?? return .None
+        if state.diagnostics.len() < 4096 {
+            state.diagnostics.push(Diagnostic {
+                kind: .Trace,
+                message: msg.clone(),
+                module_index: state.current_module,
+                line: state.current_line,
+            })
+        }
+        return .Some(boolean(true))
+    }
     if op == "test.sleep" {
         require_type(op, args, 0, "string")?
         let completed = state.options.completed_test_sleeps ?? fail .UnmockedBuiltin(op.clone())

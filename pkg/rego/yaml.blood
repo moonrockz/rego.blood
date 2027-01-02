@@ -5,6 +5,7 @@ priv struct YamlStream {
     pos: u64 = 0
     stop: u64
     newline: bool
+    anchors: Map<str, std.json.Value> = Map.new()
 }
 
 priv struct YamlLine {
@@ -50,6 +51,11 @@ priv fn yaml_line(raw: str, number: u64) -> YamlLine fails { Error } {
             else if initial && (c == '[' || c == '{') { flow += 1 }
             else if flow > 0 && (c == ']' || c == '}') { flow -= 1 }
             else if flow == 0 && c == ':' && spaced && colon.is_none() { colon = .Some(i - indent) }
+            else if initial && c == '&' {
+                while i + 1 < raw.len() && yaml_is_anchor_char(raw.byte(i + 1)) { i += 1 }
+                i += 1
+                continue
+            }
             initial = quote == 0 && ((c == ':' && spaced) || (initial && c == '-' && spaced) ||
                 (flow > 0 && (c == '[' || c == '{' || c == ',' || c == ':')))
         }
@@ -111,35 +117,44 @@ priv fn yaml_text_block(mut stream: YamlStream, marker: str, base: u64, mut rema
 }
 
 priv fn yaml_tail(mut stream: YamlStream, line: YamlLine, text: str, root: bool, depth: u64, mut remaining: u64) -> std.json.Value fails { Error } {
-    if text.starts_with("|") || text.starts_with(">") {
-        return yaml_text_block(mut stream, text, line.indent, mut remaining)?
-    }
-    let value = text.clone()
-    if line.flow > 0 {
-        // A flow collection may span several physical lines.
-        let balance = line.flow
-        while stream.pos < stream.stop && balance > 0 {
-            spend(mut remaining)?
-            let next = yaml_line(stream.lines[stream.pos], stream.pos + 1)?
-            stream.pos += 1
-            value.push(" ")
-            value.push(next.text)
-            // Re-scan with the collection context, including closing braces.
-            charge_bytes(value.len(), mut remaining)?
-            balance = yaml_line(value, line.number)?.flow
+    let (anchor, body) = yaml_split_anchor(text, line.number)?
+    let result = if body.is_empty() {
+        if yaml_peek(mut stream)? is .Some(child) && (child.indent > line.indent ||
+                (child.indent == line.indent && yaml_dash(child.text))) {
+            yaml_block(mut stream, child.indent, depth + 1, mut remaining)?
+        } else { std.json.Value.Null }
+    } else if body.starts_with("|") || body.starts_with(">") {
+        yaml_text_block(mut stream, body, line.indent, mut remaining)?
+    } else {
+        let value = body.clone()
+        if line.flow > 0 {
+            // A flow collection may span several physical lines.
+            let balance = line.flow
+            while stream.pos < stream.stop && balance > 0 {
+                spend(mut remaining)?
+                let next = yaml_line(stream.lines[stream.pos], stream.pos + 1)?
+                stream.pos += 1
+                value.push(" ")
+                value.push(next.text)
+                // Re-scan with the collection context, including closing braces.
+                charge_bytes(value.len(), mut remaining)?
+                balance = yaml_line(value, line.number)?.flow
+            }
+        } else if !body.starts_with("\"") && !body.starts_with("'") && !body.starts_with("[") && !body.starts_with("{") && !body.starts_with("*") {
+            while yaml_peek(mut stream)? is .Some(next) {
+                if next.indent <= line.indent && !root { break }
+                if next.colon.is_some() { fail yaml_error(next.number, "mapping values are not allowed in this context") }
+                if yaml_dash(next.text) { break }
+                spend(mut remaining)?
+                value.push(" ")
+                value.push(next.text)
+                stream.pos += 1
+            }
         }
-    } else if !text.starts_with("\"") && !text.starts_with("'") && !text.starts_with("[") && !text.starts_with("{") {
-        while yaml_peek(mut stream)? is .Some(next) {
-            if next.indent <= line.indent && !root { break }
-            if next.colon.is_some() { fail yaml_error(next.number, "mapping values are not allowed in this context") }
-            if yaml_dash(next.text) { break }
-            spend(mut remaining)?
-            value.push(" ")
-            value.push(next.text)
-            stream.pos += 1
-        }
+        yaml_value(value, line.number, depth, mut stream.anchors, mut remaining)?
     }
-    yaml_value(value, line.number, depth, mut remaining)?
+    if anchor is .Some(name) { stream.anchors.insert(name, result.clone()) }
+    result
 }
 
 priv fn yaml_block(mut stream: YamlStream, base: u64, depth: u64, mut remaining: u64) -> std.json.Value fails { Error } {
@@ -151,6 +166,7 @@ priv fn yaml_block(mut stream: YamlStream, base: u64, depth: u64, mut remaining:
         return yaml_tail(mut stream, start, start.text, depth == 0, depth, mut remaining)?
     }
     let fields = YamlMap {}
+    let explicit: Set<str> = Set.new()
     let items: Vec<std.json.Value> = []
     while yaml_peek(mut stream)? is .Some(line) {
         if line.indent < base { break }
@@ -164,12 +180,16 @@ priv fn yaml_block(mut stream: YamlStream, base: u64, depth: u64, mut remaining:
             yaml_space(line.text, mut offset)
             if offset < line.text.len() && line.colon.is_none() && !yaml_dash(line.text[offset..]) {
                 stream.pos += 1
-                items.push(yaml_tail(mut stream, line, line.text[offset..], false, depth + 1, mut remaining)?)
+                items.push(yaml_tail(mut stream, line, line.text[offset..].clone(), false, depth + 1, mut remaining)?)
             } else if offset < line.text.len() {
+                let raw_item = line.text[offset..].clone()
+                let (anchor, body) = yaml_split_anchor(raw_item, line.number)?
                 let indent = base + offset
                 let pad = std.text.repeat(" ", indent)
-                stream.lines[stream.pos] = "$pad${line.text[offset..]}"
-                items.push(yaml_block(mut stream, indent, depth + 1, mut remaining)?)
+                stream.lines[stream.pos] = "$pad$body"
+                let val = yaml_block(mut stream, indent, depth + 1, mut remaining)?
+                if anchor is .Some(name) { stream.anchors.insert(name, val.clone()) }
+                items.push(val)
             } else {
                 stream.pos += 1
                 if yaml_peek(mut stream)? is .Some(child) && child.indent > base {
@@ -179,8 +199,8 @@ priv fn yaml_block(mut stream: YamlStream, base: u64, depth: u64, mut remaining:
         } else {
             let colon = line.colon ?? fail yaml_error(line.number, "could not find expected ':'")
             let raw_key = std.text.trim_end(line.text[..colon])
-            if raw_key == "<<" { fail .UnsupportedYaml("merge key") }
-            let key = yaml_value(raw_key, line.number, depth + 1, mut remaining)?
+            let merge_key = raw_key == "<<"
+            let key = if merge_key { string("<<") } else { yaml_value(raw_key, line.number, depth + 1, mut stream.anchors, mut remaining)? }
             let suffix = std.text.trim_start(line.text[colon + 1..])
             stream.pos += 1
             let value = std.json.Value.Null
@@ -189,7 +209,14 @@ priv fn yaml_block(mut stream: YamlStream, base: u64, depth: u64, mut remaining:
                     (child.indent == base && yaml_dash(child.text))) {
                 value = yaml_block(mut stream, child.indent, depth + 1, mut remaining)?
             }
-            yaml_put(mut fields, key, value)?
+            if merge_key {
+                yaml_merge(mut fields, value, line.number, explicit, mut remaining)?
+            } else {
+                if key is .Null || key.is_object() || key.is_array() { fail .UnsupportedYaml("non-scalar or null mapping key") }
+                let key_name = key.as_str() ?? key.encode()
+                let _ = explicit.insert(key_name)
+                yaml_put(mut fields, key, value)?
+            }
         }
     }
     if sequence { array(items) } else { yaml_object(fields) }
@@ -226,6 +253,7 @@ priv fn yaml_read(source: str, mut remaining: u64) -> std.json.Value fails { Err
             }
         }
         stream.stop = i
+        stream.anchors = Map.new()
         let first = yaml_peek(mut stream)?
         if first.is_some() && ended { fail yaml_error(stream.pos + 1, "did not find expected <document start>") }
         if first is .Some(line) {

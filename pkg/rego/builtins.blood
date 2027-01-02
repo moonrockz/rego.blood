@@ -18,7 +18,7 @@ priv fn builtin_arity(name: str) -> Option<u64> {
         "graphql.parse" | "graphql.is_valid" | "graphql.parse_and_verify" => .Some(2),
         "lt" | "gt" | "lte" | "gte" | "equal" | "neq" => .Some(2),
         "rego.parse_module" | "rand.intn" => .Some(2),
-        "test.sleep" | "uuid.rfc4122" | "glob.quote_meta" | "uuid.parse" | "uri.is_valid" | "uri.parse" => .Some(1),
+        "test.sleep" | "trace" | "uuid.rfc4122" | "glob.quote_meta" | "uuid.parse" | "uri.is_valid" | "uri.parse" => .Some(1),
         "walk" | "union" | "intersection" => .Some(1),
         "regex.is_valid" => .Some(1),
         "regex.match" | "regex.split" | "regex.globs_match" => .Some(2),

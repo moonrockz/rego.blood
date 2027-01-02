@@ -5,7 +5,7 @@ priv fn check_usage(prog: str) -> str {
 }
 
 priv fn eval_usage(prog: str) -> str {
-    "Usage: $prog eval [options] <query> <path> ...\n\nEvaluate a Rego query against one or more policy files or directories.\n\nOptions:\n  -i, --input <file|->     JSON input file or '-' for stdin (omit for undefined)\n  --input-term <file|->    Literal Rego input file or '-' for stdin (preserves sets)\n  -d, --data <path|->      Base data JSON file, directory or '-' for stdin (repeatable)\n  --budget <steps>         Evaluation step budget (default: 100000)\n  --query-results          Return OPA solution rows with expressions and bindings\n  --query-metadata         Include source text and row/column locations\n  --strict-builtin-errors  Report supported built-in errors instead of undefined\n  --merge-base-data        Share package roots with base data\n  --test-sleep             Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help               Show this help\n"
+    "Usage: $prog eval [options] <query> <path> ...\n\nEvaluate a Rego query against one or more policy files or directories.\n\nOptions:\n  -i, --input <file|->     JSON input file or '-' for stdin (omit for undefined)\n  --input-term <file|->    Literal Rego input file or '-' for stdin (preserves sets)\n  -d, --data <path|->      Base data JSON file, directory or '-' for stdin (repeatable)\n  --budget <steps>         Evaluation step budget (default: 100000)\n  --query-results          Return OPA solution rows with expressions and bindings\n  --query-metadata         Include source text and row/column locations\n  --strict-builtin-errors  Report supported built-in errors instead of undefined\n  --merge-base-data        Share package roots with base data\n  --trace                  Emit trace() diagnostic notes to stderr\n  --test-sleep             Enable test.sleep replays (up to 16 waits, 100 ms total)\n  -h, --help               Show this help\n"
 }
 
 priv fn run_check(prog: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -65,6 +65,7 @@ priv struct EvalConfig {
     merge: bool = false
     rows: bool = false
     metadata: bool = false
+    trace: bool = false
     test_sleep: bool = false
     help: bool = false
 }
@@ -100,6 +101,7 @@ priv fn parse_eval_args(args: Vec<str>) -> EvalConfig fails { CliError } {
                 "--query-metadata" => { cfg.metadata = true },
                 "--strict-builtin-errors" => { cfg.strict = true },
                 "--merge-base-data" => { cfg.merge = true },
+                "--trace" => { cfg.trace = true },
                 "--test-sleep" => { cfg.test_sleep = true },
                 _ => fail .Usage("unknown option '$flag'"),
             }
@@ -179,14 +181,32 @@ priv fn execute_eval(cfg: EvalConfig) -> str needs { std.sys.Fs, std.sys.Stdio, 
         if cfg.test_sleep { options.completed_test_sleeps = .Some(completed) }
         let result = try {
             if cfg.input_term_file.is_some() {
-                rego.evaluate_with_input_term(policy, cfg.query, ground, data, options)?
+                rego.EvalReport {
+                    value: rego.evaluate_with_input_term(policy, cfg.query, ground, data, options)?,
+                    diagnostics: [],
+                }
             } else {
-                rego.evaluate_with_options(policy, cfg.query, input, data, options)?
+                rego.evaluate_with_diagnostics(policy, cfg.query, input, data, options)?
             }
         }
         match result {
-            .Ok(.Some(value)) => return "${value.encode()}\n",
-            .Ok(.None) => return "undefined\n",
+            .Ok(report) => {
+                for diag in report.diagnostics {
+                    match diag.kind {
+                        .Print => std.sys.Stdio.eprintln(diag.message),
+                        .Trace => {
+                            if cfg.trace {
+                                let loc = if diag.line > 0 && diag.module_index < discovered.rego_files.len() {
+                                    "${discovered.rego_files[diag.module_index]}:${diag.line}: "
+                                } else { "" }
+                                std.sys.Stdio.eprintln("${loc}trace: ${diag.message}")
+                            }
+                        },
+                    }
+                }
+                if report.value is .Some(value) { return "${value.encode()}\n" }
+                return "undefined\n"
+            },
             .Err(.TestSleep(ns)) => {
                 if !cfg.test_sleep || completed >= 16 || ns > available { fail .Fail("Limit") }
                 std.time.sleep(std.time.nanos(ns))

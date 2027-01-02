@@ -27,6 +27,35 @@ priv fn display_set(v: std.json.Value) -> str fails { Error } {
     "{${std.text.join(parts, ", ")}}"
 }
 
+priv fn display_ground(term: Ground, nested: bool, depth: u64) -> str fails { Error } {
+    if depth > 64 { fail .Limit }
+    if term.as_set {
+        if term.children.is_empty() { return "set()" }
+        let parts: Vec<str> = []
+        for child in term.children { parts.push(display_ground(child, true, depth + 1)?) }
+        return "{${std.text.join(parts, ", ")}}"
+    }
+    if !nested && term.value.as_str() is .Some(text) { return text.clone() }
+    if term.value.is_array() {
+        let parts: Vec<str> = []
+        for child in term.children { parts.push(display_ground(child, true, depth + 1)?) }
+        return "[${std.text.join(parts, ", ")}]"
+    }
+    if term.value.is_object() {
+        let parts: Vec<str> = []
+        for i in 0..term.children.len() {
+            let key_text = if i < term.labels.len() {
+                display_ground(term.labels[i], true, depth + 1)?
+            } else if i < term.fields.len() {
+                string(term.fields[i]).encode()
+            } else { "\"\"" }
+            parts.push("$key_text: ${display_ground(term.children[i], true, depth + 1)?}")
+        }
+        return "{${std.text.join(parts, ", ")}}"
+    }
+    term.value.encode()
+}
+
 priv fn format_integer(value: std.json.Value, radix: std.json.Value) -> Option<std.json.Value> {
     if !value.is_number() { return .None }
     let .Some(base) = whole_i64(radix) else { return .None }

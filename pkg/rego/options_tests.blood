@@ -99,3 +99,32 @@ test "UUID extraction and glob escaping accept user input without interpreting w
     assert query(policy, "data.id.literal", string("a*[b]?"))? is .Some(.Bool { value: true })
     assert query(policy, "data.id.literal", string("abc"))? is .Some(.Bool { value: false })
 }
+
+test "trace and print capture diagnostics with source lines and reject print as a value" {
+    assert (try compile("package p\nc := print(\"val\")\n")).is_err()
+    assert (try compile("package p\nd if { x := print(\"val\"); x == true }\n")).is_err()
+    assert (try compile("package p\nb := trace(123)\n")).is_err()
+
+    let policy = compile(r#"package p
+allow if {
+    trace("checking input")
+    print("hi", 42, true, null, [1, 2], {"a": 1}, {1, 2})
+    print()
+    print("missing:", input.nope, "after")
+}
+bad_trace := trace(input.x)
+"#)?
+    let data = std.json.Value.parse("{}")?
+    let report = evaluate_with_diagnostics(policy, "data.p.allow", .Some(std.json.Value.parse("{}")?), data, Options {})?
+    assert report.value is .Some(.Bool { value: true })
+    assert report.diagnostics.len() == 4
+    assert report.diagnostics[0] == Diagnostic { kind: .Trace, message: "checking input", module_index: 0, line: 3 }
+    assert report.diagnostics[1] == Diagnostic { kind: .Print, message: "hi 42 true null [1, 2] {\"a\": 1} {1, 2}", module_index: 0, line: 4 }
+    assert report.diagnostics[2] == Diagnostic { kind: .Print, message: "", module_index: 0, line: 5 }
+    assert report.diagnostics[3] == Diagnostic { kind: .Print, message: "missing: <undefined> after", module_index: 0, line: 6 }
+
+    assert evaluate_with_diagnostics(policy, "data.p.bad_trace", .Some(std.json.Value.parse("{\"x\":123}")?), data, Options {})?.value.is_none()
+    assert (try evaluate_with_diagnostics(policy, "data.p.bad_trace", .Some(std.json.Value.parse("{\"x\":123}")?), data, Options { strict_builtin_errors: true })) is .Err(.Evaluation {
+        code: "eval_type_error", ..
+    })
+}

@@ -229,6 +229,14 @@ test "test command, directory discovery and nested JSON data merging work end to
             let empty_fail_cfg = parse_test_args(["--fail-on-empty", "-r", "no_such_test_name", root.clone()])?
             let (_, empty_fail_code) = execute_test(empty_fail_cfg)?
             assert empty_fail_code == 1
+
+            // print() and trace() diagnostics surface in verbose test output
+            std.sys.write_text(host_join(sub, "diag_test.rego"), "package diag_test\ntest_diag if {\n    trace(\"step-1\")\n    print(\"hello\", 42)\n}\n")?
+            let diag_cfg = parse_test_args(["-v", "--trace", "-r", "test_diag", root.clone()])?
+            let (diag_out, diag_code) = execute_test(diag_cfg)?
+            assert diag_code == 0
+            assert diag_out.contains("  hello 42\n")
+            assert diag_out.contains("  trace: step-1\n")
         }
         dir.close()?
         assert ok.is_some()

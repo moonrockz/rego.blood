@@ -27,6 +27,72 @@ priv fn yaml_error(line: u64, reason: str) -> Error {
     bad_call("yaml.unmarshal", "yaml: line $line: $reason")
 }
 
+priv fn yaml_charge_value(value: std.json.Value, mut remaining: u64, depth: u64) fails { Error } {
+    if depth > 48 { fail .Limit }
+    spend(mut remaining)?
+    match value {
+        .Str { value: s } => charge_bytes(s.len(), mut remaining)?,
+        .List { items } => {
+            for i in 0..items.len() { yaml_charge_value(items[i], mut remaining, depth + 1)? }
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                charge_bytes(keys[i].len(), mut remaining)?
+                yaml_charge_value(values[i], mut remaining, depth + 1)?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn yaml_is_anchor_char(c: u8) -> bool {
+    !std.text.is_ascii_space(c) && c != '[' && c != ']' && c != '{' && c != '}' && c != ','
+}
+
+priv fn yaml_read_anchor_name(text: str, mut pos: u64, line: u64) -> str fails { Error } {
+    let start = pos
+    while pos < text.len() && yaml_is_anchor_char(text.byte(pos)) { pos += 1 }
+    if pos == start { fail yaml_error(line, "did not find expected alphabetic or numeric character") }
+    text[start..pos].clone()
+}
+
+priv fn yaml_split_anchor(text: str, line: u64) -> (Option<str>, str) fails { Error } {
+    if !text.starts_with("&") { return (.None, text.clone()) }
+    let pos = 1u64
+    let name = yaml_read_anchor_name(text, mut pos, line)?
+    yaml_space(text, mut pos)
+    (.Some(name), text[pos..].clone())
+}
+
+priv fn yaml_merge_object(mut fields: YamlMap, obj: std.json.Value, explicit: Set<str>, mut remaining: u64) fails { Error } {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                spend(mut remaining)?
+                let name = keys[i]
+                if explicit.contains(name) || fields.slots.contains(name) { continue }
+                yaml_put(mut fields, string(name), values[i].clone())?
+            }
+        },
+        _ => fail .Format,
+    }
+}
+
+priv fn yaml_merge(mut fields: YamlMap, value: std.json.Value, line: u64, explicit: Set<str>, mut remaining: u64) fails { Error } {
+    if value.is_object() {
+        yaml_merge_object(mut fields, value, explicit, mut remaining)?
+        return
+    }
+    if value.is_array() {
+        for item in members(value) {
+            if !item.is_object() { fail yaml_error(line, "map merge requires map or sequence of maps as the value") }
+            yaml_merge_object(mut fields, item, explicit, mut remaining)?
+        }
+        return
+    }
+    fail yaml_error(line, "map merge requires map or sequence of maps as the value")
+}
+
 priv fn yaml_number(text: str) -> Option<std.json.Value> fails { Error } {
     let first = text.byte(0)
     if !std.text.is_ascii_digit(first) && first != '+' && first != '-' && first != '.' { return .None }
@@ -133,37 +199,65 @@ priv fn yaml_quoted(text: str, mut pos: u64, line: u64) -> std.json.Value fails 
     fail yaml_error(line, "found unexpected end of stream")
 }
 
-priv fn yaml_inline(text: str, mut pos: u64, line: u64, flow: bool, key: bool, depth: u64, mut remaining: u64) -> std.json.Value fails { Error } {
+priv fn yaml_inline(text: str, mut pos: u64, line: u64, flow: bool, key: bool, depth: u64, mut anchors: Map<str, std.json.Value>, mut remaining: u64) -> std.json.Value fails { Error } {
     if depth > 48 { fail .Limit }
     spend(mut remaining)?
     yaml_space(text, mut pos)
     if pos == text.len() { fail yaml_error(line, "did not find expected node content") }
     let first = text.byte(pos)
+    if first == '&' {
+        pos += 1
+        let name = yaml_read_anchor_name(text, mut pos, line)?
+        yaml_space(text, mut pos)
+        let value = if pos == text.len() || (flow && (text.byte(pos) == ',' || text.byte(pos) == ']' || text.byte(pos) == '}' || text.byte(pos) == ':')) {
+            std.json.Value.Null
+        } else {
+            yaml_inline(text, mut pos, line, flow, key, depth + 1, mut anchors, mut remaining)?
+        }
+        anchors.insert(name, value.clone())
+        return value
+    }
+    if first == '*' {
+        pos += 1
+        let name = yaml_read_anchor_name(text, mut pos, line)?
+        let target = anchors.lookup(name) ?? fail yaml_error(line, "unknown anchor '$name' referenced")
+        yaml_charge_value(target, mut remaining, depth)?
+        return target.clone()
+    }
     if first == '"' || first == 39 { return yaml_quoted(text, mut pos, line)? }
     if first == '[' || first == '{' {
         let mapping = first == '{'
         let close = if mapping { '}' } else { ']' }
         let items: Vec<std.json.Value> = []
         let fields = YamlMap {}
+        let explicit: Set<str> = Set.new()
         pos += 1
         loop {
             yaml_space(text, mut pos)
             if pos < text.len() && text.byte(pos) == close { pos += 1; break }
             let key_start = pos
-            let item = yaml_inline(text, mut pos, line, true, mapping, depth + 1, mut remaining)?
+            let item = yaml_inline(text, mut pos, line, true, mapping, depth + 1, mut anchors, mut remaining)?
             yaml_space(text, mut pos)
             if mapping {
-                if std.text.trim_end(text[key_start..pos]) == "<<" { fail .UnsupportedYaml("merge key") }
+                let raw_key = std.text.trim_end(text[key_start..pos])
+                let merge_key = raw_key == "<<" && text.byte(key_start) != '"' && text.byte(key_start) != 39
                 let value = std.json.Value.Null
                 if pos < text.len() && text.byte(pos) == ':' {
                     pos += 1
                     yaml_space(text, mut pos)
                     if pos < text.len() && text.byte(pos) != ',' && text.byte(pos) != close {
-                        value = yaml_inline(text, mut pos, line, true, false, depth + 1, mut remaining)?
+                        value = yaml_inline(text, mut pos, line, true, false, depth + 1, mut anchors, mut remaining)?
                         yaml_space(text, mut pos)
                     }
                 }
-                yaml_put(mut fields, item, value)?
+                if merge_key {
+                    yaml_merge(mut fields, value, line, explicit, mut remaining)?
+                } else {
+                    if item is .Null || item.is_object() || item.is_array() { fail .UnsupportedYaml("non-scalar or null mapping key") }
+                    let key_name = item.as_str() ?? item.encode()
+                    let _ = explicit.insert(key_name)
+                    yaml_put(mut fields, item, value)?
+                }
             } else { items.push(item) }
             if pos < text.len() && text.byte(pos) == close { pos += 1; break }
             if pos == text.len() || text.byte(pos) != ',' {
@@ -174,7 +268,7 @@ priv fn yaml_inline(text: str, mut pos: u64, line: u64, flow: bool, key: bool, d
         if mapping { return yaml_object(fields) }
         return array(items)
     }
-    if first == '*' || first == '&' || first == '!' || first == '%' { fail .UnsupportedYaml("anchors, aliases, tags or directives") }
+    if first == '!' || first == '%' { fail .UnsupportedYaml("tags or directives") }
     if first == '@' || first == 96 || first == ',' || first == ']' || first == '}' {
         fail yaml_error(line, "found character that cannot start any token")
     }
@@ -193,9 +287,9 @@ priv fn yaml_inline(text: str, mut pos: u64, line: u64, flow: bool, key: bool, d
     yaml_plain(std.text.trim_end(text[start..pos]))?
 }
 
-priv fn yaml_value(text: str, line: u64, depth: u64, mut remaining: u64) -> std.json.Value fails { Error } {
+priv fn yaml_value(text: str, line: u64, depth: u64, mut anchors: Map<str, std.json.Value>, mut remaining: u64) -> std.json.Value fails { Error } {
     let pos = 0u64
-    let result = yaml_inline(text, mut pos, line, false, false, depth, mut remaining)?
+    let result = yaml_inline(text, mut pos, line, false, false, depth, mut anchors, mut remaining)?
     yaml_space(text, mut pos)
     if pos != text.len() { fail yaml_error(line, "did not find expected key") }
     result

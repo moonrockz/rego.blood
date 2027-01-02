@@ -6,8 +6,26 @@ priv struct TemplateAction {
     kind: str
     expr: str = ""
     vars: Vec<str> = []
+    assign: bool = false
     alternate: u64 = 0
     end: u64 = 0
+    line: u64 = 1
+}
+
+priv enum TplArg {
+    Lit(std.json.Value, bool)
+    Path(str)
+    Ident(str)
+    Sub(Vec<TplCmd>)
+}
+
+priv struct TplCmd {
+    args: Vec<TplArg>
+}
+
+priv struct TplVal {
+    value: std.json.Value
+    native: bool = false
 }
 
 priv fn template_error(line: u64, reason: str) -> Error {
@@ -22,39 +40,207 @@ priv fn template_name(s: str) -> bool {
     true
 }
 
-priv fn template_action(text: str, line: u64) -> TemplateAction fails { Error } {
-    let words = std.text.split_whitespace(text)
-    if words.is_empty() { fail template_error(line, "missing value for command") }
-    let kind = match words[0] {
-        "range" | "if" | "with" | "end" | "else" => words[0].clone(),
-        _ => "print",
+priv fn template_is_builtin(name: str) -> bool {
+    match name {
+        "len" | "index" | "slice" | "print" | "printf" | "println" |
+        "and" | "or" | "not" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" |
+        "html" | "js" | "urlquery" => true,
+        _ => false,
     }
-    if kind == "end" || kind == "else" {
-        if words.len() != 1 { fail .UnsupportedTemplate(text.clone()) }
-        return TemplateAction { kind }
+}
+
+priv fn template_skip_ws(text: str, mut pos: u64) {
+    while pos < text.len() && std.text.is_ascii_space(text.byte(pos)) { pos += 1 }
+}
+
+priv fn template_parse_string(text: str, mut pos: u64, line: u64) -> str fails { Error } {
+    let quote = text.byte(pos)
+    pos += 1
+    let out = ""
+    if quote == 96 {
+        let start = pos
+        while pos < text.len() && text.byte(pos) != 96 { pos += 1 }
+        if pos >= text.len() { fail template_error(line, "unterminated raw quoted string") }
+        out = text[start..pos].clone()
+        pos += 1
+        return out
     }
-    let expr = if kind == "print" { text.clone() } else { std.text.trim(text[kind.len()..]) }
+    while pos < text.len() {
+        let c = text.byte(pos)
+        pos += 1
+        if c == '"' { return out }
+        if c == '\\' {
+            if pos >= text.len() { fail template_error(line, "unterminated quoted string") }
+            let esc = text.byte(pos)
+            pos += 1
+            match esc {
+                'n' => out.push("\n"),
+                't' => out.push("\t"),
+                'r' => out.push("\r"),
+                '\\' => out.push("\\"),
+                '"' => out.push("\""),
+                _ => out.push(std.text.from_scalar(esc.to_u32())),
+            }
+        } else {
+            let d = std.text.decode_char(text, pos - 1)
+            out.push(text[pos - 1..pos - 1 + d.len])
+            pos = pos - 1 + d.len
+        }
+    }
+    fail template_error(line, "unterminated quoted string")
+}
+
+priv fn template_parse_arg(text: str, mut pos: u64, line: u64, depth: u64) -> TplArg fails { Error } {
+    if depth > 32 { fail .Limit }
+    template_skip_ws(text, mut pos)
+    if pos >= text.len() { fail template_error(line, "missing argument") }
+    let c = text.byte(pos)
+    if c == '"' || c == 96 {
+        let s = template_parse_string(text, mut pos, line)?
+        return .Lit(string(s), false)
+    }
+    if c == '(' {
+        pos += 1
+        let sub = template_parse_pipe(text, mut pos, line, depth + 1, true)?
+        if pos >= text.len() || text.byte(pos) != ')' {
+            fail template_error(line, "unclosed left paren")
+        }
+        pos += 1
+        return .Sub(sub)
+    }
+    let start = pos
+    while pos < text.len() {
+        let b = text.byte(pos)
+        if std.text.is_ascii_space(b) || b == '|' || b == ')' || b == '(' { break }
+        pos += 1
+    }
+    let tok = text[start..pos].clone()
+    if tok.is_empty() { fail template_error(line, "unexpected character in command") }
+    if tok == "true" { return .Lit(boolean(true), false) }
+    if tok == "false" { return .Lit(boolean(false), false) }
+    if tok == "nil" { return .Lit(.Null, false) }
+    if tok.starts_with(".") || tok.starts_with("$") {
+        if tok.len() > 1 {
+            let segments = tok.split(".")
+            for i in 0..segments.len() {
+                if i == 0 && (segments[i].is_empty() || segments[i] == "$") { continue }
+                let part = if i == 0 { segments[i][1..].clone() } else { segments[i].clone() }
+                if !template_name(part) { fail template_error(line, "bad field or variable name '$tok'") }
+            }
+        }
+        return .Path(tok)
+    }
+    let first = tok.byte(0)
+    if std.text.is_ascii_digit(first) || ((first == '-' || first == '+') && tok.len() > 1 && std.text.is_ascii_digit(tok.byte(1))) {
+        let raw = if first == '+' { tok[1..].clone() } else { tok.clone() }
+        let parsed = std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => fail template_error(line, "bad number '$tok'")
+        }
+        if !parsed.is_number() { fail template_error(line, "bad number '$tok'") }
+        return .Lit(parsed, true)
+    }
+    if template_name(tok) {
+        if !template_is_builtin(tok) { fail template_error(line, "function \"$tok\" not defined") }
+        return .Ident(tok)
+    }
+    fail template_error(line, "unexpected token '$tok'")
+}
+
+priv fn template_parse_pipe(text: str, mut pos: u64, line: u64, depth: u64, stop_paren: bool) -> Vec<TplCmd> fails { Error } {
+    if depth > 32 { fail .Limit }
+    let cmds: Vec<TplCmd> = []
+    loop {
+        template_skip_ws(text, mut pos)
+        let args: Vec<TplArg> = []
+        while pos < text.len() {
+            template_skip_ws(text, mut pos)
+            if pos >= text.len() { break }
+            let c = text.byte(pos)
+            if c == '|' || (stop_paren && c == ')') { break }
+            args.push(template_parse_arg(text, mut pos, line, depth)?)
+        }
+        if args.is_empty() { fail template_error(line, "missing value for command") }
+        cmds.push(TplCmd { args })
+        template_skip_ws(text, mut pos)
+        if pos < text.len() && text.byte(pos) == '|' {
+            pos += 1
+            continue
+        }
+        break
+    }
+    cmds
+}
+
+priv fn template_check_vars(cmds: Vec<TplCmd>, line: u64, declared_scopes: Vec<Vec<str>>) fails { Error } {
+    for cmd in cmds {
+        for arg in cmd.args {
+            match arg {
+                .Path(path) => {
+                    if path.starts_with("$") {
+                        let name = path[..(path.find(".") ?? path.len())]
+                        let declared = name == "$"
+                        if !declared {
+                            for scope in declared_scopes {
+                                if scope.contains(name) { declared = true; break }
+                            }
+                        }
+                        if !declared { fail template_error(line, "undefined variable \"$name\"") }
+                    }
+                },
+                .Sub(sub) => template_check_vars(sub, line, declared_scopes)?,
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn template_find_assign(expr: str) -> Option<(u64, bool)> {
+    let i = 0u64
+    let quote = 0u8
+    let parens = 0u64
+    while i < expr.len() {
+        let c = expr.byte(i)
+        if quote != 0 {
+            if quote == '"' && c == '\\' && i + 1 < expr.len() { i += 2; continue }
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == 96 {
+            quote = c
+        } else if c == '(' {
+            parens += 1
+        } else if c == ')' && parens > 0 {
+            parens -= 1
+        } else if parens == 0 {
+            if c == ':' && i + 1 < expr.len() && expr.byte(i + 1) == '=' {
+                return .Some((i, false))
+            }
+            if c == '=' && (i == 0 || (expr.byte(i - 1) != '!' && expr.byte(i - 1) != '=' && expr.byte(i - 1) != '<' && expr.byte(i - 1) != '>')) &&
+                (i + 1 == expr.len() || expr.byte(i + 1) != '=') {
+                return .Some((i, true))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn template_split_decl(kind: str, expr: str, line: u64) -> (Vec<str>, bool, str) fails { Error } {
+    let .Some((at, reassign)) = template_find_assign(expr) else { return ([], false, expr.clone()) }
+    let lhs = std.text.trim(expr[..at])
+    let rhs = std.text.trim(expr[at + (if reassign { 1 } else { 2 })..])
+    if rhs.is_empty() { fail template_error(line, "missing value for $kind") }
     let vars: Vec<str> = []
-    if kind == "range" && (try expr.find(":=")).ok() is .Some(at) {
-        for part in expr[..at].clone().split(",") {
-            let name = std.text.trim(part)
-            if !name.starts_with("$") || !template_name(name[1..]) || vars.len() == 2 { fail .UnsupportedTemplate(text.clone()) }
-            vars.push(name)
+    for part in lhs.split(",") {
+        let name = std.text.trim(part)
+        if !name.starts_with("$") || !template_name(name[1..]) {
+            fail template_error(line, "bad variable name '$name'")
         }
-        expr = std.text.trim(expr[at + 2..])
+        vars.push(name)
     }
-    if expr.is_empty() { fail template_error(line, "missing value for $kind") }
-    let path = if expr.starts_with("len ") { std.text.trim(expr[4..]) } else { expr.clone() }
-    if !path.starts_with(".") && !path.starts_with("$") { fail .UnsupportedTemplate(expr) }
-    if path.len() > 1 {
-        let segments = path.split(".")
-        for i in 0..segments.len() {
-            if i == 0 && (segments[i].is_empty() || segments[i] == "$") { continue }
-            let part = if i == 0 { segments[i][1..].clone() } else { segments[i].clone() }
-            if !template_name(part) { fail .UnsupportedTemplate(expr) }
-        }
+    let max_vars = if kind == "range" { 2u64 } else { 1u64 }
+    if vars.is_empty() || vars.len() > max_vars {
+        fail template_error(line, "too many declarations in $kind")
     }
-    TemplateAction { kind, expr, vars }
+    (vars, reassign, rhs)
 }
 
 priv fn template_parse(text: str, mut remaining: u64) -> Vec<TemplateAction> fails { Error } {
@@ -62,6 +248,8 @@ priv fn template_parse(text: str, mut remaining: u64) -> Vec<TemplateAction> fai
     charge_bytes(text.len(), mut remaining)?
     let code: Vec<TemplateAction> = []
     let stack: Vec<u64> = []
+    let auto_ends: Vec<u64> = []
+    let scopes: Vec<Vec<str>> = [[]]
     let pos = 0u64
     let line = 1u64
     let trim = false
@@ -76,7 +264,7 @@ priv fn template_parse(text: str, mut remaining: u64) -> Vec<TemplateAction> fai
             literal = std.text.trim_end(literal)
             body += 1
         }
-        if !literal.is_empty() { code.push(TemplateAction { kind: "text", expr: literal }) }
+        if !literal.is_empty() { code.push(TemplateAction { kind: "text", expr: literal, line }) }
         for i in pos..start { if text.byte(i) == '\n' { line += 1 } }
         if start == text.len() { break }
         let comment = text[body..].starts_with("/*") || text[body..].starts_with(" /*")
@@ -85,38 +273,97 @@ priv fn template_parse(text: str, mut remaining: u64) -> Vec<TemplateAction> fai
         trim = close >= body + 2 && text.byte(close - 1) == '-' && std.text.is_ascii_space(text.byte(close - 2))
         let end = if trim { close - 1 } else { close }
         let action = std.text.trim(text[body..end])
+        let action_line = line
         pos = close + 2
         for i in body..end { if text.byte(i) == '\n' { line += 1 } }
         if comment && action.ends_with("*/") { continue }
-        let item = template_action(action, line)?
-        let path = if item.expr.starts_with("len ") { std.text.trim(item.expr[4..]) } else { item.expr.clone() }
-        if path.starts_with("$") {
-            let name = path[..(path.find(".") ?? path.len())]
-            let declared = name == "$"
-            for index in stack {
-                if code[index].vars.contains(name) { declared = true; break }
-            }
-            if !declared { fail template_error(line, "undefined variable \"$name\"") }
+        let words = std.text.split_whitespace(action)
+        if words.is_empty() { fail template_error(action_line, "missing value for command") }
+        let head = words[0].clone()
+        if head == "define" || head == "template" || head == "block" {
+            fail .UnsupportedTemplate(action)
         }
-        match item.kind {
-            "range" | "if" | "with" => {
+        if head == "else" {
+            if stack.is_empty() { fail template_error(action_line, "unexpected {{else}}") }
+            let index = stack[stack.len() - 1]
+            if code[index].alternate != 0 { fail template_error(action_line, "unexpected {{else}}") }
+            code[index].alternate = code.len()
+            code.push(TemplateAction { kind: "else", line: action_line })
+            let _ = scopes.pop() ?? []
+            scopes.push(if code[index].assign { [] } else { code[index].vars.clone() })
+            if words.len() > 1 {
+                let next_kind = words[1].clone()
+                if next_kind != "if" && next_kind != "with" {
+                    fail template_error(action_line, "unexpected token after else")
+                }
+                let after_else = std.text.trim(action[4..])
+                let nested_expr = std.text.trim(after_else[next_kind.len()..])
+                let (vars, reassign, rhs) = template_split_decl(next_kind, nested_expr, action_line)?
+                let p = 0u64
+                let cmds = template_parse_pipe(rhs, mut p, action_line, 0, false)?
+                if p < rhs.len() { fail template_error(action_line, "unexpected trailing tokens") }
+                template_check_vars(cmds, action_line, scopes)?
+                if reassign {
+                    for name in vars {
+                        let declared = for sc in scopes { if sc.contains(name) { break true } } else { false }
+                        if !declared { fail template_error(action_line, "undefined variable \"$name\"") }
+                    }
+                }
                 if stack.len() >= 32 { fail .Limit }
                 stack.push(code.len())
-            },
-            "else" => {
-                if stack.is_empty() { fail template_error(line, "unexpected {{else}}") }
-                let index = stack[stack.len() - 1]
-                if code[index].alternate != 0 { fail template_error(line, "unexpected {{else}}") }
-                code[index].alternate = code.len()
-            },
-            "end" => {
-                let index = stack.pop() ?? fail template_error(line, "unexpected {{end}}")
-                if code[index].alternate == 0 { code[index].alternate = code.len() }
-                code[index].end = code.len()
-            },
-            _ => (),
+                auto_ends.push(1)
+                scopes.push(if reassign { [] } else { vars.clone() })
+                code.push(TemplateAction { kind: next_kind, expr: rhs, vars, assign: reassign, line: action_line })
+            }
+            continue
         }
-        code.push(item)
+        if head == "end" {
+            if words.len() != 1 { fail template_error(action_line, "unexpected token after end") }
+            let index = stack.pop() ?? fail template_error(action_line, "unexpected {{end}}")
+            let _ = scopes.pop() ?? []
+            let extra = auto_ends.pop() ?? 0
+            if code[index].alternate == 0 { code[index].alternate = code.len() }
+            code[index].end = code.len()
+            code.push(TemplateAction { kind: "end", line: action_line })
+            let k = extra
+            while k > 0 {
+                let outer = stack.pop() ?? fail template_error(action_line, "unexpected {{end}}")
+                let _ = scopes.pop() ?? []
+                let outer_extra = auto_ends.pop() ?? 0
+                if code[outer].alternate == 0 { code[outer].alternate = code.len() }
+                code[outer].end = code.len()
+                code.push(TemplateAction { kind: "end", line: action_line })
+                k = k - 1 + outer_extra
+            }
+            continue
+        }
+        let kind = match head {
+            "range" | "if" | "with" => head,
+            _ => "print",
+        }
+        let raw_expr = if kind == "print" { action.clone() } else { std.text.trim(action[kind.len()..]) }
+        if raw_expr.is_empty() { fail template_error(action_line, "missing value for $kind") }
+        let (vars, reassign, rhs) = template_split_decl(kind, raw_expr, action_line)?
+        let p = 0u64
+        let cmds = template_parse_pipe(rhs, mut p, action_line, 0, false)?
+        if p < rhs.len() { fail template_error(action_line, "unexpected trailing tokens") }
+        template_check_vars(cmds, action_line, scopes)?
+        if reassign {
+            for name in vars {
+                let declared = for sc in scopes { if sc.contains(name) { break true } } else { false }
+                if !declared { fail template_error(action_line, "undefined variable \"$name\"") }
+            }
+        }
+        if kind == "range" || kind == "if" || kind == "with" {
+            if stack.len() >= 32 { fail .Limit }
+            stack.push(code.len())
+            auto_ends.push(0)
+            scopes.push(if reassign { [] } else { vars.clone() })
+        } else if !vars.is_empty() && !reassign {
+            let top = scopes.len() - 1
+            for name in vars { scopes[top].push(name.clone()) }
+        }
+        code.push(TemplateAction { kind, expr: rhs, vars, assign: reassign, line: action_line })
     }
     if !stack.is_empty() { fail template_error(line, "unexpected EOF") }
     code
@@ -133,37 +380,266 @@ priv struct TemplateState {
     output: str = ""
 }
 
-priv fn template_get(expr: str, dot: std.json.Value, state: TemplateState, mut native_number: bool, mut remaining: u64) -> std.json.Value fails { Error } {
-    let length = expr.starts_with("len ")
-    native_number = length
-    let path = if length { std.text.trim(expr[4..]) } else { expr.clone() }
+priv fn template_lookup_path(path: str, dot: std.json.Value, state: TemplateState, mut remaining: u64) -> TplVal fails { Error } {
+    let native = false
     let parts = path.split(".")
     let value = dot.clone()
     if path.starts_with("$") {
         let i = state.bindings.len()
+        let found = false
         while i > 0 {
             i -= 1
-            if state.bindings[i].name == parts[0] { break }
+            if state.bindings[i].name == parts[0] {
+                native = state.bindings[i].index
+                value = state.bindings[i].value.clone()
+                found = true
+                break
+            }
         }
-        if state.bindings[i].name != parts[0] { fail bad_call("strings.render_template", "undefined variable ${parts[0]}") }
-        if state.bindings[i].index { native_number = true }
-        value = state.bindings[i].value.clone()
+        if !found { fail bad_call("strings.render_template", "undefined variable ${parts[0]}") }
     }
     if path != "." {
         for i in 1..parts.len() {
             spend(mut remaining)?
             if !value.is_object() { fail bad_call("strings.render_template", "cannot evaluate field ${parts[i]}") }
             let .Some(next) = (try value.get(parts[i])).ok() else {
-                if length { fail bad_call("strings.render_template", "len of missing value") }
-                return .Null
+                return TplVal { value: .Null, native: false }
             }
             value = next.clone()
+            native = false
         }
     }
-    if !length { return value }
-    if value.as_str() is .Some(s) { return std.json.Value.from_u64(s.len()) }
-    if value.is_array() || value.is_object() { return std.json.Value.from_u64(value.len()) }
-    fail bad_call("strings.render_template", "invalid argument for len")
+    TplVal { value, native }
+}
+
+priv fn template_format_val(value: std.json.Value, depth: u64, mut remaining: u64) -> str fails { Error } {
+    if depth > 64 { fail .Limit }
+    let out = ""
+    if value.is_array() || value.is_object() {
+        out.push(if value.is_array() { "[" } else { "map[" })
+        let fields = sorted_keys(value)
+        for i in 0..value.len() {
+            if i > 0 { out.push(" ") }
+            let item = if value.is_array() { value.at(i) ?? fail .Format } else {
+                out.push("${fields[i]}:")
+                value.get(fields[i]) ?? fail .Format
+            }
+            out.push(template_format_val(item, depth + 1, mut remaining)?)
+        }
+        out.push("]")
+    } else if value is .Null {
+        out.push(if depth == 0 { "<no value>" } else { "<nil>" })
+    } else {
+        out.push(value.as_str() ?? value.encode())
+    }
+    if out.len() > 1048576 { fail .Limit }
+    charge_bytes(out.len(), mut remaining)?
+    out
+}
+
+priv fn template_sprint(args: Vec<TplVal>, mut remaining: u64) -> str fails { Error } {
+    let out = ""
+    let prev_str = true
+    for i in 0..args.len() {
+        let is_s = args[i].value.is_str()
+        if i > 0 && !is_s && !prev_str { out.push(" ") }
+        out.push(template_format_val(args[i].value, 0, mut remaining)?)
+        prev_str = is_s
+    }
+    out
+}
+
+priv fn template_html_escape(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push("&amp;"),
+            '<' => out.push("&lt;"),
+            '>' => out.push("&gt;"),
+            '"' => out.push("&#34;"),
+            '\'' => out.push("&#39;"),
+            _ => std.text.push_char(mut out, ch),
+        }
+    }
+    out
+}
+
+priv fn template_js_escape(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push("\\\\"),
+            '\'' => out.push("\\'"),
+            '"' => out.push("\\\""),
+            '<' => out.push("\\u003C"),
+            '>' => out.push("\\u003E"),
+            '&' => out.push("\\u0026"),
+            '=' => out.push("\\u003D"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            _ => std.text.push_char(mut out, ch),
+        }
+    }
+    out
+}
+
+priv fn template_compare_vals(a: std.json.Value, b: std.json.Value) -> Option<Ordering> {
+    if a.is_number() && b.is_number() { return .Some(compare(a, b)) }
+    if a.is_str() && b.is_str() { return .Some(compare(a, b)) }
+    .None
+}
+
+priv fn template_call(name: str, args: Vec<TplVal>, mut remaining: u64) -> TplVal fails { Error } {
+    spend(mut remaining)?
+    match name {
+        "len" => {
+            if args.len() != 1 { fail bad_call("strings.render_template", "wrong number of args for len") }
+            let v = args[0].value
+            if v.as_str() is .Some(s) { return TplVal { value: std.json.Value.from_u64(s.len()), native: true } }
+            if v.is_array() || v.is_object() { return TplVal { value: std.json.Value.from_u64(v.len()), native: true } }
+            fail bad_call("strings.render_template", "invalid argument for len")
+        },
+        "index" => {
+            if args.is_empty() { fail bad_call("strings.render_template", "wrong number of args for index") }
+            let cur = args[0].value.clone()
+            for i in 1..args.len() {
+                spend(mut remaining)?
+                if cur.is_array() {
+                    let idx = whole_i64(args[i].value) ?? fail bad_call("strings.render_template", "index must be integer")
+                    if idx < 0 || idx.to_u64() >= cur.len() { fail bad_call("strings.render_template", "index out of range") }
+                    cur = cur.at(idx.to_u64()) ?? fail .Format
+                } else if cur.is_object() {
+                    let k = args[i].value.as_str() ?? fail bad_call("strings.render_template", "map key must be string")
+                    cur = (try cur.get(k)).ok() ?? .Null
+                } else {
+                    fail bad_call("strings.render_template", "can't index item")
+                }
+            }
+            TplVal { value: cur, native: false }
+        },
+        "slice" => {
+            if args.is_empty() || args.len() > 4 { fail bad_call("strings.render_template", "wrong number of args for slice") }
+            let target = args[0].value
+            let total = if target.as_str() is .Some(s) { s.len() } else if target.is_array() { target.len() }
+                else { fail bad_call("strings.render_template", "can't slice item") }
+            let lo = if args.len() >= 2 {
+                let n = whole_i64(args[1].value) ?? fail bad_call("strings.render_template", "slice index must be integer")
+                if n < 0 || n.to_u64() > total { fail bad_call("strings.render_template", "slice index out of range") }
+                n.to_u64()
+            } else { 0u64 }
+            let hi = if args.len() >= 3 {
+                let n = whole_i64(args[2].value) ?? fail bad_call("strings.render_template", "slice index must be integer")
+                if n < 0 || n.to_u64() < lo || n.to_u64() > total { fail bad_call("strings.render_template", "slice index out of range") }
+                n.to_u64()
+            } else { total }
+            if target.as_str() is .Some(s) {
+                if !s.is_char_boundary(lo) || !s.is_char_boundary(hi) { fail bad_call("strings.render_template", "slice splits UTF-8 character") }
+                return TplVal { value: string(s[lo..hi].clone()), native: false }
+            }
+            let out: Vec<std.json.Value> = []
+            for i in lo..hi { out.push(target.at(i) ?? fail .Format) }
+            TplVal { value: array(out), native: false }
+        },
+        "print" => TplVal { value: string(template_sprint(args, mut remaining)?), native: false },
+        "println" => {
+            let parts: Vec<str> = []
+            for a in args { parts.push(template_format_val(a.value, 0, mut remaining)?) }
+            TplVal { value: string("${std.text.join(parts, " ")}\n"), native: false }
+        },
+        "printf" => {
+            if args.is_empty() { fail bad_call("strings.render_template", "wrong number of args for printf") }
+            let pat = args[0].value.as_str() ?? fail bad_call("strings.render_template", "printf format must be string")
+            let rest: Vec<std.json.Value> = []
+            for i in 1..args.len() { rest.push(args[i].value.clone()) }
+            let formatted = format_message(pat, array(rest))? ?? fail bad_call("strings.render_template", "invalid printf arguments")
+            TplVal { value: formatted, native: false }
+        },
+        "not" => {
+            if args.len() != 1 { fail bad_call("strings.render_template", "wrong number of args for not") }
+            TplVal { value: boolean(!template_truth(args[0].value, args[0].native)), native: false }
+        },
+        "and" => {
+            if args.is_empty() { fail bad_call("strings.render_template", "wrong number of args for and") }
+            for a in args {
+                if !template_truth(a.value, a.native) { return a.clone() }
+            }
+            args[args.len() - 1].clone()
+        },
+        "or" => {
+            if args.is_empty() { fail bad_call("strings.render_template", "wrong number of args for or") }
+            for a in args {
+                if template_truth(a.value, a.native) { return a.clone() }
+            }
+            args[args.len() - 1].clone()
+        },
+        "eq" => {
+            if args.len() < 2 { fail bad_call("strings.render_template", "wrong number of args for eq") }
+            let first = args[0].value
+            for i in 1..args.len() {
+                if compare(first, args[i].value) == .Equal { return TplVal { value: boolean(true), native: false } }
+            }
+            TplVal { value: boolean(false), native: false }
+        },
+        "ne" => {
+            if args.len() != 2 { fail bad_call("strings.render_template", "wrong number of args for ne") }
+            TplVal { value: boolean(compare(args[0].value, args[1].value) != .Equal), native: false }
+        },
+        "lt" | "le" | "gt" | "ge" => {
+            if args.len() != 2 { fail bad_call("strings.render_template", "wrong number of args for $name") }
+            let ord = template_compare_vals(args[0].value, args[1].value) ?? fail bad_call("strings.render_template", "incompatible types for comparison")
+            let ok = match name {
+                "lt" => ord == .Less,
+                "le" => ord != .Greater,
+                "gt" => ord == .Greater,
+                _ => ord != .Less,
+            }
+            TplVal { value: boolean(ok), native: false }
+        },
+        "html" => TplVal { value: string(template_html_escape(template_sprint(args, mut remaining)?)), native: false },
+        "js" => TplVal { value: string(template_js_escape(template_sprint(args, mut remaining)?)), native: false },
+        "urlquery" => {
+            let encoded = encoding("urlquery.encode", string(template_sprint(args, mut remaining)?)) ?? fail .Format
+            TplVal { value: encoded, native: false }
+        },
+        _ => fail bad_call("strings.render_template", "function \"$name\" not defined"),
+    }
+}
+
+priv fn template_eval_arg(arg: TplArg, dot: std.json.Value, state: TemplateState, mut remaining: u64) -> TplVal fails { Error } {
+    match arg {
+        .Lit(v, native) => TplVal { value: v.clone(), native },
+        .Path(path) => template_lookup_path(path, dot, state, mut remaining)?,
+        .Ident(name) => template_call(name, [], mut remaining)?,
+        .Sub(cmds) => template_eval_pipe(cmds, dot, state, mut remaining)?,
+    }
+}
+
+priv fn template_eval_pipe(cmds: Vec<TplCmd>, dot: std.json.Value, state: TemplateState, mut remaining: u64) -> TplVal fails { Error } {
+    let current: Option<TplVal> = .None
+    for cmd in cmds {
+        spend(mut remaining)?
+        if cmd.args[0] is .Ident(fn_name) {
+            let vals: Vec<TplVal> = []
+            for i in 1..cmd.args.len() {
+                vals.push(template_eval_arg(cmd.args[i], dot, state, mut remaining)?)
+            }
+            if current is .Some(piped) { vals.push(piped.clone()) }
+            current = .Some(template_call(fn_name, vals, mut remaining)?)
+        } else {
+            if cmd.args.len() > 1 || current.is_some() {
+                fail bad_call("strings.render_template", "can't give argument to non-function")
+            }
+            current = .Some(template_eval_arg(cmd.args[0], dot, state, mut remaining)?)
+        }
+    }
+    current ?? fail .Format
+}
+
+priv fn template_eval_expr(expr: str, line: u64, dot: std.json.Value, state: TemplateState, mut remaining: u64) -> TplVal fails { Error } {
+    let pos = 0u64
+    let cmds = template_parse_pipe(expr, mut pos, line, 0, false)?
+    template_eval_pipe(cmds, dot, state, mut remaining)?
 }
 
 priv fn template_write(mut state: TemplateState, text: str, mut remaining: u64) fails { Error } {
@@ -173,22 +649,8 @@ priv fn template_write(mut state: TemplateState, text: str, mut remaining: u64) 
 }
 
 priv fn template_print(mut state: TemplateState, value: std.json.Value, depth: u64, mut remaining: u64) fails { Error } {
-    if depth > 64 { fail .Limit }
-    if value.is_array() || value.is_object() {
-        template_write(mut state, if value.is_array() { "[" } else { "map[" }, mut remaining)?
-        let fields = sorted_keys(value)
-        for i in 0..value.len() {
-            if i > 0 { template_write(mut state, " ", mut remaining)? }
-            let item = if value.is_array() { value.at(i) ?? fail .Format } else {
-                template_write(mut state, "${fields[i]}:", mut remaining)?
-                value.get(fields[i]) ?? fail .Format
-            }
-            template_print(mut state, item, depth + 1, mut remaining)?
-        }
-        template_write(mut state, "]", mut remaining)?
-    } else if value is .Null {
-        template_write(mut state, if depth == 0 { "<undefined>" } else { "<nil>" }, mut remaining)?
-    } else { template_write(mut state, value.as_str() ?? value.encode(), mut remaining)? }
+    let text = template_format_val(value, depth, mut remaining)?
+    template_write(mut state, text, mut remaining)?
 }
 
 priv fn template_truth(value: std.json.Value, native_number: bool) -> bool {
@@ -201,7 +663,21 @@ priv fn template_truth(value: std.json.Value, native_number: bool) -> bool {
     value.is_number() || value.len() != 0
 }
 
+priv fn template_set_var(mut state: TemplateState, name: str, value: std.json.Value, index: bool) fails { Error } {
+    let i = state.bindings.len()
+    while i > 0 {
+        i -= 1
+        if state.bindings[i].name == name {
+            state.bindings[i].value = value.clone()
+            state.bindings[i].index = index
+            return
+        }
+    }
+    fail bad_call("strings.render_template", "undefined variable $name")
+}
+
 priv fn template_run(code: Vec<TemplateAction>, start: u64, stop: u64, dot: std.json.Value, mut state: TemplateState, mut remaining: u64) fails { Error } {
+    let base_bindings = state.bindings.len()
     let pc = start
     while pc < stop {
         spend(mut remaining)?
@@ -211,10 +687,19 @@ priv fn template_run(code: Vec<TemplateAction>, start: u64, stop: u64, dot: std.
             template_write(mut state, item.expr, mut remaining)?
             continue
         }
-        let native_number = false
-        let value = template_get(item.expr, dot, state, mut native_number, mut remaining)?
+        let evaluated = template_eval_expr(item.expr, item.line, dot, state, mut remaining)?
+        let value = evaluated.value
+        let native_number = evaluated.native
         if item.kind == "print" {
-            template_print(mut state, value, 0, mut remaining)?
+            if !item.vars.is_empty() {
+                if item.assign {
+                    template_set_var(mut state, item.vars[0], value, native_number)?
+                } else {
+                    state.bindings.push(TemplateBinding { name: item.vars[0].clone(), value, index: native_number })
+                }
+            } else {
+                template_print(mut state, value, 0, mut remaining)?
+            }
             continue
         }
         if item.kind == "range" && !(value is .Null) && !value.is_array() && !value.is_object() {
@@ -222,13 +707,14 @@ priv fn template_run(code: Vec<TemplateAction>, start: u64, stop: u64, dot: std.
         }
         if !template_truth(value, native_number) {
             if item.alternate < item.end {
-                // Before the first iteration, range variables hold the
-                // pipeline value. The else branch keeps the enclosing dot.
-                for name in item.vars {
-                    state.bindings.push(TemplateBinding { name: name.clone(), value: value.clone() })
+                let saved = state.bindings.len()
+                if !item.assign {
+                    for name in item.vars {
+                        state.bindings.push(TemplateBinding { name: name.clone(), value: value.clone(), index: native_number })
+                    }
                 }
                 template_run(code, item.alternate + 1, item.end, dot, mut state, mut remaining)?
-                for _ in item.vars { let _ = state.bindings.pop() ?? fail .Format }
+                while state.bindings.len() > saved { let _ = state.bindings.pop() ?? fail .Format }
             }
         } else if item.kind == "range" {
             let fields = sorted_keys(value)
@@ -236,23 +722,40 @@ priv fn template_run(code: Vec<TemplateAction>, start: u64, stop: u64, dot: std.
                 spend(mut remaining)?
                 let key = if value.is_array() { std.json.Value.from_u64(i) } else { string(fields[i]) }
                 let child = lookup(value, key) ?? fail .Format
+                let saved = state.bindings.len()
                 for j in 0..item.vars.len() {
                     let is_key = j == 0 && item.vars.len() == 2
-                    state.bindings.push(TemplateBinding {
-                        name: item.vars[j].clone()
-                        value: if is_key { key.clone() } else { child.clone() }
-                        index: is_key && value.is_array()
-                    })
+                    let bval = if is_key { key.clone() } else { child.clone() }
+                    let is_idx = is_key && value.is_array()
+                    if item.assign {
+                        template_set_var(mut state, item.vars[j], bval, is_idx)?
+                    } else {
+                        state.bindings.push(TemplateBinding { name: item.vars[j].clone(), value: bval, index: is_idx })
+                    }
                 }
                 template_run(code, pc, item.alternate, child, mut state, mut remaining)?
-                for _ in item.vars {
-                    let _ = state.bindings.pop() ?? fail .Format
-                }
+                while state.bindings.len() > saved { let _ = state.bindings.pop() ?? fail .Format }
             }
-        } else if item.kind == "with" { template_run(code, pc, item.alternate, value, mut state, mut remaining)? }
-        else { template_run(code, pc, item.alternate, dot, mut state, mut remaining)? }
+        } else if item.kind == "with" {
+            let saved = state.bindings.len()
+            if !item.vars.is_empty() {
+                if item.assign { template_set_var(mut state, item.vars[0], value, native_number)? }
+                else { state.bindings.push(TemplateBinding { name: item.vars[0].clone(), value: value.clone(), index: native_number }) }
+            }
+            template_run(code, pc, item.alternate, value, mut state, mut remaining)?
+            while state.bindings.len() > saved { let _ = state.bindings.pop() ?? fail .Format }
+        } else {
+            let saved = state.bindings.len()
+            if !item.vars.is_empty() {
+                if item.assign { template_set_var(mut state, item.vars[0], value, native_number)? }
+                else { state.bindings.push(TemplateBinding { name: item.vars[0].clone(), value: value.clone(), index: native_number }) }
+            }
+            template_run(code, pc, item.alternate, dot, mut state, mut remaining)?
+            while state.bindings.len() > saved { let _ = state.bindings.pop() ?? fail .Format }
+        }
         pc = item.end + 1
     }
+    while state.bindings.len() > base_bindings { let _ = state.bindings.pop() ?? fail .Format }
 }
 
 priv fn render_template(args: Vec<std.json.Value>, mut remaining: u64) -> std.json.Value fails { Error } {

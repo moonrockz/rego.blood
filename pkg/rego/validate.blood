@@ -230,6 +230,9 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
                 if set_expr(args[1], scope, kinds) { method = "set-subset" }
                 else if is_set { method = "invalid-subset" }
             }
+            if op == "#print" && !(context is .Predicate) {
+                fail invalid(scope.line, "print(...) used as value")
+            }
             let relation = match op {
                 "equal" => "==", "neq" => "!=", "lt" => "<", "gt" => ">", "lte" => "<=", "gte" => ">=",
                 "==" | "!=" | "<" | ">" | "<=" | ">=" => op.clone(),
@@ -237,7 +240,7 @@ priv fn resolve(expr: Expr, mut scope: Scope, kinds: Map<str, bool>, context: Co
             }
             for i in 0..args.len() {
                 let allow_set = match op {
-                    "net.cidr_merge" | "net.cidr_contains_matches" | "#interpolate" | "strings.any_prefix_match" | "strings.any_suffix_match" | "object.subset" => true,
+                    "net.cidr_merge" | "net.cidr_contains_matches" | "#interpolate" | "#print" | "strings.any_prefix_match" | "strings.any_suffix_match" | "object.subset" => true,
                     "count" | "sum" | "product" | "min" | "max" | "sort" | "is_set" | "type_name" |
                     "is_array" | "is_number" | "is_boolean" | "is_string" | "is_object" | "is_null" |
                     "==" | "!=" | "keys" => true,

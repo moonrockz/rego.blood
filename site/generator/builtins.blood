@@ -204,9 +204,9 @@ result := [id | walk(doc, [["rows", _, "id"], id])]"#
         Topic {
             id: "templates", title: "Text templates"
             entries: [
-                ("strings.render_template(pattern, variables)", "Render a Go text template with an object of variables. Use dot for the current value and $$ for the root. Field paths, range, if, with, else, len, comments and whitespace trimming are supported. Missing fields render as <undefined>. Pipelines and named templates raise UnsupportedTemplate. Limits are 32 nested blocks, 4,096 instructions and 1 MiB each for input text and output.")
+                ("strings.render_template(pattern, variables)", "Render a Go text template with an object of variables. Use dot for the current value and $$ for the root. Supports field paths, pipelines (|), variables ($$x := ...), range, if, else if, with, else, comments, whitespace trimming and built-in functions (len, index, slice, print, printf, println, and, or, not, eq, ne, lt, le, gt, ge, html, js, urlquery). Missing fields render as <undefined>. Named templates (define/template/block) raise UnsupportedTemplate. Limits are 32 nested blocks, 4,096 instructions and 1 MiB each for input text and output.")
             ]
-            example: r#"pattern := "{{range $i, $name := .jobs}}{{if $i}}, {{end}}{{$name}}{{else}}idle{{end}}"
+            example: r#"pattern := "{{range $i, $name := .jobs}}{{if $i}}, {{end}}{{$name | printf \"%s\"}}{{else}}idle{{end}}"
 result := strings.render_template(pattern, {"jobs": ["build", "deploy"]})"#
             result: r#""build, deploy""#
         },
@@ -215,30 +215,30 @@ result := strings.render_template(pattern, {"jobs": ["build", "deploy"]})"#
             entries: [
                 ("regex.is_valid(pattern)", "Check whether the pattern parses."),
                 ("regex.globs_match(a, b)", "Check whether two patterns overlap. Use a dot for any character, bracketed sets or ranges, backslash escapes and postfix * or +. A question mark is literal."),
-                ("regex.match(pattern, text)", "Search for a match. Use ^ and $ to anchor the whole string."),
+                ("regex.match(pattern, text)", "Search for a match. Supports RE2 syntax including named captures (?P<name>...), inline flags (?i), (?-i), (?U), POSIX classes ([[:alpha:]]), hex/octal/\\Q...\\E escapes and common Unicode properties (\\p{L}, \\p{Nd}, ...). Use ^ and $ to anchor the whole string."),
                 ("regex.find_n(pattern, text, n)", "Return up to n matches. Use −1 for all matches."),
-                ("regex.find_all_string_submatch_n(pattern, text, n)", "Return rows containing each match followed by its numbered captures."),
+                ("regex.find_all_string_submatch_n(pattern, text, n)", "Return rows containing each match followed by its captures."),
                 ("regex.split(pattern, text)", "Split at pattern matches."),
-                ("regex.replace(text, pattern, replacement)", "Replace matches in text. Refer to numbered captures with $1, $2 and so on."),
+                ("regex.replace(text, pattern, replacement)", "Replace matches in text. Refer to numbered captures with $$1, $${1} or named captures with $$name, $${name}."),
                 ("regex.template_match(template, text, start, end)", "Match a template whose embedded expressions use the given delimiters."),
                 ("glob.quote_meta(text)", "Escape glob metacharacters before matching a literal user-supplied name."),
                 ("glob.match(pattern, delimiters, text)", "Match a glob. A single star respects delimiters and a double star can cross them. Use [] for a dot delimiter or null for none."),
                 ("semver.is_valid(version)", "Check semantic version syntax."),
                 ("semver.compare(a, b)", "Return −1, 0 or 1 according to semantic version precedence.")
             ]
-            example: r#"result := regex.find_all_string_submatch_n("v([0-9]+)", "v12", -1)"#
-            result: r#"[["v12", "12"]]"#
+            example: r#"result := regex.replace("alice:42", `(?P<user>[a-z]+):(?P<id>[0-9]+)`, "${id}-${user}")"#
+            result: r#""42-alice""#
         },
         Topic {
             id: "yaml", title: "YAML"
             entries: [
-                ("yaml.is_valid(text)", "Check every document in a YAML stream. Unsupported features such as anchors, aliases and tags raise UnsupportedYaml."),
-                ("yaml.unmarshal(text)", "Read the first document after validating the stream. Supports block and flow collections, quoted and plain values, and multiline strings."),
+                ("yaml.is_valid(text)", "Check every document in a YAML stream. Supports anchors (&name), aliases (*name) and merge keys (<<). Tags and directives raise UnsupportedYaml."),
+                ("yaml.unmarshal(text)", "Read the first document after validating the stream. Supports block and flow collections, quoted and plain values, multiline strings, anchors, aliases and merge keys."),
                 ("yaml.marshal(value)", "Write a YAML document with sorted keys and a trailing newline. Reading and writing are limited to 1 MiB and 48 levels.")
             ]
-            example: r#"jobs := yaml.unmarshal("jobs:\n  - build\n  - test\n")
-result := jobs.jobs"#
-            result: r#"["build", "test"]"#
+            example: r#"jobs := yaml.unmarshal("base: &b\n  env: prod\nservice:\n  <<: *b\n  name: api\n")
+result := [jobs.service.env, jobs.service.name]"#
+            result: r#"["prod", "api"]"#
         },
         Topic {
             id: "modules", title: "Module inspection"
@@ -289,7 +289,7 @@ result := json.filter(doc, ["/job/id"])"#
             id: "schema", title: "JSON Schema"
             entries: [
                 ("json.verify_schema(schema)", "Check a schema supplied as an object or JSON text. Returns [true, null] on success or [false, message] for an invalid schema."),
-                ("json.match_schema(doc, schema)", "Validate an object or JSON text and return [valid, errors]. Each issue has field, type, desc and error. Supports types, properties, required fields, additional properties, array items, uniqueness, bounds, patterns, enum and const. Unsupported keywords such as $$ref raise UnsupportedSchema. The evaluator never fetches schemas.")
+                ("json.match_schema(doc, schema)", "Validate an object or JSON text and return [valid, errors]. Each issue has field, type, desc and error. Supports types, properties, patternProperties, propertyNames, required fields, dependencies, dependentRequired, dependentSchemas, additional properties, array items, contains, uniqueness, numeric/size bounds, multipleOf, patterns, enum, const, local JSON Pointer $$ref (with $$defs/definitions), allOf, anyOf, oneOf, not and if/then/else. Remote $$ref and unsupported keywords raise UnsupportedSchema. The evaluator never fetches schemas.")
             ]
             example: r#"schema := {
     "required": ["id"],
@@ -602,6 +602,7 @@ result := time.format([stamp, "America/New_York", "RFC3339"])"#
             entries: [
                 ("time.parse_rfc3339_ns(text)", "Parse an RFC 3339 instant as nanoseconds since the Unix epoch."),
                 ("time.parse_duration_ns(text)", "Convert a duration such as 1h30m to nanoseconds."),
+                ("trace(note)", "Record a diagnostic trace note and return true. Capture notes with rego.evaluate_with_diagnostics or pass --trace to rego-blood eval/test. The print(...) statement similarly emits formatted messages (printing <undefined> for undefined arguments)."),
                 ("test.sleep(duration)", "OPA test runner helper. Only the CLI with --test-sleep performs a wait. The library and playground leave it disabled by default."),
                 ("time.now_ns()", "Return the Unix timestamp in nanoseconds supplied by Options.now_ns or the example CLI. In the playground, use a with replacement."),
                 ("opa.runtime()", "Return an empty object in this embedded evaluator. Use with to provide a runtime document. The engine never reads environment variables."),

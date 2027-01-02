@@ -77,6 +77,7 @@ priv fn static_call(op: str, args: Vec<Expr>, actual: Vec<str>, mut scope: TypeS
     if op == "#object" { return "object" }
     if op == "#entry" || op == "keys" || op == "#walk" { return "array" }
     if op == "#interpolate" || op == "#format-set" { return "string" }
+    if op == "#print" { return "boolean" }
     if op == "#with" { return "any" }
     if op == "index" || op == "#pattern-index" || op == "data-index" {
         let base = outer_type(actual[0])

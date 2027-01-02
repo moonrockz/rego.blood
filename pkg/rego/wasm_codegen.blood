@@ -586,6 +586,14 @@ priv fn emit_expr(policy: Policy, expr: Expr, env: Map<str, u64>, mut c: Code, d
         .Query(kind, args, body, names) => emit_query(policy, kind, args[0], body, names, env, mut c, depth + 1)?,
         .Array(args) | .Object(_, args) | .Apply(_, args) => {
             if expr is .Apply("#with", _) { return emit_with(policy, args, env, mut c, depth)? }
+            if expr is .Apply("#print", _) {
+                for arg in args {
+                    let _ = emit_expr(policy, arg, env, mut c, depth + 1)?
+                }
+                let answer = local(mut c)
+                assign_const(mut c, answer, 1)
+                return answer
+            }
             if expr is .Apply("#interpolate", _) {
                 begin_builder(mut c, D_TEXT, 0)
                 for arg in args {

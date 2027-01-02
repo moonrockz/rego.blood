@@ -1,6 +1,6 @@
 Package {
     name: "generator"
-    version: "0.1.2"
+    version: "0.1.3"
     entry: "generator.main"
     caps: [.Fs, .Stdio]
     deps: [

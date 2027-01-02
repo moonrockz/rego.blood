@@ -157,7 +157,7 @@ control their own side effects and any caching of time or randomness.
 | `-e, --entrypoint <path>` | *(required)* | Slash-separated document or rule path without `data/`. Repeatable; first entrypoint has ID `0`. |
 | `-o, --output <file>` | `policy.wasm` | Output file path. Untouched if compilation fails. |
 | `--builtin <name=arity>` | — | Register a custom host callback with arity `0` to `4`. Repeatable. |
-| `--budget <steps>` | `100000` | Maximum evaluation steps per decision. |
+| `--budget <steps>` | `10000000` | Maximum evaluation steps per decision. |
 | `--heap-size <MiB>` | `2` | SDK heap size in whole MiB (`1` to `256`). Raise for large base data, inputs or results. |
 | `--engine <path>` | *(auto)* | Path to prebuilt `engine.wasm` (or set `REGO_WASM_ENGINE`). |
 | `--rebuild-engine` | `false` | Rebuild `wasm/target/engine.wasm` via `wasm/build.sh` before bundling. |

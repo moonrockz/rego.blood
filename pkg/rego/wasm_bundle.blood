@@ -4,7 +4,7 @@ namespace rego
 pub struct WasmOptions {
     pub entrypoints: Vec<str> = []
     pub builtins: Map<str, u64> = Map.new()
-    pub budget: u64 = 100000
+    pub budget: u64 = 10000000
     pub heap_mib: u64 = 2
     pub plan_only: bool = false
 }
@@ -407,8 +407,41 @@ priv fn wasm_install_code(mut sections: Map<u8, Vec<u8>>, stub: u64, start: u64,
     sections.insert(10, out)
 }
 
+priv fn wasm_find_abort_import(sections: Map<u8, Vec<u8>>) -> u64 fails { Error } {
+    let sec = sections.lookup(2) ?? fail .Format
+    let r = std.bytes.Reader.new(sec)
+    let count = wasm_uint(mut r)?
+    let func_idx = 0u64
+    for _ in 0..count {
+        let mod_name = std.text.from_utf8(wasm_vec(mut r)?) ?? fail .Format
+        let field_name = std.text.from_utf8(wasm_vec(mut r)?) ?? fail .Format
+        let kind = r.u8() ?? fail .Format
+        if kind == 0 {
+            let _ = wasm_uint(mut r)?
+            if mod_name == "env" && field_name == "opa_abort" { return func_idx }
+            func_idx += 1
+        } else if kind == 1 {
+            let _ = r.u8() ?? fail .Format
+            let flags = r.u8() ?? fail .Format
+            let _ = wasm_uint(mut r)?
+            if (flags & 1) != 0 { let _ = wasm_uint(mut r)? }
+        } else if kind == 2 {
+            let flags = r.u8() ?? fail .Format
+            let _ = wasm_uint(mut r)?
+            if (flags & 1) != 0 { let _ = wasm_uint(mut r)? }
+        } else if kind == 3 {
+            let _ = r.u8() ?? fail .Format
+            let _ = r.u8() ?? fail .Format
+        } else {
+            fail .Format
+        }
+    }
+    fail invalid(0, "missing env.opa_abort import")
+}
+
 priv fn link_wasm_module(engine: [u8], plan: Vec<u8>, heap_size: u64, code: Vec<(u32, Vec<u8>)>) -> Vec<u8> fails { Error } {
     let sections = wasm_read_sections(engine)?
+    let abort_idx = wasm_find_abort_import(sections)?
     let mem_sec = sections.lookup(5) ?? fail .Format
     let mem = std.bytes.Reader.new(mem_sec)
     if wasm_uint(mut mem)? != 1 { fail .Format }
@@ -444,16 +477,31 @@ priv fn link_wasm_module(engine: [u8], plan: Vec<u8>, heap_size: u64, code: Vec<
     for item in visible { sec7.push_bytes(item) }
     sections.insert(7, sec7)
 
+    let oom_msg: Vec<u8> = []
+    oom_msg.push_bytes("insufficient linear memory")
+    oom_msg.push(0)
+    let segments: Vec<Vec<u8>> = []
+    let oom_seg: Vec<u8> = [1]
+    oom_seg.push_bytes(wasm_sized(oom_msg))
+    segments.push(oom_seg)
+
     let body: Vec<u8> = [1, 1, 0x7f, 0x3f, 0]
     wasm_const(mut body, pages)
     body.push_bytes([0x49u8, 0x04, 0x40])
     wasm_const(mut body, pages)
-    body.push_bytes([0x3fu8, 0, 0x6b, 0x40, 0, 0x1a, 0x0b])
+    body.push_bytes([0x3fu8, 0, 0x6b, 0x40, 0, 0x41, 0x7f, 0x46, 0x04, 0x40])
+    wasm_const(mut body, 0)
+    wasm_const(mut body, 0)
+    wasm_const(mut body, oom_msg.len())
+    body.push_bytes([0xfcu8, 8, 0, 0, 0xfc, 9, 0])
+    wasm_const(mut body, 0)
+    body.push(0x10)
+    leb(mut body, abort_idx, false)
+    body.push_bytes([0x00u8, 0x0b, 0x0b, 0xfc, 9, 0])
 
     let data_sec = sections.lookup(11) ?? fail .Format
     let data = std.bytes.Reader.new(data_sec)
     let data_count = wasm_uint(mut data)?
-    let segments: Vec<Vec<u8>> = []
     for _ in 0..data_count {
         if wasm_uint(mut data)? != 0 { fail .Format }
         if (data.u8() ?? fail .Format) != 0x41 { fail .Format }

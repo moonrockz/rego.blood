@@ -11,7 +11,7 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   output: { type: "string", short: "o", default: "policy.wasm" },
   builtin: { type: "string", multiple: true, default: [] },
   "heap-size": { type: "string", default: "2" },
-  budget: { type: "string", default: "100000" },
+  budget: { type: "string", default: "10000000" },
 }});
 const entrypoints = values.entrypoint;
 if (!positionals.length || !entrypoints.length)

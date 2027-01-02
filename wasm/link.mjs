@@ -90,8 +90,26 @@ function installCode(sections, append, stub, start, code) {
   sections.set(10, Buffer.concat([leb(bodies.length), ...bodies]));
 }
 
+function findAbortImport(sections) {
+  const r = new Reader(sections.get(2));
+  let funcIdx = 0;
+  for (let n = r.uint(); n; --n) {
+    const mod = r.vector().toString(), field = r.vector().toString(), kind = r.byte();
+    if (kind === 0) {
+      r.uint();
+      if (mod === "env" && field === "opa_abort") return funcIdx;
+      funcIdx++;
+    } else if (kind === 1) { r.byte(); const f = r.byte(); r.uint(); if (f & 1) r.uint(); }
+    else if (kind === 2) { const f = r.byte(); r.uint(); if (f & 1) r.uint(); }
+    else if (kind === 3) { r.byte(); r.byte(); }
+    else assert.fail("unknown Wasm import kind");
+  }
+  assert.fail("missing env.opa_abort import");
+}
+
 export function link(engine, plan, heapSize, code = new Map()) {
   const sections = readSections(engine);
+  const abortIdx = findAbortImport(sections);
   function append(id, ...entries) {
     const section = new Reader(sections.get(id)), count = section.uint();
     sections.set(id, concat(leb(count + entries.length), section.rest(), ...entries));
@@ -119,12 +137,16 @@ export function link(engine, plan, heapSize, code = new Map()) {
                concat(name("opa_wasm_abi_minor_version"), [3], leb(global + 1)));
   sections.set(7, concat(leb(visible.length), ...visible));
 
+  const oom = Buffer.from("insufficient linear memory\0");
+  const segments = [concat([1], sized(oom))];
   const body = [
     [1, 1, 0x7f], // one local for the temporary plan pointer
     [0x3f, 0], constant(pages), [0x49, 0x04, 0x40], // if memory.size < pages
-    constant(pages), [0x3f, 0, 0x6b, 0x40, 0, 0x1a, 0x0b], // grow by the difference
+    constant(pages), [0x3f, 0, 0x6b, 0x40, 0, 0x41, 0x7f, 0x46, 0x04, 0x40], // if grow == -1
+    constant(0), constant(0), constant(oom.length), [0xfc, 8, 0, 0, 0xfc, 9, 0],
+    constant(0), [0x10], leb(abortIdx), [0x00, 0x0b, 0x0b, 0xfc, 9, 0],
   ];
-  const data = new Reader(sections.get(11)), segments = [];
+  const data = new Reader(sections.get(11));
   function initialize(destination, bytes) {
     const id = leb(segments.length);
     segments.push(concat([1], sized(bytes)));

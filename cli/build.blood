@@ -1,7 +1,7 @@
 namespace rego_cli
 
 priv fn build_usage(prog: str) -> str {
-    "Usage: $prog build -e <path> [-e <path> ...] [options] <file.rego> ...\n\nCompile Rego v1 policies into a standalone OPA Wasm ABI 1.3 policy.wasm.\n\nOptions:\n  -e, --entrypoint <path>  Slash-separated rule or document path without data/ (repeatable)\n  -o, --output <file>      Output Wasm file path (default: policy.wasm)\n  --builtin <name=arity>   Register a custom host built-in with arity 0..4 (repeatable)\n  --budget <steps>         Evaluation step budget per decision (default: 100000)\n  --heap-size <MiB>        SDK heap size in whole MiB from 1 to 256 (default: 2)\n  --engine <path>          Path to prebuilt engine.wasm (or set REGO_WASM_ENGINE)\n  --rebuild-engine         Rebuild wasm/target/engine.wasm via wasm/build.sh before bundling\n  --explain                Print whether each entrypoint compiled to wasm or plan\n  --plan-only              Disable direct Wasm code generation\n  -h, --help               Show this help\n"
+    "Usage: $prog build -e <path> [-e <path> ...] [options] <file.rego> ...\n\nCompile Rego v1 policies into a standalone OPA Wasm ABI 1.3 policy.wasm.\n\nOptions:\n  -e, --entrypoint <path>  Slash-separated rule or document path without data/ (repeatable)\n  -o, --output <file>      Output Wasm file path (default: policy.wasm)\n  --builtin <name=arity>   Register a custom host built-in with arity 0..4 (repeatable)\n  --budget <steps>         Evaluation step budget per decision (default: 10000000)\n  --heap-size <MiB>        SDK heap size in whole MiB from 1 to 256 (default: 2)\n  --engine <path>          Path to prebuilt engine.wasm (or set REGO_WASM_ENGINE)\n  --rebuild-engine         Rebuild wasm/target/engine.wasm via wasm/build.sh before bundling\n  --explain                Print whether each entrypoint compiled to wasm or plan\n  --plan-only              Disable direct Wasm code generation\n  -h, --help               Show this help\n"
 }
 
 priv struct BuildConfig {
@@ -10,7 +10,7 @@ priv struct BuildConfig {
     builtins: Map<str, u64> = Map.new()
     output: str = "policy.wasm"
     engine_path: Option<str> = .None
-    budget: u64 = 100000
+    budget: u64 = 10000000
     heap_mib: u64 = 2
     explain: bool = false
     plan_only: bool = false

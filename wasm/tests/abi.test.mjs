@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { test } from "node:test";
 import sdk from "@open-policy-agent/opa-wasm";
 
@@ -48,7 +48,7 @@ function host(name, callback, maximum) {
     const [ptr, len] = write(input);
     return text(x.opa_eval(0, ids[key], base, ptr, len, x.opa_heap_ptr_get(), format));
   }
-  return { x, names, ids, json, read, term, dump, evaluate, fast, write };
+  return { x, names, ids, json, read, term, dump, evaluate, fast, write, text };
 }
 
 test("imports, exports, signatures and version match opa build", () => {
@@ -228,4 +228,48 @@ test("generated collections retain nested set and computed key types in both ABI
   assert.equal(h.fast("collections/built", JSON.stringify(input), 1), expected);
   assert.equal(h.fast("collections/unique", '{"items":[2,1,2]}', 1), '{{"result": {1, 2}}}');
   assert.equal(h.fast("collections/unique", '{"items":[]}', 1), '{{"result": set()}}');
+});
+
+test("insufficient linear memory reports opa_abort cleanly instead of trapping out of bounds", () => {
+  const bytes = readFileSync("target/policy.wasm");
+  const memory = new WebAssembly.Memory({ initial: 5, maximum: 5 });
+  const dec = new TextDecoder();
+  const env = {
+    memory,
+    opa_abort(ptr) {
+      const view = new Uint8Array(memory.buffer);
+      throw new Error("abort: " + dec.decode(view.subarray(ptr, view.indexOf(0, ptr))));
+    },
+  };
+  for (let i = 0; i <= 4; i++) env["opa_builtin" + i] = () => 0;
+  assert.throws(
+    () => new WebAssembly.Instance(new WebAssembly.Module(bytes), { env }),
+    /abort: insufficient linear memory/,
+  );
+});
+
+test("deeply nested JSON does not overflow the host stack and leaves the instance reusable", () => {
+  const h = host("policy");
+  const heap = h.x.opa_heap_ptr_get();
+  const deep = "[".repeat(200_000) + "]".repeat(200_000);
+  assert.equal(h.fast("deploy/echo", deep), "[]");
+  h.x.opa_heap_ptr_set(heap);
+  assert.equal(h.fast("deploy/echo", "[1]"), '[{"result":[1]}]');
+});
+
+test("default Wasm step budget supports 200,000-element ranges, exact number spelling and UTF-8 ordering", () => {
+  const src = `package compat
+large := count(numbers.range(1, 200000))
+order := sort(["\\uffee", "😀"])
+`;
+  const tmp = "target/compat-test.rego";
+  writeFileSync(tmp, src);
+  const run = spawnSync(process.execPath, ["bundle.mjs", "-e", "compat/large", "-e", "compat/order",
+    "-o", "target/compat-test.wasm", tmp], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const h = host("compat-test");
+  assert.deepEqual(h.read(h.evaluate("compat/large", h.json({}))), [{ result: 200000 }]);
+  assert.deepEqual(h.read(h.evaluate("compat/order", h.json({}))), [{ result: ["￮", "😀"] }]);
+  assert.equal(h.text(h.x.opa_json_dump(h.term("1.0"))), "1.0");
+  assert.equal(h.text(h.x.opa_json_dump(h.term("1e3"))), "1e3");
 });

@@ -1,0 +1,101 @@
+namespace generator
+
+priv fn llms_index() -> str {
+    let base = "$ORIGIN$ROOT"
+    let out = "# rego.blood\n\n"
+    out.push("> Evaluate OPA Rego v1 policies in pure Blood, compile standalone OPA Wasm ABI 1.3 `policy.wasm` modules, or use the native `rego-blood` CLI. The `pkg/rego` library requires no host capabilities or external dependencies (Blood 0.0.28).\n\n")
+    out.push("Add the Blood library (`$LIB_TAG`):\n\n")
+    out.push("```sh\nblood pkg add $REPO.git --tag $LIB_TAG --path pkg/rego\n```\n\n")
+    out.push("Install the standalone native CLI (`rego-blood` + `engine.wasm`, no Blood toolchain or Node.js required):\n\n")
+    out.push("```sh\nmise use -g github:moonrockz/rego.blood\n# or: curl -fsSL $base/install.sh | sh\n```\n\n")
+    out.push("## Docs\n\n")
+    out.push("- [Quickstart]($base/start/): Add `pkg/rego` to a Blood package, test a policy decision and install the `rego-blood` CLI.\n")
+    out.push("- [CLI reference]($base/cli/): Install `rego-blood` (`mise`, `install.sh`, `install.ps1`) and use `build`, `check`, `eval`, `inspect` and `alias`.\n")
+    out.push("- [OPA Wasm guide]($base/wasm/): Compile Rego ahead of time into `policy.wasm` for OPA Wasm ABI 1.3 JavaScript and Java SDKs, configure host callbacks and tune heap/budget limits.\n")
+    out.push("- [API reference]($base/reference/): Blood API (`compile`, `compile_modules`, `query`, `evaluate*`, `build_wasm`), `Options`, `WasmOptions`, `rego.Error`, query expressions, source locations and Rego v1 coverage.\n")
+    out.push("- [Rego built-ins]($base/reference/builtins/): Complete catalog of supported Rego built-in functions with argument order, return values and runnable examples.\n")
+    out.push("- [Full LLM documentation]($base/llms-full.txt): Single-file plain-text reference combining quickstart, CLI reference, OPA Wasm guide, Blood API signatures, errors and all built-in functions.\n\n")
+    out.push("## Installers & Releases\n\n")
+    out.push("- [Unix installer script]($base/install.sh): POSIX shell installer for Linux (`x86_64`, `arm64`) and macOS (`arm64`) with SHA-256 verification.\n")
+    out.push("- [Windows installer script]($base/install.ps1): PowerShell installer for Windows (`x86_64`) with SHA-256 verification.\n")
+    out.push("- [GitHub Releases]($REPO/releases): Prebuilt multi-platform CLI archives (`rego-blood` + `engine.wasm`) and `SHA256SUMS.txt`.\n\n")
+    out.push("## Optional\n\n")
+    out.push("- [Policy playground]($base/#playground): Interactive browser WebAssembly Rego evaluator.\n")
+    out.push("- [GitHub repository]($REPO): Source code for `pkg/rego`, `pkg/rego_openssl`, `cli`, `wasm`, `examples` and `conformance`.\n")
+    out.push("- [OPA conformance suite]($REPO/tree/main/conformance): Differential checks against OPA 1.23.0 (2,538 pinned v1 cases).\n")
+    out.push("- [License]($REPO/blob/main/LICENSE): Apache-2.0.\n")
+    out
+}
+
+priv fn llms_full() -> str {
+    let base = "$ORIGIN$ROOT"
+    let out = "# rego.blood — Full Documentation ($LIB_TAG)\n\n"
+    out.push("> Evaluate a subset of OPA Rego v1 in pure Blood, compile standalone OPA Wasm ABI 1.3 `policy.wasm` modules, or use the native `rego-blood` CLI.\n")
+    out.push("> Website: $base/ | Repository: $REPO\n\n")
+
+    out.push("## Quickstart (Blood library)\n\n")
+    out.push("Requires Blood 0.0.28 and Git. `pkg/rego` needs no host capabilities or dependencies.\n\n")
+    out.push("```sh\nblood new shipping --lib\ncd shipping\nblood pkg add $REPO.git --tag $LIB_TAG --path pkg/rego\n```\n\n")
+    out.push("```blood\nnamespace shipping\n\ntest \"only reviewers may approve\" {\n    let policy = rego.compile(r#\"package shipping\n        default allow := false\n        allow if \"reviewer\" in input.roles\n    \"#)?\n    let path = \"data.shipping.allow\"\n    let request = std.json.Value.parse(r#\"{\"roles\":[\"reviewer\"]}\"#)?\n    assert rego.query(policy, path, request)? is .Some(.Bool { value: true })\n    assert rego.query(policy, path, .Null)? is .Some(.Bool { value: false })\n}\n```\n\n")
+
+    out.push("## CLI Reference (`rego-blood`)\n\n")
+    out.push("Prebuilt releases bundle `rego-blood` and `engine.wasm` for Linux (`x86_64`, `arm64`), macOS (`arm64`) and Windows (`x86_64`)—no Blood toolchain, Node.js or OpenSSL required.\n\n")
+    out.push("### Install\n\n")
+    out.push("```sh\n# With mise\nmise use -g github:moonrockz/rego.blood\n\n# With installer script (macOS / Linux)\ncurl -fsSL $base/install.sh | sh\n\n# Build from source (requires Blood 0.0.28, Clang, wasm-ld)\nblood build rego_cli.main --release -o rego-blood\n```\n\n")
+    out.push("```powershell\n# Windows (PowerShell)\nirm $base/install.ps1 | iex\n```\n\n")
+    out.push("### Commands\n\n")
+    out.push("- `rego-blood build -e <path> [-e ...] [options] <file.rego> ...`: Compile Rego modules into a standalone OPA Wasm ABI 1.3 `policy.wasm`.\n")
+    out.push("  - `-e, --entrypoint <path>`: Slash-separated rule or document path without `data/` (repeatable; first is ID `0`).\n")
+    out.push("  - `-o, --output <file>`: Output path (default `policy.wasm`; untouched on failure).\n")
+    out.push("  - `--builtin <name=arity>`: Register custom host built-in with arity `0..4` (repeatable).\n")
+    out.push("  - `--budget <steps>`: Max evaluation steps per decision (default `100000`).\n")
+    out.push("  - `--heap-size <MiB>`: SDK heap size `1..256` MiB (default `2`).\n")
+    out.push("  - `--engine <path>`: Explicit path to `engine.wasm` (else checks `REGO_WASM_ENGINE`, `wasm/target/engine.wasm`, binary dir, `../share/rego-blood/engine.wasm`, or auto-builds via `wasm/build.sh`).\n")
+    out.push("  - `--rebuild-engine`: Rebuild `wasm/target/engine.wasm` via `wasm/build.sh` before bundling.\n")
+    out.push("  - `--explain`: Print `wasm` or `plan` per entrypoint.\n")
+    out.push("  - `--plan-only`: Disable direct Wasm codegen and run all entrypoints on the compiled plan.\n")
+    out.push("- `rego-blood check <file.rego> ...`: Parse, link and validate modules without evaluating.\n")
+    out.push("- `rego-blood eval [options] <query> <file.rego> ...`: Evaluate a query.\n")
+    out.push("  - `-i, --input <file>` (JSON input; omit for undefined), `--input-term <file>` (Rego literal preserving sets), `-d, --data <file>` (base data JSON), `--budget <steps>`, `--query-results`, `--query-metadata`, `--strict-builtin-errors`, `--merge-base-data`, `--test-sleep`.\n")
+    out.push("- `rego-blood inspect <policy.wasm>`: Print file size, OPA Wasm ABI version, imports, exports and direct-compiled entrypoint count.\n")
+    out.push("- `rego-blood alias [options] [name]`: Create, list or remove a conflict-safe command alias (symlink on Unix, `.cmd` shim on Windows) or print a shell alias snippet (`--shell [sh|bash|zsh|fish|pwsh]`, `-d/--dir`, `--list`, `--remove`, `-f/--force`).\n")
+    out.push("- `rego-blood version` / `rego-blood help [command]`.\n")
+    out.push("- Exit codes: `0` success (including `false` and `undefined` in `eval`), `1` policy/runtime/I/O error, `2` CLI usage error.\n\n")
+
+    out.push("## OPA Wasm ABI 1.3 Guide\n\n")
+    out.push("```sh\nrego-blood build --explain -e workload/allow -e workload/missing -o policy.wasm examples/workload.rego\n```\n\n")
+    out.push("```js\nimport { readFileSync } from \"node:fs\";\nimport sdk from \"@open-policy-agent/opa-wasm\";\n\nconst policy = await sdk.loadPolicy(readFileSync(\"policy.wasm\"));\nconst input = JSON.parse(readFileSync(\"examples/workload.json\", \"utf8\"));\nconsole.log(policy.evaluate(input, \"workload/allow\"));   // [{ result: true }]\nconsole.log(policy.evaluate(input, \"workload/missing\")); // [{ result: [] }]\n```\n\n")
+    out.push("```java\nimport java.nio.file.Path;\nimport org.openpolicyagent.wasm.OpaPolicy;\n\nvar policy = OpaPolicy.builder().withPolicy(Path.of(\"policy.wasm\")).build()\n    .data(\"{\\\"roles\\\":{\\\"ana\\\":[\\\"publish\\\"]}}\");\npolicy.entrypoint(\"deploy/allow\");\nString result = policy.evaluate(\"{\\\"user\\\":\\\"ana\\\"}\"); // [{\"result\":true}]\n```\n\n")
+    out.push("- Standard host built-ins delegated automatically when referenced: `http.send`, `net.lookup_ip_addr`, `time.now_ns`, `rand.intn`, `uuid.rfc4122`.\n")
+    out.push("- Two-tier AOT compilation: eligible entrypoints compile directly to private Wasm functions (including loops, comprehensions, collections, nested rule trees, `with` overrides, built-ins and host callbacks); remaining entrypoints share the embedded binary execution plan in the same module.\n")
+    out.push("- Supports both OPA context API (`opa_eval_ctx_new`/`eval`) and one-shot `opa_eval` (`0` = JSON, `1` = Rego), `opa_value_parse`/`opa_value_dump` and path edits up to 48 segments. Default layout uses a 1 MiB stack and 2 MiB SDK heap (configurable 1..256 MiB via `--heap-size`).\n\n")
+
+    out.push("## Blood Library API (`pkg/rego`)\n\n")
+    out.push("```blood\n")
+    out.push("pub fn compile(source: str) -> Policy fails { Error }\n")
+    out.push("pub fn compile_modules(sources: Vec<str>) -> Policy fails { Error }\n")
+    out.push("pub fn query(policy: Policy, path: str, input: std.json.Value) -> Option<std.json.Value> fails { Error }\n")
+    out.push("pub fn evaluate(policy: Policy, query: str, input: std.json.Value, data: std.json.Value, budget: u64) -> Option<std.json.Value> fails { Error }\n")
+    out.push("pub fn evaluate_optional(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, budget: u64) -> Option<std.json.Value> fails { Error }\n")
+    out.push("pub fn evaluate_with_input_term(policy: Policy, query: str, input_term: str, data: std.json.Value, options: Options) -> Option<std.json.Value> fails { Error }\n")
+    out.push("pub fn evaluate_with_options(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options) -> Option<std.json.Value> fails { Error }\n")
+    out.push("pub fn evaluate_with_signer(policy: Policy, query: str, input: Option<std.json.Value>, data: std.json.Value, options: Options) -> Option<std.json.Value> needs { RsaSigner } fails { Error }\n")
+    out.push("pub fn evaluate_term_with_signer(policy: Policy, query: str, input_term: str, data: std.json.Value, options: Options) -> Option<std.json.Value> needs { RsaSigner } fails { Error }\n")
+    out.push("pub fn build_wasm(sources: Vec<str>, engine: [u8], options: WasmOptions) -> WasmBundle fails { Error }\n")
+    out.push("```\n\n")
+    out.push("- `rego.Options`: `budget: u64 = 100000`, `now_ns: Option<i64>`, `random_seed: Option<[u8; 16]>`, `completed_test_sleeps: Option<u64>`, `strict_builtin_errors: bool`, `detailed_conflicts: bool`, `merge_base_data: bool`, `query_results: bool`, `query_metadata: bool`.\n")
+    out.push("- `rego.WasmOptions`: `entrypoints: Vec<str>`, `builtins: Map<str, u64>`, `budget: u64 = 100000`, `heap_mib: u64 = 2`, `plan_only: bool = false`.\n")
+    out.push("- `rego.WasmBundle`: `bytes: Vec<u8>`, `direct_entrypoints: Vec<str>`, `plan_entrypoints: Vec<str>`.\n")
+    out.push("- `rego.Error`: `Invalid { line, message }`, `UnknownRule(str)`, `Conflict(str)`, `Evaluation { code, message, module_index, line }`, `Limit`, `Format`, `UnsupportedNumber(str)`, `UnsupportedRegex`, `UnsupportedSchema(str)`, `UnsupportedYaml(str)`, `UnsupportedTemplate(str)`, `UnsupportedJwt(str)`, `UnsupportedX509(str)`, `UnmockedBuiltin(str)`, `TestSleep(u64)`, `UnsupportedTimeZone(str)`, `UnsupportedTimeLayout(str)`, `InvalidData`.\n")
+    out.push("- Optional OpenSSL RSA JWT signer package: `blood pkg add $REPO.git --tag $LIB_TAG --path pkg/rego_openssl --allow-ffi`.\n\n")
+
+    out.push("## Supported Rego Built-ins\n\n")
+    for group in topics() {
+        out.push("### ${group.title}\n\n")
+        for (call, meaning) in group.entries {
+            out.push("- `$call`: $meaning\n")
+        }
+        out.push("\n```rego\npackage demo\n\n${group.example}\n# ${group.result}\n```\n\n")
+    }
+    out
+}

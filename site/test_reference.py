@@ -121,3 +121,18 @@ if __name__ == "__main__":
     assert "playground.wasm" not in (WWW / "wasm/index.html").read_text()
     assert (WWW / "install.sh").read_text().startswith("#!/bin/sh\n")
     assert "rego-blood.exe" in (WWW / "install.ps1").read_text()
+
+    llms = (WWW / "llms.txt").read_text()
+    assert llms.startswith("# rego.blood\n")
+    for path in ["/start/", "/cli/", "/wasm/", "/reference/", "/reference/builtins/", "/llms-full.txt", "/install.sh", "/install.ps1"]:
+        assert f"https://moonrockz.github.io/rego.blood{path}" in llms, path
+
+    llms_full = (WWW / "llms-full.txt").read_text()
+    for path in LIB.glob("*.blood"):
+        for line in path.read_text().splitlines():
+            if line.startswith("pub fn "):
+                sig = line.removesuffix(" {")
+                assert sig in llms_full, f"missing in llms-full.txt: {sig}"
+    registry = (LIB / "builtins.blood").read_text().split("fn builtin_arity(")[1].split("_ => .None")[0]
+    for name in set(re.findall(r'"([\w.]+)"', registry)) | {"set"}:
+        assert f"`{name}(" in llms_full, f"missing built-in in llms-full.txt: {name}"

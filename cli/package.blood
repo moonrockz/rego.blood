@@ -1,6 +1,6 @@
 Package {
     name: "rego_cli"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "rego_cli.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Random, .Process]
     deps: [

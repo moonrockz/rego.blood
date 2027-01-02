@@ -1,6 +1,6 @@
 Package {
     name: "rego_openssl"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: []
     deps: [Dep { name: "rego" }]
     ffi: Ffi {

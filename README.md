@@ -254,7 +254,7 @@ Run this command in a Blood 0.0.30 package. Commit the generated dependency
 and lock file.
 
 ```sh
-blood pkg add https://github.com/moonrockz/rego.blood.git --tag v0.1.3 --path pkg/rego
+blood pkg add https://github.com/moonrockz/rego.blood.git --tag v0.1.4 --path pkg/rego
 ```
 
 For a package named `shipping`, save this as `gate_tests.blood` and run

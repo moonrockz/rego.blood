@@ -55,7 +55,7 @@ priv fn reference(mut v: web.View<()>) {
         v.el("article", class: "prose") { v =>
             v.h1 { v => v.text("API reference") }
             v.p { v =>
-                v.text("Compile Rego v1 source once, then query the policy with different JSON requests. The rego.blood 0.1.3 library needs no host capabilities or package dependencies. Start with the ")
+                v.text("Compile Rego v1 source once, then query the policy with different JSON requests. The rego.blood 0.1.4 library needs no host capabilities or package dependencies. Start with the ")
                 v.link("$ROOT/start/") { v => v.text("quickstart") }
                 v.text(" or browse the ")
                 v.link("$ROOT/reference/builtins/") { v => v.text("Rego built-in functions") }
